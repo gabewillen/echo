@@ -94,6 +94,8 @@ CHECKPOINT_KEYS: dict[str, str] = {
     name: ("W" if name == "weights" else "P" if name == "precision" else name)
     for name in STATE_FIELDS
 }
+# The lab writer (coupled4g v6-v8) used singular names for two tensors.
+LEGACY_CHECKPOINT_KEYS: dict[str, str] = {**CHECKPOINT_KEYS, "contexts": "context", "counts": "count"}
 # Checkpoint keys for the response head (as written by the lab writer).
 RESP_LEGACY_KEYS: dict[str, str] = dict(zip(wi.STATE_FIELDS, wi.LEGACY_KEYS, strict=True))
 
@@ -885,18 +887,20 @@ class CoupledForecaster:
                 prefix[1],
                 STATE_FIELDS,
                 state_arrays(m.extra),
-                CHECKPOINT_KEYS,
+                LEGACY_CHECKPOINT_KEYS if tag == "coupled4g" else CHECKPOINT_KEYS,
                 CoupledState,
                 legacy_squeeze=True,
             )
-            m.resp = _rebuild_group(
-                z,
-                prefix[2],
-                wi.STATE_FIELDS,
-                wi.state_arrays(m.resp),
-                RESP_LEGACY_KEYS,
-                wi.WhatIfState,
-            )
+            # coupled4g before v8 carried no what-if head (or one with fewer lags): start it fresh.
+            if tag != "coupled4g" or version >= 8:
+                m.resp = _rebuild_group(
+                    z,
+                    prefix[2],
+                    wi.STATE_FIELDS,
+                    wi.state_arrays(m.resp),
+                    RESP_LEGACY_KEYS,
+                    wi.WhatIfState,
+                )
             config = cast(dict[str, Any], meta["config"])
             b.adopt_checkpoint(
                 config=config,

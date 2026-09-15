@@ -142,3 +142,30 @@ def test_base_install_shape_matches_coupled() -> None:
     assert isinstance(m.base, EnsembleForecaster)
     assert m.base.gate is False  # the coupled layer owns admission
     assert m.extra.contexts.shape == (481, NPOOL + 4)
+
+
+def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path):
+    """coupled4g v6-v8 checkpoints name two coupled tensors in the singular."""
+    import json
+
+    import numpy as np
+
+    from echo import CoupledForecaster
+
+    m = CoupledForecaster(8, budget=1.0, gate_alpha=0.1)
+    m.register("x", "real")
+    for t in range(40):
+        m.observe(t, {"x": 70.0 + 0.01 * t})
+    m.save(tmp_path / "echo.npz")
+    with np.load(tmp_path / "echo.npz", allow_pickle=False) as z:
+        arrays = {k: z[k] for k in z.files}
+    meta = json.loads(str(arrays.pop("metadata")))
+    legacy = {}
+    for k, v in arrays.items():
+        name = k.replace("ens_", "b_", 1).replace("cpl_", "e_", 1).replace("rsp_", "r_", 1)
+        name = {"e_contexts": "e_context", "e_counts": "e_count"}.get(name, name)
+        legacy[name] = v
+    meta.update(format="coupled4g", format_version=8)
+    np.savez_compressed(tmp_path / "lab.npz", metadata=np.array(json.dumps(meta)), **legacy)
+    loaded = CoupledForecaster.load(tmp_path / "lab.npz")
+    assert loaded.predict(40) == m.predict(40)

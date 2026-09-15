@@ -45,6 +45,7 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
+from echo import _fast as _acceleration
 from echo._numeric import dot as numeric_dot
 from echo._numeric import rls_step
 
@@ -230,6 +231,9 @@ def allocate_state(
         dlinear_weights[:, :, q] = 1.0 / width
         dlinear_weights[:, :, width + q] = 1.0 / width
     analog_weights = np.zeros((h_count, d, s_features))
+    # RLS precision: zeros + diagonal fill (matches the reference allocation);
+    # np.empty would leave off-diagonals holding allocator garbage, and the
+    # first recursive update reads the whole matrix through P @ x.
     elf_precision = np.zeros((h_count, d, 24, 24))
     analog_precision = np.zeros((h_count, d, s_features, s_features))
     cumulative_precision = np.zeros((h_count, d, s_features, s_features))
@@ -735,7 +739,9 @@ class EnsembleForecaster:
         risk_decay: float = 3840.0,
         gate: bool = True,
         ridge: float = 0.1,
+        backend: str = "auto",
     ) -> None:
+        self._backend = _acceleration.resolve(backend)
         if capacity < 1 or width < 25 or stride < 1 or max(horizons) >= 1440:
             raise ValueError("invalid dimensions/horizons")
         if learning_rate <= 0 or ridge <= 0 or half_life <= 0 or risk_decay <= 0:
@@ -820,6 +826,11 @@ class EnsembleForecaster:
     def gate(self) -> bool:
         """Whether the per-channel outlier gate is enabled."""
         return self._config["gate"]
+
+    @property
+    def backend(self) -> str:
+        """The resolved compute backend for the fused kernels (numba or numpy)."""
+        return self._backend
 
     @property
     def state_bytes(self) -> int:

@@ -17,6 +17,7 @@ and isolated processes agree bit-for-bit).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,22 +28,27 @@ SCENARIOS: tuple[tuple[str, int, bool], ...] = (
 )
 
 _WORKER = r"""
-import json, math, sys
+import json, math, os, sys
 import numpy as np
 kind, impl, labels = sys.argv[1], sys.argv[2], sys.argv[3] == "labels"
-if impl == "echo":
+impl = impl.replace("-numba", "")
+if "echo" in sys.argv[2]:
     from echo import EnsembleForecaster, CoupledForecaster
 else:
     from cozy.lab.base092b import OnlineSuite as EnsembleForecaster
     from cozy.lab.coupled4g import CoupledForecaster
 
+_bk = os.environ.get("ECHO_BACKEND", "auto")
 if kind == "ensemble":
-    model = EnsembleForecaster(capacity=4)
+    model = EnsembleForecaster(capacity=4, backend=_bk)
     horizons = (0, 17, 40, 240, 480)
     arms = ("candidate", "nlinear_online", "seasonal_day")
 else:
     kwargs = dict(budget=0.5, lam=0.3, fast_decay=960.0, gate_alpha=0.1) if labels else {}
-    model = CoupledForecaster(4, **kwargs)
+    if impl == "cozy":
+        model = CoupledForecaster(4, **kwargs)  # the reference has no backend flag
+    else:
+        model = CoupledForecaster(4, backend=_bk, **kwargs)
     horizons = (0, 13, 40, 300)
     arms = ("base", "coupled")
 
@@ -106,8 +112,9 @@ def run() -> int:
             if kind == "ensemble" and name == "labels-adjusted":
                 continue  # the ensemble layer carries no per-scenario config
             reports: dict[str, dict[str, float | None]] = {}
-            for impl in ("echo", "cozy"):
+            for impl in ("echo", "echo-numba", "cozy"):
                 out = tmp / f"eq_{kind}_{name}_{impl}.json"
+                env = dict(os.environ, ECHO_BACKEND="numba" if impl == "echo-numba" else "numpy")
                 proc = subprocess.run(
                     [
                         venv_bin,
@@ -120,31 +127,42 @@ def run() -> int:
                     ],
                     capture_output=True,
                     text=True,
+                    env=env,
                 )
                 if proc.returncode != 0:
-                    print(f"[{kind}|{name}|{impl}] worker failed:\n{proc.stderr[-800:]}")
+                    stderr = proc.stderr
+                    if "numba backend requested" in stderr and impl == "echo-numba":
+                        print(f"[{kind}|{name}|{impl}] skipped: numba not installed in worker")
+                        continue
+                    print(f"[{kind}|{name}|{impl}] worker failed:\n{stderr[-800:]}")
                     failures += 1
                     continue
                 reports[impl] = json.loads(out.read_text())
-            if len(reports) != 2:
-                continue
-            keys = sorted(set(reports["echo"]) & set(reports["cozy"]))
-            worst, worst_key = 0.0, ""
-            for k in keys:
-                a, b = reports["echo"][k], reports["cozy"][k]
-                if a is None or b is None:
-                    if a is not b:
-                        worst, worst_key = float("inf"), k
+            for left_impl, right_impl in (
+                ("echo", "cozy"),
+                ("echo-numba", "cozy"),
+                ("echo", "echo-numba"),
+            ):
+                if left_impl not in reports or right_impl not in reports:
                     continue
-                diff = abs(float(a) - float(b))
-                if diff > worst:
-                    worst, worst_key = diff, k
-            verdict = "PASS" if worst < 1e-6 else "FAIL"
-            print(
-                f"[{kind}|{name}] {verdict} worst={worst:.3e} at {worst_key} ({len(keys)} surfaces)"
-            )
-            if verdict == "FAIL":
-                failures += 1
+                keys = sorted(set(reports[left_impl]) & set(reports[right_impl]))
+                worst, worst_key = 0.0, ""
+                for k in keys:
+                    a, b = reports[left_impl][k], reports[right_impl][k]
+                    if a is None or b is None:
+                        if a is not b:
+                            worst, worst_key = float("inf"), k
+                        continue
+                    diff = abs(float(a) - float(b))
+                    if diff > worst:
+                        worst, worst_key = diff, k
+                verdict = "PASS" if worst < 1e-6 else "FAIL"
+                print(
+                    f"[{kind}|{name}] {left_impl} vs {right_impl} {verdict} "
+                    f"worst={worst:.3e} at {worst_key} ({len(keys)} surfaces)"
+                )
+                if verdict == "FAIL":
+                    failures += 1
     return 0 if failures == 0 else 1
 
 

@@ -81,7 +81,9 @@ def allocate_state(n_channels: int, n_lags: int, ridge: float = 0.1) -> Response
     """Allocate a fresh response state for ``n_channels`` channels, ``n_lags`` lags."""
     width = n_features(n_channels)
     weights = np.zeros((n_channels, n_lags, width))
-    precision = np.empty((n_channels, n_lags, width, width))
+    # zeros + diagonal fill: np.empty would leave off-diagonals holding
+    # allocator garbage that the first recursive update reads through P @ x.
+    precision = np.zeros((n_channels, n_lags, width, width))
     for j in range(n_channels):
         for lag in range(n_lags):
             np.fill_diagonal(precision[j, lag], 1.0 / ridge)

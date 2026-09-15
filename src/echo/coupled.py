@@ -36,6 +36,7 @@ import numpy as np
 import numpy.typing as npt
 from numpy.lib.npyio import NpzFile
 
+from echo import _fast as _acceleration
 from echo import response as rp
 from echo._numeric import dot, rls_step
 from echo.ensemble import STATE_FIELDS as BASE_FIELDS
@@ -198,8 +199,15 @@ def state_arrays(state: CoupledState) -> dict[str, FloatArray]:
 
 
 def _shrink_weights(weights: FloatArray, cap: float = 6.0) -> None:
-    """L1-bounded coupled head weights: a disclosed numerical guard."""
-    level = float(np.sum(np.abs(weights)))
+    """L1-bounded coupled head weights: a disclosed numerical guard.
+
+    The sum runs in python-float ascending order so the guard matches the
+    numba kernel bit for bit (np.sum engages pairwise summation at length 8+).
+    """
+    level = 0.0
+    for a in range(weights.shape[0]):
+        value = weights[a]
+        level += value if value >= 0.0 else -value
     if level > cap:
         weights *= cap / level
 
@@ -599,12 +607,14 @@ class CoupledForecaster:
         fast_decay: float = 0.0,
         gate_alpha: float = 0.0,
         adjust_labels: bool = False,
+        backend: str = "auto",
     ) -> None:
         if not np.isfinite(budget) or budget < 0:
             raise ValueError("invalid budget")
         # remove the realised input effect from the arms' labels (see model-lab notes)
         self.adjust_labels = bool(adjust_labels)
-        self.base = EnsembleForecaster(capacity=capacity, gate=False)
+        self.backend = _acceleration.resolve(backend)
+        self.base = EnsembleForecaster(capacity=capacity, gate=False, backend=self.backend)
         self.extra = allocate_state(
             capacity, len(self.base.horizons), int(max(self.base.horizons)) + 1
         )
@@ -652,7 +662,8 @@ class CoupledForecaster:
                 raise ValueError("invalid observation")
             raw[j] = v
         c = b.config
-        step(
+        step_impl = _acceleration.coupled_step if self.backend == "numba" else step
+        step_impl(
             raw,
             b.count,
             b.binary,
@@ -733,7 +744,8 @@ class CoupledForecaster:
                 raise ValueError("hold values must be 0/1 on binary channels")
             hold_vector[j] = float(v)
         out = np.empty((len(b.binary), len(rp.LAGS)))
-        issue_from(
+        issue_impl = _acceleration.issue_from if self.backend == "numba" else issue_from
+        issue_impl(
             b.state,
             b.binary,
             b.horizons,

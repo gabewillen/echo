@@ -1,6 +1,13 @@
 # ECHO — Ensemble, Coupled, History-based, Online
 
+[![ci](https://github.com/gabewillen/echo/actions/workflows/ci.yml/badge.svg)](https://github.com/gabewillen/echo/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](pyproject.toml)
+[![types](https://img.shields.io/badge/types-strict%20basedpyright-blue.svg)](#design-notes)
+
 A coupled online forecasting library for minute-resolution telemetry.
+
+Four ingredients under one API:
 
 - **Ensemble**: several simple forecasts ("arms") per reading — persistence,
   yesterday, 7-day median, analog-day, and four online learners — blended by a
@@ -14,8 +21,19 @@ A coupled online forecasting library for minute-resolution telemetry.
 - **Online**: learns minute by minute as data arrives — no pretraining, no
   replay epochs, no train/serve split.
 
+## Installation
+
 ```bash
-uv add echo        # from a checkout: uv sync
+pip install echo            # core: numpy only
+pip install "echo[numba]"   # + the fused numba fast path (recommended on appliances)
+```
+
+Development (uv):
+
+```bash
+uv sync --group dev --extra numba   # everything incl. the fast path
+uv run pytest                       # 28 tests, hermetic + deterministic
+uv run basedpyright src tests       # strict (0 errors)
 ```
 
 ## Quickstart
@@ -73,3 +91,7 @@ ECHO has two compute backends, selected per instance with `backend=`:
 - Deterministic and hermetic: no clocks, no random sources, no I/O at import
   or runtime; results depend only on the reports you feed in.
 - `py.typed` is shipped: the public API is fully annotated.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

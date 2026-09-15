@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Sync (library + dev tools, no numba)
+        run: uv sync --group dev --frozen
+      - name: Ruff check
+        run: uv run ruff check .
+      - name: Ruff format
+        run: uv run ruff format --check .
+      - name: Type check (basedpyright strict)
+        run: uv run basedpyright src tests
+      - name: Tests (numpy backend)
+        run: uv run pytest -q
+
+  numba:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Sync (with the numba fast path)
+        run: uv sync --group dev --extra numba --frozen
+      - name: Tests (all backends + parity)
+        run: uv run pytest -q

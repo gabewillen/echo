@@ -3,13 +3,26 @@ name = "echo"
 version = "0.1.0"
 description = "Ensemble, Coupled, History-based, Online: a coupled online forecasting library for minute-resolution telemetry."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "gabewillen", email = "gabewillen@gmail.com" }
+    { name = "Gabriel Willen", email = "gabewillen@gmail.com" }
+]
+keywords = ["forecasting", "online-learning", "time-series", "ensemble", "thermostat"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
 ]
 requires-python = ">=3.13"
 dependencies = [
     "numpy>=2.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/gabewillen/echo"
+Issues = "https://github.com/gabewillen/echo/issues"
 
 [project.optional-dependencies]
 numba = [

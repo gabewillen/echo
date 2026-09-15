@@ -103,8 +103,12 @@ with open(sys.argv[-1], "w") as fh:
 
 def run() -> int:
     tmp = Path("/tmp")
+    # the differential check needs the numba reference; either pass its python
+    # interpreter as argv[1] or point ECHO_COZY_PYTHON at it (dev-only tool)
     venv_bin = (
-        sys.argv[1] if len(sys.argv) > 1 else str(Path.home() / "VSCode/cozy/.venv/bin/python")
+        sys.argv[1]
+        if len(sys.argv) > 1
+        else os.environ.get("ECHO_COZY_PYTHON", str(Path.home() / "VSCode/cozy/.venv/bin/python"))
     )
     failures = 0
     for kind in ("ensemble", "coupled"):

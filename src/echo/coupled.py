@@ -37,7 +37,7 @@ import numpy.typing as npt
 from numpy.lib.npyio import NpzFile
 
 from echo import _fast as _acceleration
-from echo import response as rp
+from echo import whatif as wi
 from echo._numeric import dot, rls_step
 from echo.ensemble import STATE_FIELDS as BASE_FIELDS
 from echo.ensemble import EnsembleForecaster, EnsembleState
@@ -95,7 +95,7 @@ CHECKPOINT_KEYS: dict[str, str] = {
     for name in STATE_FIELDS
 }
 # Checkpoint keys for the response head (as written by the lab writer).
-RESP_LEGACY_KEYS: dict[str, str] = dict(zip(rp.STATE_FIELDS, rp.LEGACY_KEYS, strict=True))
+RESP_LEGACY_KEYS: dict[str, str] = dict(zip(wi.STATE_FIELDS, wi.LEGACY_KEYS, strict=True))
 
 # Channel axis of each per-channel coupled state tensor (retire support).
 _CHANNEL_AXIS: dict[str, int] = {
@@ -384,7 +384,7 @@ def issue_from(
     base: EnsembleState,
     binary: BoolArray,
     hs: IntArray,
-    resp: rp.ResponseState,
+    resp: wi.WhatIfState,
     t: int,
     hold: FloatArray,
     current: FloatArray,
@@ -400,7 +400,7 @@ def issue_from(
     switch like this one, from a pre-state like now."""
     W = resp.weights
     d = len(binary)
-    phi = np.zeros((1 + rp.NS) * (1 + d))
+    phi = np.zeros((1 + wi.NS) * (1 + d))
     x = np.zeros(d)
     last = base.last
     scale = base.scale
@@ -410,17 +410,17 @@ def issue_from(
             x[i] = hold[i] - last[i]
             moved = True
     for j in range(d):
-        for lag in range(len(rp.LAGS)):
+        for lag in range(len(wi.LAGS)):
             out[j, lag] = np.nan
         if binary[j] or not np.isfinite(last[j]):
             continue
         if moved:
-            rp.features(base.history, base.stamps, scale, binary, t, x, j, phi)
-            for lag in range(len(rp.LAGS)):
+            wi.features(base.history, base.stamps, scale, binary, t, x, j, phi)
+            for lag in range(len(wi.LAGS)):
                 out[j, lag] = last[j] + scale[j] * max(-30.0, min(30.0, dot(W[j, lag], phi)))
             continue
-        for lag in range(len(rp.LAGS)):
-            k = int(rp.LAGS[lag])
+        for lag in range(len(wi.LAGS)):
+            k = int(wi.LAGS[lag])
             dynamic = last[j]
             if k >= int(hs[-1]):
                 dynamic = current[1, len(hs) - 1, j]
@@ -452,7 +452,7 @@ def step(
     base: EnsembleState,
     state: CoupledState,
     budget: float,
-    resp: rp.ResponseState,
+    resp: wi.WhatIfState,
     horizon_lags: IntArray,
     resp_forget: float,
     lam: float = 0.0,
@@ -473,7 +473,7 @@ def step(
     safe = admit(raw, binary, state)
     adj = np.zeros((len(hs), len(raw)))
     if adjust_labels:
-        rp.adjust(
+        wi.adjust(
             base.history,
             base.stamps,
             base.scale,
@@ -571,7 +571,7 @@ def step(
                 state.current[1, h, j] = base.last[j] + gate * (
                     state.current[1, h, j] - base.last[j]
                 )
-    rp.step(
+    wi.step(
         base.history,
         base.ages,
         base.stamps,
@@ -579,7 +579,7 @@ def step(
         base.scale,
         binary,
         t,
-        rp.LAGS,
+        wi.LAGS,
         resp,
         resp_forget,
     )
@@ -624,13 +624,13 @@ class CoupledForecaster:
         self.gate_alpha = float(gate_alpha)
         # held-input response head: learns what a step in any binary input does
         # to every real channel
-        self.resp = rp.allocate_state(capacity, len(rp.LAGS), 0.1)
+        self.resp = wi.allocate_state(capacity, len(wi.LAGS), 0.1)
         self.resp_forget = float(np.exp(-np.log(2.0) / 4000.0))
         # model horizon -> response lag index
         horizons = self.base.horizons
-        if not all(int(h) in {int(v) for v in rp.LAGS} for h in horizons):
+        if not all(int(h) in {int(v) for v in wi.LAGS} for h in horizons):
             raise ValueError("base horizons must be a subset of the response lags")
-        self.hl = np.array([int(np.flatnonzero(h == rp.LAGS)[0]) for h in horizons], dtype=np.int64)
+        self.hl = np.array([int(np.flatnonzero(h == wi.LAGS)[0]) for h in horizons], dtype=np.int64)
 
     @property
     def registry(self) -> Mapping[str, int]:
@@ -743,7 +743,7 @@ class CoupledForecaster:
             if not b.binary[j] or v not in (0, 1, 0.0, 1.0):
                 raise ValueError("hold values must be 0/1 on binary channels")
             hold_vector[j] = float(v)
-        out = np.empty((len(b.binary), len(rp.LAGS)))
+        out = np.empty((len(b.binary), len(wi.LAGS)))
         issue_impl = _acceleration.issue_from if self.backend == "numba" else issue_from
         issue_impl(
             b.state,
@@ -761,7 +761,7 @@ class CoupledForecaster:
                 None
                 if not np.isfinite(b.state.last[j]) or b.binary[j]
                 else [(0, float(b.state.last[j]))]
-                + [(int(rp.LAGS[i]), float(out[j, i])) for i in range(len(rp.LAGS))]
+                + [(int(wi.LAGS[i]), float(out[j, i])) for i in range(len(wi.LAGS))]
             )
             for k, j in b.registry.items()
         }
@@ -782,7 +782,7 @@ class CoupledForecaster:
         path = self.predict_from(hold, response).get(name)
         if path is None or any(not np.isfinite(v) for _, v in path):
             return float("inf")
-        return rp.first_passage(
+        return wi.first_passage(
             np.array([t for t, _ in path], dtype=float),
             np.array([v for _, v in path]),
             float(level),
@@ -806,7 +806,7 @@ class CoupledForecaster:
             selector[axis] = j
             current[tuple(selector)] = source[tuple(selector)]
         self.extra.stamps[:] = -1
-        fresh_response = rp.allocate_state(len(self.base.binary), len(rp.LAGS), 0.1)
+        fresh_response = wi.allocate_state(len(self.base.binary), len(wi.LAGS), 0.1)
         self.resp.weights[j] = fresh_response.weights[j]
         self.resp.precision[j] = fresh_response.precision[j]
         self.resp.counts[j] = fresh_response.counts[j]
@@ -815,7 +815,7 @@ class CoupledForecaster:
     def state_bytes(self) -> int:
         """Total bytes of held state (base ensemble + coupled + response)."""
         extras = sum(x.nbytes for x in state_arrays(self.extra).values())
-        responses = sum(x.nbytes for x in rp.state_arrays(self.resp).values())
+        responses = sum(x.nbytes for x in wi.state_arrays(self.resp).values())
         return int(self.base.state_bytes + extras + responses)
 
     # ---- checkpoints --------------------------------------------------
@@ -844,7 +844,7 @@ class CoupledForecaster:
         }
         arrays.update({f"cpl_{CHECKPOINT_KEYS[k]}": v for k, v in state_arrays(self.extra).items()})
         arrays.update(
-            {f"rsp_{RESP_LEGACY_KEYS[k]}": v for k, v in rp.state_arrays(self.resp).items()}
+            {f"rsp_{RESP_LEGACY_KEYS[k]}": v for k, v in wi.state_arrays(self.resp).items()}
         )
         payload: dict[str, Any] = {"metadata": np.array(json.dumps(meta)), "binary": b.binary}
         payload.update(arrays)
@@ -892,10 +892,10 @@ class CoupledForecaster:
             m.resp = _rebuild_group(
                 z,
                 prefix[2],
-                rp.STATE_FIELDS,
-                rp.state_arrays(m.resp),
+                wi.STATE_FIELDS,
+                wi.state_arrays(m.resp),
                 RESP_LEGACY_KEYS,
-                rp.ResponseState,
+                wi.WhatIfState,
             )
             config = cast(dict[str, Any], meta["config"])
             b.adopt_checkpoint(

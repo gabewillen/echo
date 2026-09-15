@@ -59,7 +59,7 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # minutes or inf
 | --- | --- |
 | `echo.ensemble` | per-channel ensemble (`EnsembleForecaster`, `ARMS`, `HORIZONS`) |
 | `echo.coupled` | coupled correction, admission gate, `CoupledForecaster`, checkpoints |
-| `echo.response` | held-input step-response head (what-if), `LAGS`, `first_passage` |
+| `echo.whatif` | held-input step-response head (what-if), `LAGS`, `first_passage` |
 
 ## Contracts in one line each
 

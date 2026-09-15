@@ -1,4 +1,4 @@
-"""Tests for the held-input response head (:mod:`echo.response`)."""
+"""Tests for the held-input response head (:mod:`echo.whatif`)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import math
 import numpy as np
 import pytest
 
-from echo import response
-from echo.response import LAGS, first_passage
+from echo import whatif
+from echo.whatif import LAGS, first_passage
 
 
 def test_first_passage_statuses() -> None:
@@ -26,11 +26,11 @@ def test_first_passage_statuses() -> None:
 def test_issue_is_the_anchor_with_zero_weights() -> None:
     # two channels: 0 = real target, 1 = binary input; all weights zero
     d, lags = 2, len(LAGS)
-    state = response.allocate_state(d, lags, ridge=0.1)
+    state = whatif.allocate_state(d, lags, ridge=0.1)
     scale = np.array([1.0, 1.0])
     binary = np.array([False, True])
     last = np.array([10.0, 1.0])
-    span = response.RING
+    span = whatif.RING
     history = np.zeros((span, d))
     stamps = np.full(span, -1, dtype=np.int64)
     for t in range(60):
@@ -38,19 +38,19 @@ def test_issue_is_the_anchor_with_zero_weights() -> None:
         stamps[t] = t
     hold = np.array([np.nan, 0.0])  # the input was ON; holding OFF is a moved switch
     out = np.empty((d, lags))
-    response.issue(history, stamps, last, scale, binary, 59, hold, state, LAGS, out)
+    whatif.issue(history, stamps, last, scale, binary, 59, hold, state, LAGS, out)
     assert out[0, 0] == pytest.approx(10.0)  # the anchor: zero weights add nothing
     assert np.isnan(out[1, 3])  # binary targets are never issued
 
 
 def test_features_contract() -> None:
     d = 2
-    width = response.n_features(d)
-    assert width == (1 + response.NS) * (1 + d)
+    width = whatif.n_features(d)
+    assert width == (1 + whatif.NS) * (1 + d)
     phi = np.zeros(width)
     scale = np.array([2.0, 2.0])
     binary = np.array([False, True])
-    span = response.RING
+    span = whatif.RING
     history = np.zeros((span, d))
     stamps = np.full(span, -1, dtype=np.int64)
     for t in range(60):
@@ -58,14 +58,14 @@ def test_features_contract() -> None:
         stamps[t] = t
     x = np.array([0.0, -1.0])
     t = 59
-    response.features(history, stamps, scale, binary, t, x, 0, phi)
+    whatif.features(history, stamps, scale, binary, t, x, 0, phi)
     # y0 = 19.5; y(t-3) = 18.0 -> slope = 1.5 / scale = 0.75
     assert phi[0] == 1.0  # bias
     assert phi[1] == pytest.approx(0.75)  # slope over SLOPES[0] = 3 minutes, scaled
-    assert phi[1 + response.NS + 0] == 0.0  # real input carries no held deviation
-    assert phi[1 + response.NS + 1] == -1.0  # held deviation of the binary input
+    assert phi[1 + whatif.NS + 0] == 0.0  # real input carries no held deviation
+    assert phi[1 + whatif.NS + 1] == -1.0  # held deviation of the binary input
     # trend x deviation interaction terms exist for each slope window
-    assert phi[1 + response.NS + d + 1] == pytest.approx(-1.0 * 0.75)
+    assert phi[1 + whatif.NS + d + 1] == pytest.approx(-1.0 * 0.75)
 
 
 def test_realized_x_window_semantics() -> None:
@@ -85,15 +85,15 @@ def test_realized_x_window_semantics() -> None:
     stamps[5] = 5
     # window (5, 9]: levels 1,1,1,1 -> mean 1, u0 at t0=5... but u0 needs history[5];
     # u0 = 0.0 -> x = 1.0 - 0.0 = 1.0
-    assert response.realized_x(held, ring_stamps, history, stamps, binary, 5, 9, cur, x)
+    assert whatif.realized_x(held, ring_stamps, history, stamps, binary, 5, 9, cur, x)
     assert x[0] == pytest.approx(1.0)
     # missing ring stamp -> False
-    assert not response.realized_x(held, ring_stamps, history, stamps, binary, 3, 9, cur, x)
+    assert not whatif.realized_x(held, ring_stamps, history, stamps, binary, 3, 9, cur, x)
     # t0 before any data -> False
-    assert not response.realized_x(held, ring_stamps, history, stamps, binary, -1, 4, cur, x)
+    assert not whatif.realized_x(held, ring_stamps, history, stamps, binary, -1, 4, cur, x)
 
 
 def test_lags_contract() -> None:
     assert LAGS[0] == 5 and LAGS[-1] == 480
-    assert int(LAGS.max()) + 16 == response.RING
-    assert tuple(response.SLOPES) == (3, 10, 30)
+    assert int(LAGS.max()) + 16 == whatif.RING
+    assert tuple(whatif.SLOPES) == (3, 10, 30)

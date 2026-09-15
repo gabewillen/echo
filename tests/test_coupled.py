@@ -10,7 +10,7 @@ import pytest
 
 from echo import CoupledForecaster, EnsembleForecaster
 from echo.coupled import NPOOL, admit, allocate_state, n_context
-from echo.response import LAGS
+from echo.whatif import LAGS
 
 
 def point(d: dict[str, float | None], name: str) -> float:

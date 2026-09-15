@@ -1,4 +1,4 @@
-"""Held-input step-response head for ECHO.
+"""What-if (held-input step-response) head for ECHO.
 
 Answers "what does target ``j`` do over the next ``k`` minutes if the binary
 inputs are held at ``v``?" with an interrupted-time-series regression learned
@@ -62,7 +62,7 @@ def n_features(n_channels: int) -> int:
 
 
 @dataclass(slots=True)
-class ResponseState:
+class WhatIfState:
     """Mutable, array-only state of the step-response head.
 
     Owned by the forecaster that allocated it; only this module's kernels
@@ -77,7 +77,7 @@ class ResponseState:
     stamps: IntArray  # (RING,) minute each ring slot was written
 
 
-def allocate_state(n_channels: int, n_lags: int, ridge: float = 0.1) -> ResponseState:
+def allocate_state(n_channels: int, n_lags: int, ridge: float = 0.1) -> WhatIfState:
     """Allocate a fresh response state for ``n_channels`` channels, ``n_lags`` lags."""
     width = n_features(n_channels)
     weights = np.zeros((n_channels, n_lags, width))
@@ -87,7 +87,7 @@ def allocate_state(n_channels: int, n_lags: int, ridge: float = 0.1) -> Response
     for j in range(n_channels):
         for lag in range(n_lags):
             np.fill_diagonal(precision[j, lag], 1.0 / ridge)
-    return ResponseState(
+    return WhatIfState(
         weights=weights,
         precision=precision,
         counts=np.zeros((n_channels, n_lags), dtype=np.int64),
@@ -97,7 +97,7 @@ def allocate_state(n_channels: int, n_lags: int, ridge: float = 0.1) -> Response
     )
 
 
-def state_arrays(state: ResponseState) -> dict[str, npt.NDArray[np.generic]]:
+def state_arrays(state: WhatIfState) -> dict[str, npt.NDArray[np.generic]]:
     """Field name -> array view, in :data:`STATE_FIELDS` checkpoint order."""
     return {name: getattr(state, name) for name in STATE_FIELDS}
 
@@ -155,7 +155,7 @@ def step(
     binary: BoolArray,
     t: int,
     lags: IntArray,
-    state: ResponseState,
+    state: WhatIfState,
     forget: float,
 ) -> None:
     """Call once per minute after the ensemble wrote minute ``t``'s history row.
@@ -235,7 +235,7 @@ def issue(
     binary: BoolArray,
     t: int,
     hold: FloatArray,
-    state: ResponseState,
+    state: WhatIfState,
     lags: IntArray,
     out: FloatArray,
 ) -> None:
@@ -350,7 +350,7 @@ def adjust(
     horizon_lags: IntArray,
     t: int,
     cur: FloatArray,
-    state: ResponseState,
+    state: WhatIfState,
     adj: FloatArray,
 ) -> None:
     """Realised input effect removed from arm labels.

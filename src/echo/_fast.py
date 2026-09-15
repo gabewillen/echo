@@ -5,7 +5,7 @@ Design contract:
 - Import-time optional: this module is importable without numba installed
   (`njit is None`); :func:`resolve` maps `"auto"` onto whichever backend exists.
 - One njit call per minute per layer: the fused kernels mirror the numpy
-  kernels in :mod:`echo.ensemble`, :mod:`echo.coupled` and :mod:`echo.response`
+  kernels in :mod:`echo.ensemble`, :mod:`echo.coupled` and :mod:`echo.whatif`
   operation for operation, and receive state as plain tuples of the canonical
   field order (see :data:`echo.ensemble.STATE_FIELDS` et al.), so mutations
   flow back through the very same array objects.
@@ -30,7 +30,7 @@ import numpy.typing as npt
 if TYPE_CHECKING:  # annotations only; runtime imports stay lazy to avoid cycles
     from echo.coupled import CoupledState
     from echo.ensemble import EnsembleState
-    from echo.response import ResponseState
+    from echo.whatif import WhatIfState
 
 try:  # pragma: no cover - import path exercised in environments without numba
     from numba import njit
@@ -42,7 +42,7 @@ _DIAG_CAP = 1000.0
 _LABEL_TRUST = 50
 _FAST_HORIZON = 2  # horizon index (40 min at defaults) acting as the fast reference
 _LAGS_CONST = np.array([5, 10, 15, 20, 30, 40, 60, 90, 120, 180, 240, 480], dtype=np.int64)
-"""Numba-side constant twin of echo.response.LAGS (same values, same order)."""
+"""Numba-side constant twin of echo.whatif.LAGS (same values, same order)."""
 
 # Type aliases reused for readability; numba specializes on runtime types.
 F = np.float64
@@ -609,7 +609,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             fast_decay,
         )
 
-    # ---- response head (mirror of echo.response) --------------------------
+    # ---- response head (mirror of echo.whatif) --------------------------
 
     @njit(cache=True)
     def _rp_features(history, stamps, scale, binary, t, x, j, phi):
@@ -1210,7 +1210,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         base: EnsembleState,
         state: CoupledState,
         budget: float,
-        resp: ResponseState,
+        resp: WhatIfState,
         horizon_lags: npt.NDArray[np.int64],
         resp_forget: float,
         lam: float = 0.0,
@@ -1218,14 +1218,14 @@ if njit is not None:  # all kernels below compile lazily on first call
         gate_alpha: float = 0.0,
         adjust_labels: bool = False,
     ) -> npt.NDArray[np.float64]:
-        from echo import response as rp
+        from echo import whatif as wi
         from echo.coupled import state_arrays as coupled_arrays
         from echo.ensemble import state_arrays as base_arrays
 
         return _coupled_fused(
             tuple(base_arrays(base).values()),
             tuple(coupled_arrays(state).values()),
-            tuple(rp.state_arrays(resp).values()),
+            tuple(wi.state_arrays(resp).values()),
             raw,
             t,
             binary,
@@ -1249,19 +1249,19 @@ if njit is not None:  # all kernels below compile lazily on first call
         base: EnsembleState,
         binary: npt.NDArray[np.bool_],
         hs: npt.NDArray[np.int64],
-        resp: ResponseState,
+        resp: WhatIfState,
         t: int,
         hold: npt.NDArray[np.float64],
         current: npt.NDArray[np.float64],
         out: npt.NDArray[np.float64],
         force_response: bool = False,
     ) -> None:
-        from echo import response as rp
+        from echo import whatif as wi
         from echo.ensemble import state_arrays as base_arrays
 
         return _issue_from(
             tuple(base_arrays(base).values()),
-            tuple(rp.state_arrays(resp).values()),
+            tuple(wi.state_arrays(resp).values()),
             binary,
             hs,
             t,

@@ -1,0 +1,97 @@
+"""Shared numeric kernels used by the ECHO state modules.
+
+Helper functions that three stateful modules (ensemble, response, coupled) all
+need. Kept dependency-free and deterministic: pure numpy, no I/O, no clocks.
+
+Accumulation order matters: the RLS kernels must accumulate products in plain
+ascending index order, exactly like the reference lab kernels' scalar loops.
+BLAS-backed ``@``/``np.dot`` reassociate under threading, and the online
+precision state has a documented denominator edge (``1 + x . (P x)`` can land
+within a hair of the floor) where a one-ulp difference amplifies into
+qualitatively different learning. The helpers below preserve per-component
+order bit-for-bit with the reference; elementwise updates need no such care.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import numpy.typing as npt
+
+FloatingArray = npt.NDArray[np.floating]
+"""Any floating dtype; the kernels are dtype-agnostic on the target axis."""
+
+_PRECISION_CAP = 1e30
+"""Hard ceiling on any RLS precision entry: keeps runaway states finite.
+
+Disclosed numerical guard: the lab's diagonal cap bounds each row/column
+scale, but off-diagonal entries can still ramp when the denominator lands on
+its floor. The clip is a no-op in normal operation - healthy state stays
+orders of magnitude below.
+"""
+
+
+def dot(weights: FloatingArray, features: FloatingArray) -> float:
+    """Field-ordered dot product with ascending sequential accumulation."""
+    total = 0.0
+    for i in range(len(features)):
+        total += weights[i] * features[i]
+    return total
+
+
+def matvec_rows(precision: FloatingArray, features: FloatingArray) -> FloatingArray:
+    """``P @ x`` with each row accumulating over ``x`` in ascending order,
+    matching the reference kernels' ``px[a] += P[a, b] * x[b]`` loops.
+
+    Implemented as ascending column accumulation, which keeps the exact same
+    per-component product order without a python double loop over F^2."""
+    projection = np.zeros(len(features))
+    for b in range(len(features)):
+        projection += features[b] * precision[:, b]
+    return projection
+
+
+def shrink_precision_diagonal(precision: FloatingArray, cap: float = 1000.0) -> None:
+    """Bound the RLS optimizer state after unexcited intervals.
+
+    Scales the ``i``-th row and column so the diagonal never exceeds ``cap``.
+    Bounded optimizer state is a disclosed numerical guard: no physical
+    covariance claim is made.
+    """
+    diagonal = np.diag(precision)
+    for i in np.flatnonzero(diagonal > cap):
+        ratio = np.sqrt(cap / diagonal[i])
+        precision[i, :] *= ratio
+        precision[:, i] *= ratio
+
+
+def rls_step(
+    weights: FloatingArray,
+    precision: FloatingArray,
+    features: FloatingArray,
+    target: float,
+    forget: float,
+    error_clip: float | None = None,
+) -> None:
+    """One recursive-least-squares update, in place.
+
+    ``error_clip`` bounds the innovation (``None`` leaves it unbounded, the
+    ensemble ELF path). ``forget`` is the per-update forgetting factor (1.0
+    keeps all past samples at full weight).
+
+    The optimizer state stays bounded after every update: the diagonal cap
+    keeps each row/column scale finite, and the whole-matrix clip keeps
+    off-diagonal entries from running away when the denominator lands on its
+    floor. The clip is a no-op in normal operation.
+    """
+    projection: FloatingArray = matvec_rows(precision, features)
+    den = 1.0
+    for i in range(len(features)):
+        den += features[i] * projection[i]
+    den = max(den, 1e-12)
+    error = target - dot(weights, features)
+    if error_clip is not None:
+        error = max(-error_clip, min(error_clip, error))
+    weights += projection * (error / den)
+    precision[...] = (precision - np.outer(projection, projection) / den) / forget
+    shrink_precision_diagonal(precision)
+    np.clip(precision, -_PRECISION_CAP, _PRECISION_CAP, out=precision)

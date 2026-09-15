@@ -1,0 +1,37 @@
+[project]
+name = "echo"
+version = "0.1.0"
+description = "Ensemble, Coupled, History-based, Online: a coupled online forecasting library for minute-resolution telemetry."
+readme = "README.md"
+authors = [
+    { name = "gabewillen", email = "gabewillen@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.18,<0.10.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.31",
+    "pytest>=9.1.1",
+    "ruff>=0.16.7",
+]
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

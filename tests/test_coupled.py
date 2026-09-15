@@ -1,0 +1,144 @@
+"""Tests for the coupled layer (:mod:`echo.coupled`) - the public ECHO stack."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from echo import CoupledForecaster, EnsembleForecaster
+from echo.coupled import NPOOL, admit, allocate_state, n_context
+from echo.response import LAGS
+
+
+def point(d: dict[str, float | None], name: str) -> float:
+    value = d[name]
+    assert value is not None
+    return value
+
+
+def trained_model(minutes: int = 600) -> CoupledForecaster:
+    m = CoupledForecaster(4)
+    m.register("x", "real")
+    m.register("u", "binary")
+    rng = np.random.default_rng(0)
+    level, u = 70.0, 0
+    for t in range(minutes):
+        if t % 30 == 0:
+            u = 1 - u
+        level += (-0.05 if u else 0.05) + rng.normal(0, 0.01)
+        m.observe(t, {"x": round(level, 2), "u": u})
+    return m
+
+
+def test_quarantine_before_enough_real_reports() -> None:
+    m = CoupledForecaster(4)
+    m.register("x", "real")
+    m.observe(0, {"x": 70.0})
+    assert m.predict(10)["x"] is None  # cold real reports stay unsupported
+    state = m.extra
+    assert state.quarantined[m.registry["x"]] == 1
+    for t in range(1, 21):
+        m.observe(t, {"x": 70.0 + 0.01 * t})
+    assert m.predict(10)["x"] is not None  # seed complete -> supported
+
+
+def test_admit_binary_domain_and_reference_discipline() -> None:
+    state = allocate_state(2, 3, 64)
+    binary = np.array([True, False])
+    clean = np.array([1.0, 70.0])
+    out = admit(clean, binary, state)
+    assert out[0] == 1.0
+    assert np.isnan(out[1])  # real channel still in quarantine
+    bad = np.array([0.5, np.nan])
+    out2 = admit(bad, binary, state)
+    assert np.isnan(out2[0]) and state.clipped[0] == 1  # binary domain violation counted
+    # 21 clean reports seed the real channel to its median
+    for i in range(21):
+        admit(np.array([np.nan, 70.0 + i * 0.01]), binary, state)
+    fresh = admit(np.array([np.nan, 70.05]), binary, state)
+    assert 69.0 < fresh[1] < 71.0
+    wild = admit(np.array([np.nan, 1e6]), binary, state)
+    assert np.isnan(wild[1]) and state.rejected_extreme[1] >= 1
+
+
+def test_pool_context_follows_capacity() -> None:
+    m = CoupledForecaster(5)
+    assert m.extra.contexts.shape[1] == n_context(5)
+    assert n_context(5) == NPOOL + 5
+
+
+def test_coupled_forecaster_predict_from_is_pure_and_time_to() -> None:
+    m = trained_model()
+    before = (m.base.state.last.copy(), m.resp.weights.copy(), m.base.timestamp, m.base.count)
+    path = m.predict_from({"u": 0})["x"]
+    assert path is not None and path[0] == (0, m.predict(0)["x"])
+    assert [t for t, _ in path] == [0] + [int(v) for v in LAGS]
+    cool = m.predict_from({"u": 1})["x"]
+    assert cool is not None and path is not None and cool[3][1] < path[3][1]  # held-on cools here
+    anchor = point(m.predict(0), "x")
+    assert m.time_to({"u": 0}, "x", anchor + 5.0, "above") == math.inf
+    assert m.time_to({"u": 0}, "x", anchor, "below") == 0.0
+    eta = m.time_to({"u": 1}, "x", anchor - 0.3, "below")
+    assert math.isfinite(eta) or eta == math.inf
+    # nothing was learned or copied by the queries
+    assert np.array_equal(before[0], m.base.state.last, equal_nan=True)
+    assert np.array_equal(before[1], m.resp.weights)
+    assert (m.base.timestamp, m.base.count) == before[2:]
+    with pytest.raises(ValueError, match="0/1 on binary"):
+        m.predict_from({"x": 1})
+    with pytest.raises(KeyError):
+        m.predict_from({"nope": 1})
+    with pytest.raises(KeyError):
+        m.predict(0, "made_up_arm")
+
+
+def test_held_switch_direction_follows_learned_effect() -> None:
+    # the ported directional claim: in this stream u=1 drives the level down,
+    # so the held-on path sits below the held-off path at the same knot
+    m = trained_model()
+    off = m.predict_from({"u": 0})["x"]
+    on = m.predict_from({"u": 1})["x"]
+    assert off is not None and on is not None
+    assert on[3][1] < off[3][1]
+
+
+def test_save_load_roundtrip(tmp_path: Path) -> None:
+    m = trained_model()
+    path = tmp_path / "ck.coupled.npz"
+    m.save(path)
+    loaded = CoupledForecaster.load(path)
+    assert loaded.registry == m.registry
+    for arm in ("base", "coupled"):
+        for dt in (0, 17, 240):
+            assert loaded.predict(dt, arm) == pytest.approx(m.predict(dt, arm), abs=0.0)
+    l_path = loaded.predict_from({"u": 1})["x"]
+    r_path = m.predict_from({"u": 1})["x"]
+    assert l_path is not None and r_path is not None
+    assert l_path == pytest.approx(r_path, abs=0.0)
+    # both sides keep learning identically after a reload
+    m.observe(600, {"x": 71.23, "u": 0})
+    loaded.observe(600, {"x": 71.23, "u": 0})
+    assert loaded.predict(40, "coupled") == pytest.approx(m.predict(40, "coupled"), abs=0.0)
+
+
+def test_retire_isolates_generations() -> None:
+    m = CoupledForecaster(6)
+    m.register("a", "real")
+    m.register("b", "real")
+    m.register("u", "binary")
+    for t in range(120):
+        m.observe(t, {"a": 70.0 + 0.1 * t, "b": 50.0 - 0.1 * t, "u": int((t // 20) % 2)})
+    a_pred = m.predict(40)["a"]
+    m.retire("b")
+    assert "b" not in m.registry
+    assert m.predict(40)["a"] == pytest.approx(a_pred)  # other channels untouched
+
+
+def test_base_install_shape_matches_coupled() -> None:
+    m = CoupledForecaster(4)
+    assert isinstance(m.base, EnsembleForecaster)
+    assert m.base.gate is False  # the coupled layer owns admission
+    assert m.extra.contexts.shape == (481, NPOOL + 4)

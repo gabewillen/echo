@@ -1,0 +1,1088 @@
+"""Per-channel ensemble forecaster for ECHO.
+
+Several simple forecasts ("arms") are issued per reading for every registered
+channel; their opinions are blended with a risk-weighted softmin that favours
+arms which have been accurate lately. Everything is driven by what the channel
+did over a bounded history window - the last 7 days of minute samples plus the
+largest horizon - and learning runs online, one integer minute at a time, with
+no pretraining and no replay epochs.
+
+Arms (:data:`ARMS`): filtered persistence (the last accepted value), yesterday,
+7-day sample median, analog-day (yesterday's deviation from a similar day),
+four online learners (NLinear/DLinear-style one-pass adaptations, a masked
+direct-output Fourier learner, plus adaptive and cumulative seasonal-residual
+heads), day/median/analog change arms, and a risk-weighted candidate compiled
+from all of the above.
+
+Contracts:
+
+- Deterministic: no ambient clocks, random sources or filesystems; all
+  external inputs arrive as explicit arguments.
+- Channel independence: registering or retiring a channel never changes
+  existing channels' predictions. Cross-channel modelling is NOT claimed here
+  (that is the coupled layer's contract in :mod:`echo.coupled`).
+- Historical holds are estimates, never new labels; only accepted reports
+  train. The outlier gate can suppress a report per channel; rejected packets
+  are counted, never silently reinterpreted.
+- State is array-only and bounded: the history ring never grows with stream
+  span. State tensors are owned by the forecaster instance; this module's
+  kernels are the only writers.
+
+Wheel-note: array dtypes/shapes below are the checkpoint contract; the
+checkpoint layout is shared with the legacy lab writer (`n_weights`-style keys,
+see :data:`CHECKPOINT_KEYS`).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, cast
+
+import numpy as np
+import numpy.typing as npt
+
+from echo._numeric import dot as numeric_dot
+from echo._numeric import rls_step
+
+FloatArray = npt.NDArray[np.float64]
+F32Array = npt.NDArray[np.float32]
+IntArray = npt.NDArray[np.int64]
+BoolArray = npt.NDArray[np.bool_]
+
+HORIZONS = (10, 20, 40, 120, 240, 480)
+"""Default forecast horizons (minutes); all must stay below one day."""
+ARMS = (
+    "filtered_persistence",
+    "seasonal_day",
+    "seasonal_median7",
+    "nlinear_online",
+    "dlinear_online",
+    "elf_masked_online",
+    "seasonal_residual_adaptive",
+    "seasonal_residual_cumulative",
+    "day_change",
+    "median7_change",
+    "analog_change",
+    "candidate",
+)
+"""Arm names, in issued order; index 11 is the risk-weighted blend."""
+
+STATE_FIELDS = (
+    "history",
+    "ages",
+    "stamps",
+    "last",
+    "last_time",
+    "first",
+    "scale",
+    "low",
+    "high",
+    "packet_buffer",
+    "packets",
+    "rejections",
+    "nlinear_weights",
+    "dlinear_weights",
+    "elf_weights",
+    "elf_precision",
+    "analog_weights",
+    "analog_precision",
+    "cumulative_weights",
+    "cumulative_precision",
+    "issued",
+    "risk",
+    "risk_count",
+    "risk_time",
+    "current",
+    "labels",
+)
+"""Canonical field order used for checkpointing."""
+
+CHECKPOINT_KEYS: dict[str, str] = {
+    "nlinear_weights": "n_weights",
+    "dlinear_weights": "d_weights",
+    "elf_weights": "e_weights",
+    "elf_precision": "e_inverse",
+    "analog_weights": "a_weights",
+    "analog_precision": "a_inverse",
+    "cumulative_weights": "c_weights",
+    "cumulative_precision": "c_inverse",
+}
+
+
+def checkpoint_key(name: str) -> str:
+    """Checkpoint array key for a :data:`STATE_FIELDS` entry (legacy names are
+    shared with the original lab writer; echo v1 uses the same layout)."""
+    return CHECKPOINT_KEYS.get(name, name)
+
+
+# Channel axis of each state tensor, used by retire() to clear one generation.
+_CHANNEL_AXIS: dict[str, int] = {
+    "history": 1,
+    "ages": 1,
+    "last": 0,
+    "last_time": 0,
+    "first": 0,
+    "scale": 0,
+    "low": 0,
+    "high": 0,
+    "packet_buffer": 0,
+    "packets": 0,
+    "rejections": 0,
+    "nlinear_weights": 1,
+    "dlinear_weights": 1,
+    "elf_weights": 1,
+    "elf_precision": 1,
+    "analog_weights": 1,
+    "analog_precision": 1,
+    "cumulative_weights": 1,
+    "cumulative_precision": 1,
+    "issued": 2,
+    "risk": 1,
+    "risk_count": 1,
+    "risk_time": 1,
+    "current": 2,
+    "labels": 1,
+}
+
+_ISSUED_ARMS = 11  # issued arms per horizon; index 11 of `current` is the blend
+
+
+@dataclass(slots=True)
+class EnsembleState:
+    """Mutable, array-only state of the per-channel ensemble.
+
+    Owned by the forecaster instance; only this module's kernels write to it.
+    Axis slot ``j`` is channel ``j``. Field dtypes/shapes are the checkpoint
+    contract (see :data:`STATE_FIELDS`).
+    """
+
+    history: FloatArray
+    ages: FloatArray
+    stamps: IntArray
+    last: FloatArray
+    last_time: FloatArray
+    first: FloatArray
+    scale: FloatArray
+    low: FloatArray
+    high: FloatArray
+    packet_buffer: FloatArray
+    packets: IntArray
+    rejections: IntArray
+    nlinear_weights: FloatArray
+    dlinear_weights: FloatArray
+    elf_weights: FloatArray
+    elf_precision: FloatArray
+    analog_weights: FloatArray
+    analog_precision: FloatArray
+    cumulative_weights: FloatArray
+    cumulative_precision: FloatArray
+    issued: F32Array
+    risk: FloatArray
+    risk_count: IntArray
+    risk_time: FloatArray
+    current: F32Array
+    labels: IntArray
+
+
+def fourier_basis(width: int) -> FloatArray:
+    """Orthogonal real coordinates for the low-frequency conjugate Fourier
+    pairs over a window of ``width`` samples (12 harmonics -> 24 rows)."""
+    q = np.arange(width, dtype=float)
+    out: list[FloatArray] = []
+    for k in range(1, 13):
+        out.extend(
+            [
+                np.sqrt(2.0 / width) * np.cos(2 * np.pi * k * q / width),
+                np.sqrt(2.0 / width) * np.sin(2 * np.pi * k * q / width),
+            ]
+        )
+    return cast(FloatArray, np.array(out))  # pyright: ignore[reportUnnecessaryCast] - np.array collapses the list[FloatArray] typing
+
+
+def allocate_state(
+    capacity: int,
+    horizons: Sequence[int] | IntArray,
+    width: int,
+    ridge: float,
+) -> EnsembleState:
+    """Allocate a fresh, bounded state for ``capacity`` channels.
+
+    The history ring is ``7 * 1440 + max(horizon) + 2`` minutes: 7 days of
+    seasonal history plus the maximum target delay. Never grows with stream
+    span.
+    """
+    hs = np.asarray(horizons, dtype=np.int64)
+    span = 7 * 1440 + int(hs.max()) + 2
+    buckets = int(hs.max()) + 1
+    h_count = len(hs)
+    d = capacity
+    n_features = width + 1
+    d_features = 2 * width + 2
+    s_features = 15
+
+    nlinear_weights = np.zeros((h_count, d, n_features))
+    dlinear_weights = np.zeros((h_count, d, d_features))
+    for q in range(width):
+        dlinear_weights[:, :, q] = 1.0 / width
+        dlinear_weights[:, :, width + q] = 1.0 / width
+    analog_weights = np.zeros((h_count, d, s_features))
+    elf_precision = np.zeros((h_count, d, 24, 24))
+    analog_precision = np.zeros((h_count, d, s_features, s_features))
+    cumulative_precision = np.zeros((h_count, d, s_features, s_features))
+    for h in range(h_count):
+        for j in range(d):
+            np.fill_diagonal(elf_precision[h, j], 1.0 / ridge)
+            np.fill_diagonal(analog_precision[h, j], 1.0 / ridge)
+            np.fill_diagonal(cumulative_precision[h, j], 1.0 / ridge)
+
+    return EnsembleState(
+        history=np.full((span, d), np.nan),
+        ages=np.full((span, d), np.nan),
+        stamps=np.full(span, -1, dtype=np.int64),
+        last=np.full(d, np.nan),
+        last_time=np.zeros(d),
+        first=np.zeros(d),
+        scale=np.ones(d),
+        low=np.full(d, np.inf),
+        high=np.full(d, -np.inf),
+        packet_buffer=np.full((d, 9), np.nan),
+        packets=np.zeros(d, dtype=np.int64),
+        rejections=np.zeros(d, dtype=np.int64),
+        nlinear_weights=nlinear_weights,
+        dlinear_weights=dlinear_weights,
+        elf_weights=np.zeros((h_count, d, 24)),
+        elf_precision=elf_precision,
+        analog_weights=analog_weights,
+        analog_precision=analog_precision,
+        cumulative_weights=analog_weights.copy(),
+        cumulative_precision=cumulative_precision,
+        issued=np.full((buckets, h_count, d, _ISSUED_ARMS), np.nan, dtype=np.float32),
+        risk=np.zeros((h_count, d, _ISSUED_ARMS)),
+        risk_count=np.zeros((h_count, d), dtype=np.int64),
+        risk_time=np.zeros((h_count, d)),
+        current=np.full((12, h_count, d), np.nan, dtype=np.float32),
+        labels=np.zeros((h_count, d), dtype=np.int64),
+    )
+
+
+def state_arrays(state: EnsembleState) -> dict[str, FloatArray | F32Array | IntArray]:
+    """Field name -> array view, in :data:`STATE_FIELDS` checkpoint order."""
+    return {name: getattr(state, name) for name in STATE_FIELDS}
+
+
+def history_value(
+    history: FloatArray,
+    stamps: IntArray,
+    index: int,
+    j: int,
+    fallback: float,
+) -> float:
+    """Timestamp-checked ring read with a caller-supplied fallback."""
+    if index < 0:
+        return fallback
+    slot = index % len(stamps)
+    if stamps[slot] != index or not np.isfinite(history[slot, j]):
+        return fallback
+    return history[slot, j]
+
+
+def day_weights(
+    history: FloatArray, stamps: IntArray, scale: FloatArray, t: int
+) -> tuple[FloatArray, float]:
+    """Similarity of the state now to the state at ``t - (k+1)*1440``, k = 0..5,
+    over every finite channel: trajectory shape at lags (60, 120, 240, 480)
+    plus current level. Distances self-normalise (softmin with the median
+    distance as scale). Returns (weights, day-match confidence)."""
+    dist = np.full(6, np.nan)
+    for k in range(6):
+        b = t - (k + 1) * 1440
+        if b < 0 or stamps[b % len(stamps)] != b:
+            continue
+        total = 0.0
+        n = 0
+        for c in range(len(scale)):
+            xn = history_value(history, stamps, t, c, np.nan)
+            xb = history_value(history, stamps, b, c, np.nan)
+            if not (np.isfinite(xn) and np.isfinite(xb)):
+                continue
+            total += min(4.0, abs(xn - xb) / scale[c])
+            n += 1
+            for lag in (60, 120, 240, 480):
+                pn = history_value(history, stamps, t - lag, c, xn)
+                pb = history_value(history, stamps, b - lag, c, xb)
+                total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
+                n += 1
+        if n > 0:
+            dist[k] = total / n
+    weights = np.zeros(6)
+    conf = 0.0
+    live = [float(dist[k]) for k in range(6) if np.isfinite(dist[k])]
+    if live:
+        arr = np.array(live)
+        tau = max(float(np.median(arr)), 1e-6)
+        best = float(np.min(arr))
+        for k in range(6):
+            if np.isfinite(dist[k]):
+                weights[k] = np.exp(-(dist[k] - best) / tau)
+        conf = 1.0 - best / max(float(np.mean(arr)), 1e-9)
+    return weights, conf
+
+
+def analog(
+    history: FloatArray,
+    stamps: IntArray,
+    t: int,
+    j: int,
+    horizon: int,
+    anchor: float,
+    weights: FloatArray,
+) -> tuple[float, float]:
+    """Weighted analog-day change and the best single analog change found."""
+    num = 0.0
+    den = 0.0
+    best_v = 0.0
+    best_w = -1.0
+    for k in range(6):
+        w = float(weights[k])
+        if w <= 0.0:
+            continue
+        b = t - (k + 1) * 1440
+        u = history_value(history, stamps, b, j, np.nan)
+        v = history_value(history, stamps, b + horizon, j, np.nan)
+        if not (np.isfinite(u) and np.isfinite(v)):
+            continue
+        num += w * (v - u)
+        den += w
+        if w > best_w:
+            best_w = w
+            best_v = v - u
+    if den <= 0.0:
+        return 0.0, 0.0
+    return num / den, best_v
+
+
+def seasons(
+    history: FloatArray,
+    stamps: IntArray,
+    t: int,
+    j: int,
+    horizon: int,
+    anchor: float,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Seasonal baselines: yesterday, 7-day median, and change-of-baseline
+    forms built from the ringed history. Returns (day, median, day-change
+    versus yesterday, median-change versus median-base, base, median-base,
+    support)."""
+    vals = np.empty(7)
+    bases = np.empty(7)
+    n = 0
+    for days in range(1, 8):
+        k = t + horizon - days * 1440
+        b = t - days * 1440
+        v = history_value(history, stamps, k, j, np.nan)
+        u = history_value(history, stamps, b, j, np.nan)
+        if np.isfinite(v) and np.isfinite(u):
+            vals[n] = v
+            bases[n] = u
+            n += 1
+    day = history_value(history, stamps, t + horizon - 1440, j, anchor)
+    base = history_value(history, stamps, t - 1440, j, anchor)
+    median = anchor
+    mbase = anchor
+    if n:
+        median = float(np.median(vals[:n]))
+        mbase = float(np.median(bases[:n]))
+    return day, median, anchor + day - base, anchor + median - mbase, base, mbase, n / 7.0
+
+
+def context(
+    history: FloatArray,
+    ages: FloatArray,
+    stamps: IntArray,
+    t: int,
+    j: int,
+    width: int,
+    stride: int,
+    first: float,
+    scale: float,
+    horizon: int,
+    fourier: FloatArray,
+    day_w: FloatArray,
+    day_conf: float,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, float, float, bool]:
+    """Deterministic, timestamp-checked context for the online learners.
+
+    Returns (nx, dx, ex, sx, anchor, scale-anchored window mean, valid). The
+    bounded encoding is a disclosed common numerical guard, not a claim.
+    """
+    anchor = history_value(history, stamps, t, j, np.nan)
+    nx = np.zeros(width + 1)
+    dx = np.zeros(2 * width + 2)
+    ex = np.zeros(24)
+    sx = np.zeros(15)
+    if not np.isfinite(anchor):
+        return nx, dx, ex, sx, 0.0, 0.0, False
+    win = np.empty(width)
+    for q in range(width):
+        past = history_value(history, stamps, t - (width - 1 - q) * stride, j, anchor)
+        win[q] = (past - first) / scale
+    # Bounded encoding is a disclosed common numerical guard, not a claim.
+    win = np.clip(win, -30.0, 30.0)
+    anchored_mean = (anchor - first) / scale
+    # Sequential mean accumulation matches the reference kernels' njit mean
+    # (numpy's np.mean pairs up partial sums; one ulp here can flip the RLS
+    # denominator through its knife edge thousands of minutes later).
+    total = 0.0
+    for q in range(width):
+        total += win[q]
+    mean = total / width
+    for q in range(width):
+        nx[q] = win[q] - anchored_mean
+    nx[width] = 1.0
+    # DLinear moving-average decomposition with endpoint padding (kernel size 25).
+    prefix = np.zeros(width + 1)
+    for q in range(width):
+        prefix[q + 1] = prefix[q] + win[q]
+    for q in range(width):
+        left = q - 12
+        right = q + 12
+        smoothed = prefix[min(width, right + 1)] - prefix[max(0, left)]
+        if left < 0:
+            smoothed += (-left) * win[0]
+        if right >= width:
+            smoothed += (right - width + 1) * win[-1]
+        trend = smoothed / 25.0
+        dx[q] = win[q] - trend
+        dx[width + q] = trend
+    dx[2 * width] = 1.0
+    dx[2 * width + 1] = 1.0
+    # Orthogonal real coordinates for low-frequency conjugate Fourier pairs.
+    # Column accumulation keeps the exact ascending per-component order the
+    # reference kernels use.
+    ex = np.zeros(24)
+    for q in range(width):
+        ex += (win[q] - mean) * fourier[:, q]
+    day, med, dc, mc, _base, mbase, _support = seasons(history, stamps, t, j, horizon, anchor)
+    sx[0] = 1.0
+    for q, lag in enumerate((10, 40, 120, 480, 1440)):
+        sx[1 + q] = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
+    sx[6] = (day - anchor) / scale
+    sx[7] = (med - anchor) / scale
+    sx[8] = (dc - anchor) / scale
+    sx[9] = (mc - anchor) / scale
+    sx[10] = (anchor - mbase) / scale
+    age = ages[t % len(stamps), j]
+    sx[11] = min(1.0, max(0.0, float(age)) / 480.0) if np.isfinite(age) else 1.0
+    analog_change, analog_best = analog(history, stamps, t, j, horizon, anchor, day_w)
+    sx[12] = analog_change / scale
+    sx[13] = analog_best / scale
+    sx[14] = day_conf
+    for q in range(1, 15):
+        sx[q] = max(-30.0, min(30.0, sx[q]))
+    return nx, dx, ex, sx, anchor, first + scale * mean, True
+
+
+def nlms(weights: FloatArray, features: FloatArray, y: float, lr: float) -> None:
+    """One normalized-least-mean-squares update, in place."""
+    error = y - numeric_dot(weights, features)
+    error = max(-20.0, min(20.0, error))
+    den = 1.0 + numeric_dot(features, features)
+    weights += lr * error * features / den
+
+
+def rls(
+    weights: FloatArray,
+    precision: FloatArray,
+    features: FloatArray,
+    y: float,
+    forget: float,
+    clip_error: bool,
+) -> None:
+    """One recursive-least-squares update; ``clip_error`` bounds the innovation."""
+    rls_step(
+        weights,
+        precision,
+        features,
+        y,
+        forget,
+        error_clip=20.0 if clip_error else None,
+    )
+
+
+def step(
+    raw: FloatArray,
+    t: int,
+    binary: BoolArray,
+    hs: IntArray,
+    width: int,
+    stride: int,
+    lr: float,
+    half_life: float,
+    risk_decay: float,
+    gate: bool,
+    fourier: FloatArray,
+    s: EnsembleState,
+    adj: FloatArray,
+    lam: float = 0.0,
+    fast_decay: float = 0.0,
+) -> F32Array:
+    """One integer-minute event: gate, accept, mature labels at their origins,
+    re-learn, then issue this minute's arms and blend into ``s.current``.
+
+    ``raw`` is the packed per-channel report vector (nan = not reported).
+    ``adj`` removes the realised held-input effect from labels before use (see
+    :mod:`echo.response`). ``lam`` blends horizon risk against the fast-decay
+    risk profile; ``fast_decay`` applies its own decay to horizon index 2.
+    Returns ``s.current`` (rows 0..10 arms, row 11 the risk-weighted blend).
+    """
+    d = len(s.last)
+    h_count = len(hs)
+    issued_span = s.issued.shape[0]
+    accepted = np.zeros(d, dtype=bool)
+    for j in range(d):
+        v = raw[j]
+        if not np.isfinite(v):
+            continue
+        s.packet_buffer[j, int(s.packets[j]) % 9] = v
+        s.packets[j] += 1
+        n = min(9, int(s.packets[j]))
+        vals = np.sort(s.packet_buffer[j, :n])
+        med = float(np.median(vals))
+        mad = float(np.median(np.abs(vals - med)))
+        limit = max(20.0 * 1.4826 * mad, 4.0 * abs(med), 1e-9)
+        if gate and not binary[j] and n >= 5 and abs(v - med) > limit:
+            s.rejections[j] += 1
+            continue
+        accepted[j] = True
+        if not np.isfinite(s.last[j]):
+            s.first[j] = v
+            s.scale[j] = max(0.05 * abs(v), 0.1)
+    # Mature labels update the old origin's deterministic, timestamp-checked
+    # context. Held values are predictor inputs, never labels.
+    for h in range(h_count):
+        origin = t - int(hs[h])
+        if origin < 0:
+            continue
+        dwo, cfo = day_weights(s.history, s.stamps, s.scale, origin)
+        for j in range(d):
+            if not accepted[j]:
+                continue
+            nx, dx, ex, sx, anchor, mean, valid = context(
+                s.history,
+                s.ages,
+                s.stamps,
+                origin,
+                j,
+                width,
+                stride,
+                float(s.first[j]),
+                float(s.scale[j]),
+                int(hs[h]),
+                fourier,
+                dwo,
+                cfo,
+            )
+            if not valid:
+                continue
+            actual = float(raw[j]) - adj[h, j]
+            reference = s.risk_time[h, j]
+            decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
+            alpha = 1.0 - np.exp(-max(1.0, t - reference) / decay)
+            issued_row = s.issued[origin % issued_span, h, j]
+            for k in range(_ISSUED_ARMS):
+                p = float(issued_row[k])
+                if not np.isfinite(p):
+                    p = anchor
+                loss = abs(actual - p)
+                if s.risk_count[h, j] == 0:
+                    s.risk[h, j, k] = loss
+                else:
+                    s.risk[h, j, k] += (loss - s.risk[h, j, k]) * alpha
+            s.risk_count[h, j] += 1
+            s.risk_time[h, j] = t
+            nlms(s.nlinear_weights[h, j], nx, (actual - anchor) / s.scale[j], lr)
+            nlms(s.dlinear_weights[h, j], dx, (actual - s.first[j]) / s.scale[j], lr)
+            rls(
+                s.elf_weights[h, j],
+                s.elf_precision[h, j],
+                ex,
+                (actual - mean) / s.scale[j],
+                1.0,
+                False,
+            )
+            rls(
+                s.analog_weights[h, j],
+                s.analog_precision[h, j],
+                sx,
+                (actual - anchor) / s.scale[j],
+                float(np.exp(-np.log(2.0) / half_life)),
+                True,
+            )
+            rls(
+                s.cumulative_weights[h, j],
+                s.cumulative_precision[h, j],
+                sx,
+                (actual - anchor) / s.scale[j],
+                1.0,
+                True,
+            )
+            s.labels[h, j] += 1
+    # Correct only actual accepted measurements.
+    for j in range(d):
+        if accepted[j]:
+            s.last[j] = raw[j]
+            s.last_time[j] = t
+            s.low[j] = min(s.low[j], raw[j])
+            s.high[j] = max(s.high[j], raw[j])
+    slot = t % len(s.stamps)
+    s.stamps[slot] = t
+    s.history[slot] = s.last
+    for j in range(d):
+        s.ages[slot, j] = t - s.last_time[j] if np.isfinite(s.last[j]) else np.nan
+    s.current[:] = np.nan
+    dwt, cft = day_weights(s.history, s.stamps, s.scale, t)
+    for j in range(d):
+        if not np.isfinite(s.last[j]):
+            continue
+        anchor = float(s.last[j])
+        span_lim = max(s.high[j] - s.low[j], s.scale[j])
+        for h in range(h_count):
+            nx, dx, ex, sx, _anchor, mean, _valid = context(
+                s.history,
+                s.ages,
+                s.stamps,
+                t,
+                j,
+                width,
+                stride,
+                float(s.first[j]),
+                float(s.scale[j]),
+                int(hs[h]),
+                fourier,
+                dwt,
+                cft,
+            )
+            day, med, dc, mc, _b, _mb, _sp = seasons(s.history, s.stamps, t, j, int(hs[h]), anchor)
+            pred = np.empty(_ISSUED_ARMS)
+            pred[0] = anchor
+            pred[1] = day
+            pred[2] = med
+            pred[3] = anchor + s.scale[j] * numeric_dot(s.nlinear_weights[h, j], nx)
+            pred[4] = float(s.first[j]) + s.scale[j] * numeric_dot(s.dlinear_weights[h, j], dx)
+            pred[5] = mean + s.scale[j] * numeric_dot(s.elf_weights[h, j], ex)
+            pred[6] = anchor + s.scale[j] * numeric_dot(s.analog_weights[h, j], sx)
+            pred[7] = anchor + s.scale[j] * numeric_dot(s.cumulative_weights[h, j], sx)
+            pred[8] = dc
+            pred[9] = mc
+            pred[10] = anchor + s.scale[j] * float(sx[12])
+            for k in range(_ISSUED_ARMS):
+                if binary[j]:
+                    pred[k] = max(0.0, min(1.0, pred[k]))
+                # Preserve raw seasonal baselines. Learned numeric guards are recorded.
+                elif k >= 3:
+                    pred[k] = max(anchor - 2 * span_lim, min(anchor + 2 * span_lim, pred[k]))
+                s.current[k, h, j] = pred[k]
+                s.issued[t % issued_span, h, j, k] = pred[k]
+            estimate = anchor
+            if s.risk_count[h, j] > 0:
+                profile = s.risk[h, j].copy()
+                if lam > 0.0 and h > 2 and s.risk_count[2, j] > 0:
+                    b_hot = max(float(np.min(s.risk[h, j])), 1e-12)
+                    b_fast = max(float(np.min(s.risk[2, j])), 1e-12)
+                    for k in range(_ISSUED_ARMS):
+                        profile[k] = b_hot * (
+                            (1.0 - lam) * s.risk[h, j, k] / b_hot + lam * s.risk[2, j, k] / b_fast
+                        )
+                best = float(np.min(profile))
+                temperature = max(0.10 * best, 0.001 * s.scale[j], 1e-10)
+                num = 0.0
+                den = 0.0
+                for k in range(_ISSUED_ARMS):
+                    w = np.exp(max(-50.0, -(profile[k] - best) / temperature))
+                    num += w * pred[k]
+                    den += w
+                estimate = num / den
+            s.current[11, h, j] = estimate
+    return s.current
+
+
+class EnsembleForecaster:
+    """Channel-independent per-channel ensemble (the E, H, O of ECHO).
+
+    Finite resources, dynamic names, unchanged per-channel state on arrivals:
+    registering another channel never changes existing channel predictions -
+    an invariance purchased by channel independence, not inferred sensor
+    provenance. Cross-channel causal/dynamic modelling is NOT claimed by this
+    class; use :class:`echo.coupled.CoupledForecaster` for that.
+
+    Public surface: ``register(name, kind)``, ``observe(timestamp, dict)``,
+    ``predict(delta_t, arm)``, ``time_to_threshold(name, ...)``,
+    ``retire(name)``, ``state_bytes``, ``save(path)`` / ``load(path)``.
+    """
+
+    def __init__(
+        self,
+        capacity: int = 32,
+        horizons: Sequence[int] = HORIZONS,
+        width: int = 48,
+        stride: int = 30,
+        learning_rate: float = 0.05,
+        half_life: float = 15360.0,
+        risk_decay: float = 3840.0,
+        gate: bool = True,
+        ridge: float = 0.1,
+    ) -> None:
+        if capacity < 1 or width < 25 or stride < 1 or max(horizons) >= 1440:
+            raise ValueError("invalid dimensions/horizons")
+        if learning_rate <= 0 or ridge <= 0 or half_life <= 0 or risk_decay <= 0:
+            raise ValueError("positive learning constants required")
+        hs = np.asarray(horizons, dtype=np.int64)
+        if np.any(hs <= 0) or np.any(np.diff(hs) <= 0):
+            raise ValueError("positive sorted horizons required")
+        self._config: dict[str, Any] = dict(
+            capacity=capacity,
+            horizons=[int(x) for x in hs],
+            width=width,
+            stride=stride,
+            learning_rate=learning_rate,
+            half_life=half_life,
+            risk_decay=risk_decay,
+            gate=gate,
+            ridge=ridge,
+        )
+        self._horizons = hs
+        self._binary = np.zeros(capacity, dtype=bool)
+        self._state = allocate_state(capacity, hs, width, ridge)
+        self._fourier = fourier_basis(width)
+        self._registry: dict[str, int] = {}
+        self._generations: dict[str, int] = {}
+        self._next_generation = 0
+        self._timestamp: int | None = None
+        self._count = 0
+
+    # ---- introspection ----------------------------------------------------
+
+    @property
+    def config(self) -> dict[str, Any]:
+        """The forecaster configuration (constructor arguments)."""
+        return dict(self._config)
+
+    @property
+    def registry(self) -> Mapping[str, int]:
+        """Registered channel name -> slot index (immutable mapping view)."""
+        return MappingProxyType(self._registry)
+
+    @property
+    def horizons(self) -> IntArray:
+        """Forecast horizons in minutes."""
+        return self._horizons
+
+    @property
+    def binary(self) -> BoolArray:
+        """Per-slot kind flags (True = binary channel)."""
+        return self._binary
+
+    @property
+    def state(self) -> EnsembleState:
+        """The mutable ensemble state (package-internal access)."""
+        return self._state
+
+    @property
+    def fourier(self) -> FloatArray:
+        """The Fourier basis used by the ELF learner."""
+        return self._fourier
+
+    @property
+    def timestamp(self) -> int | None:
+        """Minute of the last processed observation (None before the first)."""
+        return self._timestamp
+
+    @property
+    def count(self) -> int:
+        """Number of minutes processed."""
+        return self._count
+
+    @property
+    def generations(self) -> Mapping[str, int]:
+        """Registration generation counter per channel (checkpoint metadata)."""
+        return MappingProxyType(self._generations)
+
+    @property
+    def next_generation(self) -> int:
+        """The registration generation the next registered channel will receive."""
+        return self._next_generation
+
+    @property
+    def gate(self) -> bool:
+        """Whether the per-channel outlier gate is enabled."""
+        return self._config["gate"]
+
+    @property
+    def state_bytes(self) -> int:
+        """Total bytes of ensemble state (diagnostic; bounded by capacity)."""
+        total = sum(x.nbytes for x in state_arrays(self._state).values())
+        return int(total + self._binary.nbytes + self._fourier.nbytes)
+
+    # ---- learning ---------------------------------------------------------
+
+    def note_observation(self, timestamp: int) -> None:
+        """Advance the observation clock after a caller-driven :func:`step`.
+
+        Package-internal: :class:`echo.coupled.CoupledForecaster` runs the
+        kernels directly and records the minute here.
+        """
+        if self._timestamp is not None and timestamp != self._timestamp + 1:
+            raise ValueError("consecutive integer minutes required")
+        self._timestamp = timestamp
+        self._count += 1
+
+    def register(self, name: str, kind: str = "real") -> None:
+        """Bind ``name`` to a slot; ``kind`` is ``real`` or ``binary``.
+
+        Re-registering the same name/kind is a no-op. Existing channel state is
+        never touched by any register call.
+        """
+        if not name or kind not in ("real", "binary"):
+            raise ValueError("invalid name/type")
+        if name in self._registry:
+            if self._binary[self._registry[name]] != (kind == "binary"):
+                raise ValueError("retire to change type")
+            return
+        taken = set(self._registry.values())
+        free = [i for i in range(len(self._binary)) if i not in taken]
+        if not free:
+            raise ValueError("capacity exhausted; current learning unchanged")
+        j = free[0]
+        self._registry[name] = j
+        self._binary[j] = kind == "binary"
+        self._generations[name] = self._next_generation
+        self._next_generation += 1
+
+    def observe(self, timestamp: int, observations: dict[str, float | None]) -> None:
+        """Process one integer-minute report; the next call must be consecutive.
+
+        ``observations`` is ``{name: value or None}``. Unknown names raise
+        ``KeyError``; non-finite values and non-0/1 binary reports raise
+        ``ValueError``. Unreported channels simply stay nan for this minute.
+        """
+        if int(timestamp) != timestamp or (
+            self._timestamp is not None and timestamp != self._timestamp + 1
+        ):
+            raise ValueError("integer minute events required")
+        row = np.full(len(self._binary), np.nan)
+        for k, v in observations.items():
+            if k not in self._registry:
+                raise KeyError(k)
+            if v is None:
+                continue
+            v = float(v)
+            j = self._registry[k]
+            if not np.isfinite(v) or (self._binary[j] and v not in (0.0, 1.0)):
+                raise ValueError("invalid report")
+            row[j] = v
+        c = self._config
+        step(
+            row,
+            self._count,
+            self._binary,
+            self._horizons,
+            c["width"],
+            c["stride"],
+            c["learning_rate"],
+            c["half_life"],
+            c["risk_decay"],
+            c["gate"],
+            self._fourier,
+            self._state,
+            np.zeros((len(self._horizons), len(self._binary))),
+        )
+        self._timestamp = int(timestamp)
+        self._count += 1
+
+    # ---- queries ----------------------------------------------------------
+
+    def predict(self, delta_t: float, arm: str = "candidate") -> dict[str, float | None]:
+        """Per-channel blended forecast ``delta_t`` minutes ahead (a family of
+        piecewise-linear interpolations over the issued horizons).
+
+        ``arm`` names one of :data:`ARMS`; ``candidate`` is the risk-weighted
+        blend. Channels with no accepted value yet map to ``None``.
+        """
+        h = float(delta_t)
+        if not np.isfinite(h) or h < 0 or h > max(self._horizons):
+            raise ValueError("unsupported horizon")
+        if arm not in ARMS:
+            raise ValueError(f"unsupported arm {arm!r}")
+        a = ARMS.index(arm)
+        s = self._state
+        knots = np.concatenate((np.array([0.0]), self._horizons.astype(np.float64)))
+        return {
+            k: (
+                None
+                if not np.isfinite(value := s.last[j])
+                else float(
+                    np.interp(
+                        h,
+                        knots,
+                        np.concatenate(
+                            (np.array([float(value)]), s.current[a, :, j].astype(np.float64))
+                        ),
+                    )
+                )
+            )
+            for k, j in self._registry.items()
+        }
+
+    def time_to_threshold(
+        self,
+        name: str,
+        value: float,
+        direction: str = "above",
+        arm: str = "candidate",
+    ) -> dict[str, Any]:
+        """Minutes until ``name`` first reaches ``value`` on the chosen arm's
+        mean curve - inside the covered horizons; ``never_observed`` before
+        the first report; ``no_mean_curve_crossing`` (with ``censor_minutes``)
+        when the curve never reaches the value."""
+        if direction not in ("above", "below") or not np.isfinite(value):
+            raise ValueError("invalid query")
+        if name not in self._registry:
+            raise KeyError(name)
+        j = self._registry[name]
+        s = self._state
+        prev = float(s.last[j])
+        sign = 1 if direction == "above" else -1
+        if not np.isfinite(prev):
+            return {"minutes": None, "status": "never_observed"}
+        if sign * (prev - value) >= 0:
+            return {"minutes": 0.0, "status": "already_reached"}
+        old_t = 0.0
+        curve = s.current[ARMS.index(arm), :, j]
+        for h, p in zip(self._horizons, curve, strict=True):
+            p_float = float(p)
+            if sign * (p_float - value) >= 0:
+                return {
+                    "minutes": float(old_t + (value - prev) / (p_float - prev) * (h - old_t)),
+                    "status": "issued_mean_curve_crossing",
+                }
+            prev = p_float
+            old_t = float(h)
+        return {
+            "minutes": None,
+            "status": "no_mean_curve_crossing",
+            "censor_minutes": int(max(self._horizons)),
+        }
+
+    def retire(self, name: str) -> None:
+        """Unregister ``name`` and clear exactly its generation's state; other
+        channels keep every learned weight."""
+        if name not in self._registry:
+            raise KeyError(name)
+        j = self._registry.pop(name)
+        self._generations.pop(name)
+        self._binary[j] = False
+        fresh = allocate_state(
+            len(self._binary),
+            self._config["horizons"],
+            self._config["width"],
+            self._config["ridge"],
+        )
+        fresh_arrays = state_arrays(fresh)
+        current_arrays = state_arrays(self._state)
+        for field_name, axis in _CHANNEL_AXIS.items():
+            source = fresh_arrays[field_name]
+            current = current_arrays[field_name]
+            selector: list[slice | int] = [slice(None)] * current.ndim
+            selector[axis] = j
+            current[tuple(selector)] = source[tuple(selector)]
+
+    # ---- checkpoints --------------------------------------------------
+
+    def adopt_checkpoint(
+        self,
+        config: dict[str, Any],
+        binary: BoolArray,
+        state: EnsembleState,
+        registry: dict[str, int],
+        generations: dict[str, int],
+        next_generation: int,
+        timestamp: int | None,
+        count: int,
+    ) -> None:
+        """Adopt a complete checkpoint (package-internal reload surface used
+        by both ``load`` and the coupled layer's composed checkpoint)."""
+        hs = np.asarray(config["horizons"], dtype=np.int64)
+        if state.last.shape[0] != len(binary):
+            raise ValueError("state must cover the configured capacity")
+        if state.issued.shape[0] != int(max(hs)) + 1:
+            raise ValueError("issued ring must follow the configured horizons")
+        if len(set(registry.values())) != len(registry) or any(
+            j < 0 or j >= len(binary) for j in registry.values()
+        ):
+            raise ValueError("invalid registry")
+        self._config = dict(config)
+        self._horizons = hs
+        self._binary = binary.copy()
+        self._state = state
+        self._registry = dict(registry)
+        self._generations = dict(generations)
+        self._next_generation = next_generation
+        self._timestamp = timestamp
+        self._count = count
+
+    def save(self, path: str | Path) -> None:
+        """Write an ``echo.ensemble`` format-version-1 checkpoint (compressed
+        npz: metadata JSON + state arrays)."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        meta: dict[str, Any] = dict(
+            format="echo.ensemble",
+            format_version=1,
+            config=self.config,
+            registry=dict(self._registry),
+            generations=dict(self._generations),
+            next_generation=self._next_generation,
+            timestamp=self._timestamp,
+            count=self._count,
+        )
+        payload: dict[str, Any] = {"metadata": np.array(json.dumps(meta)), "binary": self._binary}
+        payload.update({checkpoint_key(k): v for k, v in state_arrays(self._state).items()})
+        with p.open("wb") as f:
+            np.savez_compressed(f, **payload)
+
+    @classmethod
+    def load(cls, path: str | Path) -> EnsembleForecaster:
+        """Load a checkpoint written by :meth:`save`, or a legacy
+        ``causal_online_suite`` v1 checkpoint (identical array layout)."""
+        with np.load(path, allow_pickle=False) as z:
+            meta = cast(dict[str, Any], json.loads(str(z["metadata"])))
+            if not (
+                meta.get("format") in ("echo.ensemble", "causal_online_suite")
+                and meta.get("format_version") == 1
+            ):
+                raise ValueError("explicit migration required")
+            probe = cls(**cast(dict[str, Any], meta["config"]))
+            references = state_arrays(probe._state)
+            rebuilt: dict[str, npt.NDArray[Any]] = {}
+            for name in STATE_FIELDS:
+                a: npt.NDArray[Any] = np.asarray(z[checkpoint_key(name)]).copy()
+                if references[name].dtype != a.dtype or references[name].shape != a.shape:
+                    raise ValueError(f"invalid checkpoint array {name}")
+                rebuilt[name] = a
+            state = EnsembleState(**rebuilt)  # pyright: ignore[reportArgumentType, reportCallIssue]
+            fresh = cls()
+            fresh.adopt_checkpoint(
+                config=dict(meta["config"]),
+                binary=np.asarray(z["binary"]).copy().astype(bool),
+                state=state,
+                registry=dict(cast(dict[str, int], meta["registry"])),
+                generations=dict(cast(dict[str, int], meta["generations"])),
+                next_generation=int(meta["next_generation"]),
+                timestamp=meta["timestamp"],
+                count=int(meta["count"]),
+            )
+            return fresh

@@ -9,28 +9,23 @@ no pretraining and no replay epochs.
 
 Arms (:data:`ARMS`): filtered persistence (the last accepted value), yesterday,
 7-day sample median, analog-day (yesterday's deviation from a similar day),
-four online learners (NLinear/DLinear-style one-pass adaptations, a masked
-direct-output Fourier learner, plus adaptive and cumulative seasonal-residual
-heads), day/median/analog change arms, and a risk-weighted candidate compiled
-from all of the above.
+four online learners (a fast local AR-RLS over fine lags 1..60 min, a DLinear-
+style moving-average adaptation, a masked direct-output Fourier learner, plus
+adaptive and cumulative seasonal-residual RLS heads with short-lag slopes),
+day/median/analog change arms, and a risk-weighted candidate compiled from all
+of the above.
 
 Contracts:
 
 - Deterministic: no ambient clocks, random sources or filesystems; all
   external inputs arrive as explicit arguments.
-- Channel independence: registering or retiring a channel never changes
-  existing channels' predictions. Cross-channel modelling is NOT claimed here
-  (that is the coupled layer's contract in :mod:`echo.coupled`).
 - Historical holds are estimates, never new labels; only accepted reports
-  train. The outlier gate can suppress a report per channel; rejected packets
-  are counted, never silently reinterpreted.
+  train, and deeply stale origins after multi-hour/day outages do not poison
+  risk or learner weights. The outlier gate can suppress a report per channel;
+  rejected packets are counted, never silently reinterpreted.
 - State is array-only and bounded: the history ring never grows with stream
   span. State tensors are owned by the forecaster instance; this module's
   kernels are the only writers.
-
-Wheel-note: array dtypes/shapes below are the checkpoint contract; the
-checkpoint layout is shared with the legacy lab writer (`n_weights`-style keys,
-see :data:`CHECKPOINT_KEYS`).
 """
 
 from __future__ import annotations
@@ -72,6 +67,11 @@ ARMS = (
 )
 """Arm names, in issued order; index 11 is the risk-weighted blend."""
 
+_AR_LAGS = (1, 2, 3, 5, 10, 20, 40, 60)
+_AR_FEATURES = 1 + len(_AR_LAGS)  # 9 features: bias + fine local lags
+_AR_HALF_LIFE = 2880.0  # 2-day forgetting for fast local AR-RLS
+_S_FEATURES = 18  # 15 original seasonal/analog features + 3 short lags (3, 5, 20)
+
 STATE_FIELDS = (
     "history",
     "ages",
@@ -86,6 +86,7 @@ STATE_FIELDS = (
     "packets",
     "rejections",
     "nlinear_weights",
+    "nlinear_precision",
     "dlinear_weights",
     "elf_weights",
     "elf_precision",
@@ -104,6 +105,7 @@ STATE_FIELDS = (
 
 CHECKPOINT_KEYS: dict[str, str] = {
     "nlinear_weights": "n_weights",
+    "nlinear_precision": "n_inverse",
     "dlinear_weights": "d_weights",
     "elf_weights": "e_weights",
     "elf_precision": "e_inverse",
@@ -115,8 +117,7 @@ CHECKPOINT_KEYS: dict[str, str] = {
 
 
 def checkpoint_key(name: str) -> str:
-    """Checkpoint array key for a :data:`STATE_FIELDS` entry (legacy names are
-    shared with the original lab writer; echo v1 uses the same layout)."""
+    """Checkpoint array key for a :data:`STATE_FIELDS` entry."""
     return CHECKPOINT_KEYS.get(name, name)
 
 
@@ -134,6 +135,7 @@ _CHANNEL_AXIS: dict[str, int] = {
     "packets": 0,
     "rejections": 0,
     "nlinear_weights": 1,
+    "nlinear_precision": 1,
     "dlinear_weights": 1,
     "elf_weights": 1,
     "elf_precision": 1,
@@ -174,6 +176,7 @@ class EnsembleState:
     packets: IntArray
     rejections: IntArray
     nlinear_weights: FloatArray
+    nlinear_precision: FloatArray
     dlinear_weights: FloatArray
     elf_weights: FloatArray
     elf_precision: FloatArray
@@ -221,24 +224,24 @@ def allocate_state(
     buckets = int(hs.max()) + 1
     h_count = len(hs)
     d = capacity
-    n_features = width + 1
     d_features = 2 * width + 2
-    s_features = 15
 
-    nlinear_weights = np.zeros((h_count, d, n_features))
+    nlinear_weights = np.zeros((h_count, d, _AR_FEATURES))
     dlinear_weights = np.zeros((h_count, d, d_features))
     for q in range(width):
         dlinear_weights[:, :, q] = 1.0 / width
         dlinear_weights[:, :, width + q] = 1.0 / width
-    analog_weights = np.zeros((h_count, d, s_features))
+    analog_weights = np.zeros((h_count, d, _S_FEATURES))
     # RLS precision: zeros + diagonal fill (matches the reference allocation);
     # np.empty would leave off-diagonals holding allocator garbage, and the
     # first recursive update reads the whole matrix through P @ x.
+    nlinear_precision = np.zeros((h_count, d, _AR_FEATURES, _AR_FEATURES))
     elf_precision = np.zeros((h_count, d, 24, 24))
-    analog_precision = np.zeros((h_count, d, s_features, s_features))
-    cumulative_precision = np.zeros((h_count, d, s_features, s_features))
+    analog_precision = np.zeros((h_count, d, _S_FEATURES, _S_FEATURES))
+    cumulative_precision = np.zeros((h_count, d, _S_FEATURES, _S_FEATURES))
     for h in range(h_count):
         for j in range(d):
+            np.fill_diagonal(nlinear_precision[h, j], 1.0 / ridge)
             np.fill_diagonal(elf_precision[h, j], 1.0 / ridge)
             np.fill_diagonal(analog_precision[h, j], 1.0 / ridge)
             np.fill_diagonal(cumulative_precision[h, j], 1.0 / ridge)
@@ -257,6 +260,7 @@ def allocate_state(
         packets=np.zeros(d, dtype=np.int64),
         rejections=np.zeros(d, dtype=np.int64),
         nlinear_weights=nlinear_weights,
+        nlinear_precision=nlinear_precision,
         dlinear_weights=dlinear_weights,
         elf_weights=np.zeros((h_count, d, 24)),
         elf_precision=elf_precision,
@@ -295,12 +299,18 @@ def history_value(
 
 
 def day_weights(
-    history: FloatArray, stamps: IntArray, scale: FloatArray, t: int
+    history: FloatArray,
+    stamps: IntArray,
+    scale: FloatArray,
+    t: int,
+    binary: BoolArray | None = None,
 ) -> tuple[FloatArray, float]:
     """Similarity of the state now to the state at ``t - (k+1)*1440``, k = 0..5,
-    over every finite channel: trajectory shape at lags (60, 120, 240, 480)
-    plus current level. Distances self-normalise (softmin with the median
-    distance as scale). Returns (weights, day-match confidence)."""
+    over finite real channels (falling back to all finite channels if none are
+    real): trajectory shape at lags (60, 120, 240, 480) plus current level.
+    Distances self-normalise (softmin with the median distance as scale).
+    Returns (weights, day-match confidence)."""
+    use_real_only = binary is not None and not bool(np.all(binary))
     dist = np.full(6, np.nan)
     for k in range(6):
         b = t - (k + 1) * 1440
@@ -309,6 +319,8 @@ def day_weights(
         total = 0.0
         n = 0
         for c in range(len(scale)):
+            if use_real_only and binary is not None and binary[c]:
+                continue
             xn = history_value(history, stamps, t, c, np.nan)
             xb = history_value(history, stamps, b, c, np.nan)
             if not (np.isfinite(xn) and np.isfinite(xb)):
@@ -320,6 +332,19 @@ def day_weights(
                 pb = history_value(history, stamps, b - lag, c, xb)
                 total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
                 n += 1
+        if n == 0 and use_real_only:
+            for c in range(len(scale)):
+                xn = history_value(history, stamps, t, c, np.nan)
+                xb = history_value(history, stamps, b, c, np.nan)
+                if not (np.isfinite(xn) and np.isfinite(xb)):
+                    continue
+                total += min(4.0, abs(xn - xb) / scale[c])
+                n += 1
+                for lag in (60, 120, 240, 480):
+                    pn = history_value(history, stamps, t - lag, c, xn)
+                    pb = history_value(history, stamps, b - lag, c, xb)
+                    total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
+                    n += 1
         if n > 0:
             dist[k] = total / n
     weights = np.zeros(6)
@@ -403,6 +428,23 @@ def seasons(
     return day, median, anchor + day - base, anchor + median - mbase, base, mbase, n / 7.0
 
 
+def ar_features(
+    history: FloatArray,
+    stamps: IntArray,
+    t: int,
+    j: int,
+    scale: float,
+    anchor: float,
+) -> FloatArray:
+    """Fast local AR-RLS feature vector: bias plus scaled fine-lag deltas."""
+    ax = np.zeros(_AR_FEATURES)
+    ax[0] = 1.0
+    for q, lag in enumerate(_AR_LAGS):
+        v = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
+        ax[1 + q] = max(-30.0, min(30.0, v))
+    return ax
+
+
 def context(
     history: FloatArray,
     ages: FloatArray,
@@ -420,23 +462,23 @@ def context(
 ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, float, float, bool]:
     """Deterministic, timestamp-checked context for the online learners.
 
-    Returns (nx, dx, ex, sx, anchor, scale-anchored window mean, valid). The
+    Returns (ax, dx, ex, sx, anchor, scale-anchored window mean, valid). The
     bounded encoding is a disclosed common numerical guard, not a claim.
     """
     anchor = history_value(history, stamps, t, j, np.nan)
-    nx = np.zeros(width + 1)
+    ax = np.zeros(_AR_FEATURES)
     dx = np.zeros(2 * width + 2)
     ex = np.zeros(24)
-    sx = np.zeros(15)
+    sx = np.zeros(_S_FEATURES)
     if not np.isfinite(anchor):
-        return nx, dx, ex, sx, 0.0, 0.0, False
+        return ax, dx, ex, sx, 0.0, 0.0, False
+    ax = ar_features(history, stamps, t, j, scale, anchor)
     win = np.empty(width)
     for q in range(width):
         past = history_value(history, stamps, t - (width - 1 - q) * stride, j, anchor)
         win[q] = (past - first) / scale
     # Bounded encoding is a disclosed common numerical guard, not a claim.
     win = np.clip(win, -30.0, 30.0)
-    anchored_mean = (anchor - first) / scale
     # Sequential mean accumulation matches the reference kernels' njit mean
     # (numpy's np.mean pairs up partial sums; one ulp here can flip the RLS
     # denominator through its knife edge thousands of minutes later).
@@ -444,9 +486,6 @@ def context(
     for q in range(width):
         total += win[q]
     mean = total / width
-    for q in range(width):
-        nx[q] = win[q] - anchored_mean
-    nx[width] = 1.0
     # DLinear moving-average decomposition with endpoint padding (kernel size 25).
     prefix = np.zeros(width + 1)
     for q in range(width):
@@ -485,9 +524,11 @@ def context(
     sx[12] = analog_change / scale
     sx[13] = analog_best / scale
     sx[14] = day_conf
-    for q in range(1, 15):
+    for q, lag in enumerate((3, 5, 20)):
+        sx[15 + q] = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
+    for q in range(1, _S_FEATURES):
         sx[q] = max(-30.0, min(30.0, sx[q]))
-    return nx, dx, ex, sx, anchor, first + scale * mean, True
+    return ax, dx, ex, sx, anchor, first + scale * mean, True
 
 
 def nlms(weights: FloatArray, features: FloatArray, y: float, lr: float) -> None:
@@ -545,6 +586,7 @@ def step(
     """
     d = len(s.last)
     h_count = len(hs)
+    span = len(s.stamps)
     issued_span = s.issued.shape[0]
     accepted = np.zeros(d, dtype=bool)
     for j in range(d):
@@ -565,17 +607,23 @@ def step(
         if not np.isfinite(s.last[j]):
             s.first[j] = v
             s.scale[j] = max(0.05 * abs(v), 0.1)
+    forget_ar = float(np.exp(-np.log(2.0) / _AR_HALF_LIFE))
+    forget_half = float(np.exp(-np.log(2.0) / half_life))
     # Mature labels update the old origin's deterministic, timestamp-checked
     # context. Held values are predictor inputs, never labels.
     for h in range(h_count):
         origin = t - int(hs[h])
         if origin < 0:
             continue
-        dwo, cfo = day_weights(s.history, s.stamps, s.scale, origin)
+        dwo, cfo = day_weights(s.history, s.stamps, s.scale, origin, binary)
+        max_stale = max(float(hs[h]), 180.0)
         for j in range(d):
             if not accepted[j]:
                 continue
-            nx, dx, ex, sx, anchor, mean, valid = context(
+            orig_age = s.ages[origin % span, j]
+            if not np.isfinite(orig_age) or orig_age > max_stale:
+                continue
+            ax, dx, ex, sx, anchor, mean, valid = context(
                 s.history,
                 s.ages,
                 s.stamps,
@@ -595,7 +643,8 @@ def step(
             actual = float(raw[j]) - adj[h, j]
             reference = s.risk_time[h, j]
             decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
-            alpha = 1.0 - np.exp(-max(1.0, t - reference) / decay)
+            dt_risk = min(max(1.0, t - reference), 0.1 * decay)
+            alpha = 1.0 - np.exp(-dt_risk / decay)
             issued_row = s.issued[origin % issued_span, h, j]
             for k in range(_ISSUED_ARMS):
                 p = float(issued_row[k])
@@ -608,7 +657,14 @@ def step(
                     s.risk[h, j, k] += (loss - s.risk[h, j, k]) * alpha
             s.risk_count[h, j] += 1
             s.risk_time[h, j] = t
-            nlms(s.nlinear_weights[h, j], nx, (actual - anchor) / s.scale[j], lr)
+            rls(
+                s.nlinear_weights[h, j],
+                s.nlinear_precision[h, j],
+                ax,
+                (actual - anchor) / s.scale[j],
+                forget_ar,
+                True,
+            )
             nlms(s.dlinear_weights[h, j], dx, (actual - s.first[j]) / s.scale[j], lr)
             rls(
                 s.elf_weights[h, j],
@@ -623,7 +679,7 @@ def step(
                 s.analog_precision[h, j],
                 sx,
                 (actual - anchor) / s.scale[j],
-                float(np.exp(-np.log(2.0) / half_life)),
+                forget_half,
                 True,
             )
             rls(
@@ -642,20 +698,20 @@ def step(
             s.last_time[j] = t
             s.low[j] = min(s.low[j], raw[j])
             s.high[j] = max(s.high[j], raw[j])
-    slot = t % len(s.stamps)
+    slot = t % span
     s.stamps[slot] = t
     s.history[slot] = s.last
     for j in range(d):
         s.ages[slot, j] = t - s.last_time[j] if np.isfinite(s.last[j]) else np.nan
     s.current[:] = np.nan
-    dwt, cft = day_weights(s.history, s.stamps, s.scale, t)
+    dwt, cft = day_weights(s.history, s.stamps, s.scale, t, binary)
     for j in range(d):
         if not np.isfinite(s.last[j]):
             continue
         anchor = float(s.last[j])
         span_lim = max(s.high[j] - s.low[j], s.scale[j])
         for h in range(h_count):
-            nx, dx, ex, sx, _anchor, mean, _valid = context(
+            ax, dx, ex, sx, _anchor, mean, _valid = context(
                 s.history,
                 s.ages,
                 s.stamps,
@@ -675,7 +731,7 @@ def step(
             pred[0] = anchor
             pred[1] = day
             pred[2] = med
-            pred[3] = anchor + s.scale[j] * numeric_dot(s.nlinear_weights[h, j], nx)
+            pred[3] = anchor + s.scale[j] * numeric_dot(s.nlinear_weights[h, j], ax)
             pred[4] = float(s.first[j]) + s.scale[j] * numeric_dot(s.dlinear_weights[h, j], dx)
             pred[5] = mean + s.scale[j] * numeric_dot(s.elf_weights[h, j], ex)
             pred[6] = anchor + s.scale[j] * numeric_dot(s.analog_weights[h, j], sx)
@@ -715,13 +771,12 @@ def step(
 
 
 class EnsembleForecaster:
-    """Channel-independent per-channel ensemble (the E, H, O of ECHO).
+    """Per-channel ensemble forecaster (the E, H, O of ECHO).
 
-    Finite resources, dynamic names, unchanged per-channel state on arrivals:
-    registering another channel never changes existing channel predictions -
-    an invariance purchased by channel independence, not inferred sensor
-    provenance. Cross-channel causal/dynamic modelling is NOT claimed by this
-    class; use :class:`echo.coupled.CoupledForecaster` for that.
+    Finite resources, dynamic names, bounded state. Registering a channel never
+    touches existing channels' learned weights or immediate predictions. For
+    full cross-channel coupled correction and held-input counterfactuals, use
+    :class:`echo.coupled.CoupledForecaster`.
 
     Public surface: ``register(name, kind)``, ``observe(timestamp, dict)``,
     ``predict(delta_t, arm)``, ``time_to_threshold(name, ...)``,
@@ -880,8 +935,10 @@ class EnsembleForecaster:
         ``KeyError``; non-finite values and non-0/1 binary reports raise
         ``ValueError``. Unreported channels simply stay nan for this minute.
         """
-        if int(timestamp) != timestamp or (
-            self._timestamp is not None and timestamp != self._timestamp + 1
+        if (
+            isinstance(timestamp, bool)
+            or int(timestamp) != timestamp
+            or (self._timestamp is not None and timestamp != self._timestamp + 1)
         ):
             raise ValueError("integer minute events required")
         row = np.full(len(self._binary), np.nan)
@@ -896,7 +953,8 @@ class EnsembleForecaster:
                 raise ValueError("invalid report")
             row[j] = v
         c = self._config
-        step(
+        step_impl = _acceleration.ensemble_step if self._backend == "numba" else step
+        step_impl(
             row,
             self._count,
             self._binary,
@@ -961,6 +1019,8 @@ class EnsembleForecaster:
         when the curve never reaches the value."""
         if direction not in ("above", "below") or not np.isfinite(value):
             raise ValueError("invalid query")
+        if arm not in ARMS:
+            raise ValueError(f"unsupported arm {arm!r}")
         if name not in self._registry:
             raise KeyError(name)
         j = self._registry[name]
@@ -1039,6 +1099,7 @@ class EnsembleForecaster:
         self._horizons = hs
         self._binary = binary.copy()
         self._state = state
+        self._fourier = fourier_basis(int(config["width"]))
         self._registry = dict(registry)
         self._generations = dict(generations)
         self._next_generation = next_generation
@@ -1046,13 +1107,13 @@ class EnsembleForecaster:
         self._count = count
 
     def save(self, path: str | Path) -> None:
-        """Write an ``echo.ensemble`` format-version-1 checkpoint (compressed
+        """Write an ``echo.ensemble`` format-version-2 checkpoint (compressed
         npz: metadata JSON + state arrays)."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         meta: dict[str, Any] = dict(
             format="echo.ensemble",
-            format_version=1,
+            format_version=2,
             config=self.config,
             registry=dict(self._registry),
             generations=dict(self._generations),
@@ -1066,30 +1127,25 @@ class EnsembleForecaster:
             np.savez_compressed(f, **payload)
 
     @classmethod
-    def load(cls, path: str | Path) -> EnsembleForecaster:
-        """Load a checkpoint written by :meth:`save`, or a legacy
-        ``causal_online_suite`` v1 checkpoint (identical array layout)."""
+    def load(cls, path: str | Path, backend: str = "auto") -> EnsembleForecaster:
+        """Load a checkpoint written by :meth:`save` (v2), or a legacy
+        ``echo.ensemble`` v1 / ``causal_online_suite`` v1 checkpoint."""
         with np.load(path, allow_pickle=False) as z:
             meta = cast(dict[str, Any], json.loads(str(z["metadata"])))
-            if not (
-                meta.get("format") in ("echo.ensemble", "causal_online_suite")
-                and meta.get("format_version") == 1
-            ):
+            fmt = meta.get("format")
+            ver = meta.get("format_version")
+            is_v2 = fmt == "echo.ensemble" and ver == 2
+            is_v1 = fmt in ("echo.ensemble", "causal_online_suite") and ver == 1
+            if not (is_v2 or is_v1):
                 raise ValueError("explicit migration required")
-            probe = cls(**cast(dict[str, Any], meta["config"]))
-            references = state_arrays(probe._state)
-            rebuilt: dict[str, npt.NDArray[Any]] = {}
-            for name in STATE_FIELDS:
-                a: npt.NDArray[Any] = np.asarray(z[checkpoint_key(name)]).copy()
-                if references[name].dtype != a.dtype or references[name].shape != a.shape:
-                    raise ValueError(f"invalid checkpoint array {name}")
-                rebuilt[name] = a
-            state = EnsembleState(**rebuilt)  # pyright: ignore[reportArgumentType, reportCallIssue]
-            fresh = cls()
+            config = dict(cast(dict[str, Any], meta["config"]))
+            fresh = cls(**config, backend=backend)
+            references = state_arrays(fresh._state)
+            rebuilt = rebuild_ensemble_state(z, "", references, legacy_v1=is_v1)
             fresh.adopt_checkpoint(
-                config=dict(meta["config"]),
+                config=config,
                 binary=np.asarray(z["binary"]).copy().astype(bool),
-                state=state,
+                state=rebuilt,
                 registry=dict(cast(dict[str, int], meta["registry"])),
                 generations=dict(cast(dict[str, int], meta["generations"])),
                 next_generation=int(meta["next_generation"]),
@@ -1097,3 +1153,38 @@ class EnsembleForecaster:
                 count=int(meta["count"]),
             )
             return fresh
+
+
+def rebuild_ensemble_state(
+    z: Any,
+    prefix: str,
+    references: Mapping[str, npt.NDArray[Any]],
+    legacy_v1: bool = False,
+) -> EnsembleState:
+    """Rebuild an :class:`EnsembleState` from checkpoint arrays (v2 strict, or
+    legacy v1 / ``causal_online_suite`` migration)."""
+    rebuilt: dict[str, npt.NDArray[Any]] = {}
+    for name in STATE_FIELDS:
+        ref = references[name]
+        key = f"{prefix}{checkpoint_key(name)}"
+        if legacy_v1 and name in ("nlinear_weights", "nlinear_precision"):
+            # Legacy v1 carried a 49-feat NLMS arm; start the 9-feat AR-RLS fresh.
+            rebuilt[name] = ref.copy()
+            continue
+        a: npt.NDArray[Any] = np.asarray(z[key]).copy()
+        if legacy_v1 and name in ("analog_weights", "cumulative_weights") and a.shape[-1] == 15:
+            out = ref.copy()
+            out[..., :15] = a
+            a = out
+        elif (
+            legacy_v1
+            and name in ("analog_precision", "cumulative_precision")
+            and a.shape[-2:] == (15, 15)
+        ):
+            out = ref.copy()
+            out[..., :15, :15] = a
+            a = out
+        if ref.dtype != a.dtype or ref.shape != a.shape:
+            raise ValueError(f"invalid checkpoint array {name}")
+        rebuilt[name] = a
+    return EnsembleState(**rebuilt)  # pyright: ignore[reportArgumentType, reportCallIssue]

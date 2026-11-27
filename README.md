@@ -13,8 +13,10 @@ Four ingredients under one API:
   yesterday, 7-day median, analog-day, and four online learners — blended by a
   risk-weighted softmin that favours the arms that have been right lately.
 - **Coupled**: a correction layer that looks at all channels together: pooled
-  cross-channel context conditions online ridge heads, behind a robust
-  admission gate with explicit startup quarantine.
+  cross-channel context conditions online ridge heads, online cross-channel
+  state fusion keeps silent real channels grounded in live real and binary
+  channels, all behind an age-aware robust admission gate with explicit startup
+  quarantine.
 - **History-based**: driven by what the house did over the last 7 days; state
   is a bounded ring plus fixed-width learner tensors (finite memory, moderate
   and configurable capacity).
@@ -32,7 +34,7 @@ Development (uv):
 
 ```bash
 uv sync --group dev --extra numba   # everything incl. the fast path
-uv run pytest                       # 28 tests, hermetic + deterministic
+uv run pytest                       # 41 tests, hermetic + deterministic
 uv run basedpyright src tests       # strict (0 errors)
 ```
 
@@ -59,6 +61,7 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # minutes or inf
 | --- | --- |
 | `echo.ensemble` | per-channel ensemble (`EnsembleForecaster`, `ARMS`, `HORIZONS`) |
 | `echo.coupled` | coupled correction, admission gate, `CoupledForecaster`, checkpoints |
+| `echo.fusion` | cross-channel state fusion for silent real channels (`FusionState`) |
 | `echo.whatif` | held-input step-response head (what-if), `LAGS`, `first_passage` |
 
 ## Contracts in one line each
@@ -78,16 +81,13 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # minutes or inf
 
 ECHO has two compute backends, selected per instance with `backend=`:
 
-- `"auto"` (default) uses the **numba** fused kernels when numba is installed, else the numpy port. Install the fast path with `pip install "echo[numba]"` (dev: `uv sync --extra numba`).
-- The backends share state and semantics: same validation, same checkpoints, same public API. The ensemble layer's float32 surfaces are bit-equal across backends; float64 coupled surfaces agree within FP tolerance (1e6-relative in the parity tests); the response head is bit-equal. Each backend is individually deterministic.
-- Measured on the proof machine: coupled minute-step 50.6 ms (numpy) vs 0.9 ms (numba); `predict_from` 5.4 ms vs 0.1 ms. On Atom-class hardware the python-glue overhead dominates, so the numba path is the recommended deployment default.
-- `src/echo/_fast.py` (the numba shim) is excluded from strict basedpyright (numba ships no stubs); its behavior is pinned by `tests/test_backends.py` and the differential script, which compares echo-numpy / echo-numba / and the numba reference cross-process.
+- **Backends**: `"auto"` (default) uses the **numba** fused kernels when numba is installed, else the numpy port. Install the fast path with `pip install "echo[numba]"` (dev: `uv sync --extra numba`).
+- The backends share state and semantics: same validation, same checkpoints, same public API. The ensemble layer's float32 surfaces are bit-equal across backends; float64 coupled surfaces agree within FP tolerance (`1e-6` relative in the parity tests). Each backend is individually deterministic.
+- `src/echo/_fast.py` (the numba shim) is excluded from strict basedpyright (numba ships no stubs); its behavior is pinned by `tests/test_backends.py`.
 
 ## Design notes
 
-- Runtime dependency: numpy only. The learning loops are vectorised numpy;
-  for home-scale capacities (default 32 slots) a minute step runs in
-  milliseconds on a laptop. Drop-in acceleration is out of scope by design.
+- Core runtime dependency: numpy only, with an optional `[numba]` fused-kernel fast path recommended on Atom-class hardware.
 - Deterministic and hermetic: no clocks, no random sources, no I/O at import
   or runtime; results depend only on the reports you feed in.
 - `py.typed` is shipped: the public API is fully annotated.

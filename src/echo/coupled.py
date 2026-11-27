@@ -3,15 +3,16 @@
 The ensemble layer forecasts every channel independently, from what each
 channel itself did. This module adds ECHO's C: a coupled correction that looks
 at all channels together. After the ensemble has issued its own per-channel
-candidate, a context of order statistics over every channel's current levels
-(the pooled context) conditions an online ridge head on the possible
-cross-channel structure; the same context is where the robust admission layer
-quarantines implausible packets before the ensemble ever sees them.
+candidate, a pooled cross-channel context — order statistics over non-saturating
+``arcsinh`` channel levels plus per-channel short-term velocities and binary
+duty cycles — conditions an online ridge head on the cross-channel structure;
+the same layer's robust admission gate quarantines implausible packets before
+the ensemble ever sees them.
 
 At issue time each target gets a risk-weighted blend between its own ensemble
-candidate and the coupled prediction, with an optional movement gate that
-pulls long-horizon blends toward the last anchor when little of the realised
-movement matches what a switch would explain.
+candidate and the coupled prediction, with an optional fast-MAE shrinkage gate
+that pulls long-horizon blends toward the last anchor when recent errors favour
+smaller moves across the target and the house.
 
 What-if support (``predict_from`` / ``time_to``): a pure, unlearned query
 against the trained state - held binary inputs drive the response head (which
@@ -19,15 +20,15 @@ learned, from real switches, what each input does to every real target at 12
 lags); everything else follows the trained dynamic forecast. Nothing is copied
 and nothing is learned by these queries.
 
-The pooled context is ``NPOOL + capacity`` wide, so its length always follows
-the slot capacity; checkpoints that predate capacity-following contexts load
-with the zero slots past capacity trimmed.
+The pooled context is ``NPOOL + 2 * capacity`` wide, so its length always
+follows the slot capacity; legacy v1 / ``coupled4g`` checkpoints load cleanly
+by embedding their narrower tensors into the leading slots.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -37,10 +38,10 @@ import numpy.typing as npt
 from numpy.lib.npyio import NpzFile
 
 from echo import _fast as _acceleration
+from echo import fusion as fs
 from echo import whatif as wi
 from echo._numeric import dot, rls_step
-from echo.ensemble import STATE_FIELDS as BASE_FIELDS
-from echo.ensemble import EnsembleForecaster, EnsembleState
+from echo.ensemble import HORIZONS, EnsembleForecaster, EnsembleState, rebuild_ensemble_state
 from echo.ensemble import checkpoint_key as base_checkpoint_key
 from echo.ensemble import state_arrays as base_state_arrays
 from echo.ensemble import step as ensemble_step
@@ -53,11 +54,15 @@ NPOOL = 22
 """Cross-channel summaries in the pooled context."""
 _FAST_HORIZON = 2  # horizon index (40 min at defaults) acting as the fast reference
 _LABEL_TRUST = 50  # response labels before arm-label surgery is applied
+_SHRINK_GRID: FloatArray = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.15], dtype=np.float64)
+"""Interior shrinkage grid evaluated by the online fast-MAE gate (clamped at 1.0)."""
+_CPL_PREC_INIT = 1.0
+"""Initial coupled RLS precision diagonal (ridge = 1.0)."""
 
 
 def n_context(d: int) -> int:
     """Width of the pooled context vector for ``d`` channels."""
-    return NPOOL + d
+    return NPOOL + 2 * d
 
 
 STATE_FIELDS = (
@@ -85,6 +90,10 @@ STATE_FIELDS = (
     "rejected_extreme",
     "move_ratio",
     "anchor_ring",
+    "gate_mae",
+    "gate_count",
+    "gate_clock",
+    "blended_ring",
 )
 """Canonical field order used for checkpointing."""
 
@@ -94,8 +103,14 @@ CHECKPOINT_KEYS: dict[str, str] = {
     name: ("W" if name == "weights" else "P" if name == "precision" else name)
     for name in STATE_FIELDS
 }
-# The lab writer (coupled4g v6-v8) used singular names for two tensors.
-LEGACY_CHECKPOINT_KEYS: dict[str, str] = {**CHECKPOINT_KEYS, "contexts": "context", "counts": "count"}
+# The lab writer (coupled4g v6-v8) used singular names for two tensors and
+# predated the fast-MAE shrinkage gate arrays.
+LEGACY_CHECKPOINT_KEYS: dict[str, str] = {
+    **CHECKPOINT_KEYS,
+    "contexts": "context",
+    "counts": "count",
+}
+_V2_ONLY_COUPLED_FIELDS = frozenset({"gate_mae", "gate_count", "gate_clock", "blended_ring"})
 # Checkpoint keys for the response head (as written by the lab writer).
 RESP_LEGACY_KEYS: dict[str, str] = dict(zip(wi.STATE_FIELDS, wi.LEGACY_KEYS, strict=True))
 
@@ -121,6 +136,12 @@ _CHANNEL_AXIS: dict[str, int] = {
     "trusted_count": 0,
     "reference_scale": 0,
     "rejected_extreme": 0,
+    "move_ratio": 0,
+    "anchor_ring": 1,
+    "gate_mae": 1,
+    "gate_count": 1,
+    "gate_clock": 1,
+    "blended_ring": 2,
 }
 
 
@@ -142,7 +163,7 @@ class CoupledState:
     bounds: FloatArray  # (B, d) per-channel coupled correction budget
     issued: FloatArray  # (B, H, d) coupled predictions, ring by minute
     weights: FloatArray  # (H, d, F) coupled ridge heads
-    precision: FloatArray  # (H, d, F, F) their RLS precision (init 10.0)
+    precision: FloatArray  # (H, d, F, F) their RLS precision (init 1.0)
     risk: FloatArray  # (H, d, 2) EWMA [base loss, coupled loss]
     counts: IntArray  # (H, d) int64 matured labels
     clock: FloatArray  # (H, d) minute of the last matured label
@@ -154,8 +175,12 @@ class CoupledState:
     trusted_count: IntArray  # (d,) int64 trusted reference samples
     reference_scale: FloatArray  # (d,) trusted scale used by the admission gate
     rejected_extreme: IntArray  # (d,) int64 extreme rejections
-    move_ratio: FloatArray  # (d,) EWMA of realised-to-forecast movement ratio
+    move_ratio: FloatArray  # (d,) retained legacy diagnostic
     anchor_ring: FloatArray  # (B, d) ensemble last value at context write time
+    gate_mae: FloatArray  # (H, d, 6) fast EWMA MAE across _SHRINK_GRID
+    gate_count: IntArray  # (H, d) int64 matured gate labels
+    gate_clock: FloatArray  # (H, d) minute of the last matured gate label
+    blended_ring: FloatArray  # (B, H, d) pre-gate blended predictions
 
 
 def allocate_state(d: int, H: int, B: int) -> CoupledState:
@@ -165,8 +190,7 @@ def allocate_state(d: int, H: int, B: int) -> CoupledState:
     precision = np.zeros((H, d, F, F))
     for h in range(H):
         for j in range(d):
-            for k in range(F):
-                precision[h, j, k, k] = 10.0
+            np.fill_diagonal(precision[h, j], _CPL_PREC_INIT)
     return CoupledState(
         buffer=np.full((d, 7), np.nan),
         raw_count=np.zeros(d, dtype=np.int64),
@@ -192,6 +216,10 @@ def allocate_state(d: int, H: int, B: int) -> CoupledState:
         rejected_extreme=np.zeros(d, dtype=np.int64),
         move_ratio=np.ones(d),
         anchor_ring=np.full((B, d), np.nan),
+        gate_mae=np.zeros((H, d, len(_SHRINK_GRID))),
+        gate_count=np.zeros((H, d), dtype=np.int64),
+        gate_clock=np.zeros((H, d)),
+        blended_ring=np.full((B, H, d), np.nan),
     )
 
 
@@ -227,17 +255,44 @@ def update(
     _shrink_weights(weights)
 
 
-def admit(raw: FloatArray, binary: BoolArray, state: CoupledState) -> FloatArray:
-    """Robust admission gate.
+def _softmin_grid(profile: FloatArray, scale_j: float) -> float:
+    """Softmin shrinkage weight over :data:`_SHRINK_GRID` (temperature 0.08 * best)."""
+    best = float(profile[0])
+    for gi in range(1, len(_SHRINK_GRID)):
+        val = float(profile[gi])
+        if val < best:
+            best = val
+    temp = max(0.08 * best, 0.001 * scale_j, 1e-10)
+    num = 0.0
+    den = 0.0
+    for gi in range(len(_SHRINK_GRID)):
+        w = float(np.exp(max(-50.0, -(float(profile[gi]) - best) / temp)))
+        num += w * float(_SHRINK_GRID[gi])
+        den += w
+    return num / den
+
+
+def admit(
+    raw: FloatArray,
+    binary: BoolArray,
+    state: CoupledState,
+    *,
+    t: int = -1,
+    last_time: IntArray | None = None,
+    xhat: FloatArray | None = None,
+) -> FloatArray:
+    """Robust admission gate with age-aware outage recovery.
 
     Binary channels must report 0 or 1 (otherwise the packet counts as
     clipped); real channels spend their first 20 reports in an explicit
     startup quarantine (unsupported, never imputed), then form a trusted
-    reference ring whose robust radius rejects or clips each further report.
-    Rejected packets never update the trusted reference and there is no
-    automatic reset: a long genuine discontinuity can be quarantined for as
-    long as it stays implausible. Returns the admitted vector (nan where
-    unsupported)."""
+    reference ring whose robust radius rejects extreme packets and softly
+    clips moderate spikes without lagging quiet or quantized sensors. After a
+    sustained gap (``age > 15`` minutes), the plausibility envelope widens
+    smoothly with ``sqrt(age)`` and also accepts readings consistent with the
+    cross-channel fused estimate ``xhat`` so legitimate post-outage returns
+    are admitted immediately while extreme spikes remain rejected.
+    Returns the admitted vector (nan where unsupported)."""
     out = np.full(len(raw), np.nan)
     for j in range(len(raw)):
         v = raw[j]
@@ -271,9 +326,24 @@ def admit(raw: FloatArray, binary: BoolArray, state: CoupledState) -> FloatArray
         n = min(63, int(state.trusted_count[j]))
         window = state.trusted_buffer[j, :n]
         loc = float(np.median(window))
-        mad = float(np.median(np.abs(window - loc)))
-        radius = max(12.0 * mad, 4.0 * state.reference_scale[j], 1e-9)
-        if abs(v - loc) > radius:
+        mad63 = float(np.median(np.abs(window - loc)))
+        ref_scale = float(state.reference_scale[j])
+        radius = max(12.0 * mad63, 4.0 * ref_scale, 1e-9)
+        age = (
+            t - int(last_time[j])
+            if (t >= 0 and last_time is not None and int(last_time[j]) >= 0)
+            else 0
+        )
+        if age > 15:
+            gap_allow = min(6.0, 0.5 * float(np.sqrt(age / 15.0))) * ref_scale
+            dist = abs(v - loc)
+            if xhat is not None and np.isfinite(xhat[j]):
+                dist = min(dist, abs(v - float(xhat[j])))
+            if dist > radius + gap_allow:
+                state.rejected_extreme[j] += 1
+                state.clipped[j] += 1
+                continue
+        elif abs(v - loc) > radius:
             state.rejected_extreme[j] += 1
             state.clipped[j] += 1
             continue
@@ -281,10 +351,16 @@ def admit(raw: FloatArray, binary: BoolArray, state: CoupledState) -> FloatArray
         state.buffer[j, slot] = v
         med = float(np.median(state.buffer[j]))
         mad = float(np.median(np.abs(state.buffer[j] - med)))
-        radius = 6.0 * mad + 1e-6 * max(1.0, abs(med))
-        clipped_value = max(med - radius, min(med + radius, v))
-        if clipped_value != v:
-            state.clipped[j] += 1
+        r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale)
+        if age >= 30 and abs(v - med) > r_clip:
+            # Post-outage recovery: re-anchor short ring instead of clipping back
+            # toward a stale pre-outage median.
+            state.buffer[j, :] = v
+            clipped_value = v
+        else:
+            clipped_value = max(med - r_clip, min(med + r_clip, v))
+            if clipped_value != v:
+                state.clipped[j] += 1
         state.trusted_buffer[j, int(state.trusted_count[j]) % 63] = v
         state.trusted_count[j] += 1
         out[j] = clipped_value
@@ -294,10 +370,11 @@ def admit(raw: FloatArray, binary: BoolArray, state: CoupledState) -> FloatArray
 def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
     """Pooled cross-channel context at minute ``t``.
 
-    Order statistics of every live channel's normalised level and its level
-    against six lagged readings, plus binary mean-level/activity and real
-    level/global summaries, then one normalised current level per slot (0 for
-    silent or unregistered slots). Capacity-bounded, schema-agnostic.
+    Order statistics over non-saturating ``arcsinh`` channel levels and six
+    lagged deltas, binary mean-level/activity and real level/day-deviation
+    summaries, per-slot current levels (centered binary or ``arcsinh`` real),
+    and per-slot short-term dynamics (15-min real velocity or 30-min binary
+    duty cycle). Capacity-bounded, schema-agnostic.
     """
     history = base.history
     stamps = base.stamps
@@ -305,6 +382,7 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
     first = base.first
     scale = base.scale
     d = len(last)
+    span = len(stamps)
     lags = (10, 20, 40, 120, 240, 480)
     high = np.zeros(7)
     low = np.zeros(7)
@@ -312,18 +390,24 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
         if not np.isfinite(last[j]):
             continue
         x = np.zeros(7)
-        x[0] = np.tanh((last[j] - first[j]) / scale[j])
+        if binary[j]:
+            x[0] = np.tanh((last[j] - first[j]) / scale[j])
+        else:
+            x[0] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
         for k in range(6):
             at = t - lags[k]
             v = last[j]
-            ring = at % len(stamps)
+            ring = at % span
             if at >= 0 and stamps[ring] == at and np.isfinite(history[ring, j]):
                 v = history[ring, j]
-            x[k + 1] = np.tanh((last[j] - v) / scale[j])
+            if binary[j]:
+                x[k + 1] = np.tanh((last[j] - v) / scale[j])
+            else:
+                x[k + 1] = np.arcsinh((last[j] - v) / scale[j]) / 3.0
         for k in range(7):
             high[k] = max(high[k], x[k])
             low[k] = min(low[k], x[k])
-    ans = np.zeros(NPOOL + d)
+    ans = np.zeros(n_context(d))
     ans[:7] = high
     ans[7:14] = low
     # level context: binary mean level & activity; real hi/lo/mean level and
@@ -332,11 +416,11 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
     bsum = 0.0
     bact = 0.0
     nr = 0
-    lhi = -1.0
-    llo = 1.0
+    lhi = -10.0
+    llo = 10.0
     lsum = 0.0
-    dhi = -1.0
-    dlo = 1.0
+    dhi = -10.0
+    dlo = 10.0
     dsum = 0.0
     for j in range(d):
         if not np.isfinite(last[j]):
@@ -345,23 +429,23 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
             nb += 1
             bsum += last[j]
             at = t - 120
-            ring = at % len(stamps)
+            ring = at % span
             v = last[j]
             if at >= 0 and stamps[ring] == at and np.isfinite(history[ring, j]):
                 v = history[ring, j]
             bact += abs(last[j] - v)
         else:
             nr += 1
-            level = np.tanh((last[j] - first[j]) / scale[j])
+            level = float(np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0)
             lhi = max(lhi, level)
             llo = min(llo, level)
             lsum += level
             at = t - 1440
-            ring = at % len(stamps)
+            ring = at % span
             v = last[j]
             if at >= 0 and stamps[ring] == at and np.isfinite(history[ring, j]):
                 v = history[ring, j]
-            deviation = np.tanh((last[j] - v) / scale[j])
+            deviation = float(np.arcsinh((last[j] - v) / scale[j]) / 3.0)
             dhi = max(dhi, deviation)
             dlo = min(dlo, deviation)
             dsum += deviation
@@ -378,7 +462,33 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
     # per-slot normalised current level (0 for silent/unregistered slots)
     for j in range(d):
         if np.isfinite(last[j]):
-            ans[NPOOL + j] = np.tanh((last[j] - first[j]) / scale[j])
+            if binary[j]:
+                ans[NPOOL + j] = 2.0 * last[j] - 1.0
+            else:
+                ans[NPOOL + j] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
+    # per-slot short-term dynamics: 15-min real velocity or 30-min binary duty cycle
+    for j in range(d):
+        if not np.isfinite(last[j]):
+            continue
+        if binary[j]:
+            acc = 0.0
+            cnt = 0
+            for lag in (1, 3, 5, 10, 15, 20, 25, 30):
+                at = t - lag
+                if at >= 0:
+                    r = at % span
+                    if stamps[r] == at and np.isfinite(history[r, j]):
+                        acc += history[r, j]
+                        cnt += 1
+            ans[NPOOL + d + j] = (2.0 * (acc / cnt) - 1.0) if cnt > 0 else (2.0 * last[j] - 1.0)
+        else:
+            at = t - 15
+            v = last[j]
+            if at >= 0:
+                r = at % span
+                if stamps[r] == at and np.isfinite(history[r, j]):
+                    v = history[r, j]
+            ans[NPOOL + d + j] = np.arcsinh((last[j] - v) / scale[j])
     return ans
 
 
@@ -402,9 +512,10 @@ def issue_from(
     switch like this one, from a pre-state like now."""
     W = resp.weights
     d = len(binary)
-    phi = np.zeros((1 + wi.NS) * (1 + d))
+    phi = np.zeros(wi.n_features(d))
     x = np.zeros(d)
     last = base.last
+    first = base.first
     scale = base.scale
     moved = force_response
     for i in range(d):
@@ -417,8 +528,19 @@ def issue_from(
         if binary[j] or not np.isfinite(last[j]):
             continue
         if moved:
-            wi.features(base.history, base.stamps, scale, binary, t, x, j, phi)
             for lag in range(len(wi.LAGS)):
+                wi.features(
+                    base.history,
+                    base.stamps,
+                    first,
+                    scale,
+                    binary,
+                    t,
+                    int(wi.LAGS[lag]),
+                    x,
+                    j,
+                    phi,
+                )
                 out[j, lag] = last[j] + scale[j] * max(-30.0, min(30.0, dot(W[j, lag], phi)))
             continue
         for lag in range(len(wi.LAGS)):
@@ -461,23 +583,32 @@ def step(
     fast_decay: float = 0.0,
     gate_alpha: float = 0.0,
     adjust_labels: bool = False,
+    fusion: fs.FusionState | None = None,
 ) -> FloatArray:
     """One coupled minute: admission, matured coupled labels at their origins,
     ensemble step (gate off: admission already handled it), pooled context,
-    then issue the coupled predictions and the risk-weighted blend.
+    coupled issuance, held-input response step, and cross-channel state fusion.
 
     ``budget`` is the per-channel coupled correction budget as a fraction of
-    the channel scale. ``gate_alpha`` >= 0 enables the movement gate (0
-    disables). With ``adjust_labels`` the realised held-input effect is
-    removed from every arm's label before use (the arms learn the state with
-    inputs held). Returns ``state.current`` (row 0 base candidates, row 1 the
-    blended value)."""
-    safe = admit(raw, binary, state)
+    the channel scale. ``gate_alpha`` > 0 enables the fast-MAE shrinkage gate
+    (0 disables; ``gate_alpha=0.1`` uses a 720-min EWMA decay). With
+    ``adjust_labels`` the realised held-input effect is removed from every
+    arm's label before use. Returns ``state.current`` (row 0 base candidates,
+    row 1 the blended value)."""
+    safe = admit(
+        raw,
+        binary,
+        state,
+        t=t,
+        last_time=fusion.last_time if fusion is not None else None,
+        xhat=fusion.xhat if fusion is not None else None,
+    )
     adj = np.zeros((len(hs), len(raw)))
     if adjust_labels:
         wi.adjust(
             base.history,
             base.stamps,
+            base.first,
             base.scale,
             binary,
             hs,
@@ -487,28 +618,41 @@ def step(
             resp,
             adj,
         )
+    span = len(base.stamps)
+    g_decay = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
+    forget_half = float(np.exp(-np.log(2.0) / half))
     for h in range(len(hs)):
         origin = t - int(hs[h])
         ring = origin % len(state.stamps)
         if origin < 0 or state.stamps[ring] != origin:
             continue
+        max_stale = max(float(hs[h]), 180.0)
         for j in range(len(raw)):
             base_value = state.bases[ring, h, j]
             bound = state.bounds[ring, j]
             if not np.isfinite(safe[j]) or not np.isfinite(base_value) or bound <= 0:
                 continue
+            orig_age = base.ages[origin % span, j]
+            if not np.isfinite(orig_age) or orig_age > max_stale:
+                continue
             y = safe[j] - adj[h, j]
-            if h == _FAST_HORIZON and gate_alpha > 0.0:
-                predicted = state.issued[ring, _FAST_HORIZON, j]
+            if gate_alpha > 0.0:
+                predicted = state.blended_ring[ring, h, j]
                 anchor_then = state.anchor_ring[ring, j]
-                if (
-                    np.isfinite(predicted)
-                    and np.isfinite(anchor_then)
-                    and abs(predicted - anchor_then) > 1e-6
-                ):
-                    ratio = min(2.0, abs(y - anchor_then) / abs(predicted - anchor_then))
-                    state.move_ratio[j] += gate_alpha * (ratio - state.move_ratio[j])
-            alpha = 1.0 - np.exp(-max(1.0, t - state.clock[h, j]) / decay)
+                if np.isfinite(predicted) and np.isfinite(anchor_then):
+                    dp = predicted - anchor_then
+                    dt_g = min(60.0, max(1.0, t - float(state.gate_clock[h, j])))
+                    ga = 1.0 - float(np.exp(-dt_g / g_decay))
+                    for gi in range(len(_SHRINK_GRID)):
+                        loss = abs(y - (anchor_then + float(_SHRINK_GRID[gi]) * dp))
+                        if state.gate_count[h, j] == 0:
+                            state.gate_mae[h, j, gi] = loss
+                        else:
+                            state.gate_mae[h, j, gi] += ga * (loss - state.gate_mae[h, j, gi])
+                    state.gate_count[h, j] += 1
+                    state.gate_clock[h, j] = t
+            dt_c = min(max(1.0, t - float(state.clock[h, j])), 0.1 * decay)
+            alpha = 1.0 - float(np.exp(-dt_c / decay))
             sample = np.array([abs(y - base_value), abs(y - state.issued[ring, h, j])])
             if state.counts[h, j] == 0:
                 state.risk[h, j] = sample
@@ -521,7 +665,7 @@ def step(
                 state.precision[h, j],
                 state.contexts[ring],
                 (y - base_value) / bound,
-                float(np.exp(-np.log(2.0) / half)),
+                forget_half,
             )
             state.labels[h, j] += 1
     ensemble_step(
@@ -547,6 +691,22 @@ def step(
     state.stamps[ring] = t
     state.current[:] = np.nan
     state.anchor_ring[ring] = base.last
+
+    # House-wide median shrinkage consensus across active real channels
+    g_house = np.ones(len(hs))
+    if gate_alpha > 0.0:
+        for h in range(min(_FAST_HORIZON, len(hs)), len(hs)):
+            vals = np.empty(len(raw))
+            cnt_g = 0
+            for c in range(len(raw)):
+                if not binary[c] and np.isfinite(base.last[c]) and state.gate_count[h, c] > 0:
+                    vals[cnt_g] = min(
+                        1.0, _softmin_grid(state.gate_mae[h, c], float(base.scale[c]))
+                    )
+                    cnt_g += 1
+            if cnt_g > 0:
+                g_house[h] = float(np.median(vals[:cnt_g]))
+
     for j in range(len(raw)):
         bound = budget * base.scale[j]
         state.bounds[ring, j] = bound
@@ -567,17 +727,30 @@ def step(
                 v = max(-30.0, min(30.0, (state.risk[h, j, 0] - state.risk[h, j, 1]) / temp))
                 blend = 1.0 / (1.0 + float(np.exp(-v)))
             state.current[0, h, j] = candidate
-            state.current[1, h, j] = candidate + blend * (coupled_prediction - candidate)
-            if gate_alpha > 0.0 and h >= 3 and np.isfinite(base.last[j]):
-                gate = min(1.0, float(state.move_ratio[j]))
-                state.current[1, h, j] = base.last[j] + gate * (
-                    state.current[1, h, j] - base.last[j]
-                )
+            blended = candidate + blend * (coupled_prediction - candidate)
+            state.blended_ring[ring, h, j] = blended
+            if (
+                gate_alpha > 0.0
+                and h >= 3
+                and np.isfinite(base.last[j])
+                and state.gate_count[h, j] > 0
+            ):
+                g_own = min(1.0, _softmin_grid(state.gate_mae[h, j], float(base.scale[j])))
+                g = 0.5 * g_own + 0.5 * float(g_house[h])
+                if len(hs) > _FAST_HORIZON and state.gate_count[_FAST_HORIZON, j] > 0:
+                    g_f = 0.5 * min(
+                        1.0,
+                        _softmin_grid(state.gate_mae[_FAST_HORIZON, j], float(base.scale[j])),
+                    ) + 0.5 * float(g_house[_FAST_HORIZON])
+                    g = min(g, g_f)
+                blended = base.last[j] + g * (blended - base.last[j])
+            state.current[1, h, j] = blended
     wi.step(
         base.history,
         base.ages,
         base.stamps,
         base.last,
+        base.first,
         base.scale,
         binary,
         t,
@@ -585,6 +758,8 @@ def step(
         resp,
         resp_forget,
     )
+    if fusion is not None:
+        fs.step(safe, t, binary, base.first, base.scale, base.low, base.high, fusion)
     return state.current
 
 
@@ -604,19 +779,31 @@ class CoupledForecaster:
     def __init__(
         self,
         capacity: int = 32,
-        budget: float = 0.1,
+        budget: float = 1.0,
         lam: float = 0.0,
         fast_decay: float = 0.0,
-        gate_alpha: float = 0.0,
+        gate_alpha: float = 0.1,
         adjust_labels: bool = False,
         backend: str = "auto",
+        horizons: Sequence[int] = HORIZONS,
+        width: int = 48,
+        stride: int = 30,
     ) -> None:
         if not np.isfinite(budget) or budget < 0:
             raise ValueError("invalid budget")
+        if not np.isfinite(gate_alpha) or gate_alpha < 0:
+            raise ValueError("invalid gate_alpha")
         # remove the realised input effect from the arms' labels (see model-lab notes)
         self.adjust_labels = bool(adjust_labels)
         self.backend = _acceleration.resolve(backend)
-        self.base = EnsembleForecaster(capacity=capacity, gate=False, backend=self.backend)
+        self.base = EnsembleForecaster(
+            capacity=capacity,
+            horizons=horizons,
+            width=width,
+            stride=stride,
+            gate=False,
+            backend=self.backend,
+        )
         self.extra = allocate_state(
             capacity, len(self.base.horizons), int(max(self.base.horizons)) + 1
         )
@@ -628,11 +815,17 @@ class CoupledForecaster:
         # to every real channel
         self.resp = wi.allocate_state(capacity, len(wi.LAGS), 0.1)
         self.resp_forget = float(np.exp(-np.log(2.0) / 4000.0))
+        # cross-channel state fusion: propagates silent real channels from all
+        # live real + binary channels so predict(0) and predict(delta_t) stay
+        # grounded during sensor outages
+        self.fusion = fs.allocate_state(capacity)
         # model horizon -> response lag index
-        horizons = self.base.horizons
-        if not all(int(h) in {int(v) for v in wi.LAGS} for h in horizons):
+        base_horizons = self.base.horizons
+        if not all(int(h) in {int(v) for v in wi.LAGS} for h in base_horizons):
             raise ValueError("base horizons must be a subset of the response lags")
-        self.hl = np.array([int(np.flatnonzero(h == wi.LAGS)[0]) for h in horizons], dtype=np.int64)
+        self.hl = np.array(
+            [int(np.flatnonzero(h == wi.LAGS)[0]) for h in base_horizons], dtype=np.int64
+        )
 
     @property
     def registry(self) -> Mapping[str, int]:
@@ -648,8 +841,10 @@ class CoupledForecaster:
         """Process one integer-minute report; consecutive minutes required.
         Same validation failure modes as the ensemble layer's ``observe``."""
         b = self.base
-        if int(timestamp) != timestamp or (
-            b.timestamp is not None and timestamp != b.timestamp + 1
+        if (
+            isinstance(timestamp, bool)
+            or int(timestamp) != timestamp
+            or (b.timestamp is not None and timestamp != b.timestamp + 1)
         ):
             raise ValueError("consecutive integer minutes required")
         raw = np.full(len(b.binary), np.nan)
@@ -686,15 +881,28 @@ class CoupledForecaster:
             self.fast_decay,
             self.gate_alpha,
             self.adjust_labels,
+            self.fusion,
         )
         b.note_observation(int(timestamp))
+
+    def _fused_anchor(self, j: int) -> float:
+        """Current cross-channel fused anchor for channel ``j`` (equals
+        ``base.state.last[j]`` whenever the channel reported fresh, and
+        propagates via :mod:`echo.fusion` while silent)."""
+        b = self.base
+        if not b.binary[j] and np.isfinite(self.fusion.xhat[j]):
+            return float(self.fusion.xhat[j])
+        return float(b.state.last[j])
 
     def predict(self, delta_t: float, arm: str = "coupled") -> dict[str, float | None]:
         """Per-channel forecast ``delta_t`` minutes ahead.
 
-        ``arm='coupled'`` (default) blends the ensemble candidate with the
-        coupled correction as learned; ``arm='base'`` returns the pure
-        ensemble candidate. Channels with no accepted value yet map to ``None``."""
+        ``arm='coupled'`` (default) uses cross-channel state fusion at
+        ``delta_t=0`` (propagating silent real channels from all other live
+        real and binary channels) and blends the ensemble candidate with the
+        coupled correction anchored to that fused state; ``arm='base'`` returns
+        the pure per-channel ensemble candidate. Channels with no accepted
+        value yet map to ``None``."""
         h = float(delta_t)
         b = self.base
         if not np.isfinite(h) or h < 0 or h > max(b.horizons):
@@ -705,20 +913,20 @@ class CoupledForecaster:
         a = arms[arm]
         knots = np.concatenate((np.array([0.0]), b.horizons.astype(np.float64)))
         s = b.state
-        return {
-            k: (
-                None
-                if not np.isfinite(s.last[j])
-                else float(
-                    np.interp(
-                        h,
-                        knots,
-                        np.concatenate((np.array([float(s.last[j])]), self.extra.current[a, :, j])),
-                    )
-                )
-            )
-            for k, j in b.registry.items()
-        }
+        out: dict[str, float | None] = {}
+        for k, j in b.registry.items():
+            if not np.isfinite(s.last[j]):
+                out[k] = None
+                continue
+            raw_last = float(s.last[j])
+            if a == 1:
+                anchor = self._fused_anchor(j)
+                shift = anchor - raw_last
+                vals = np.concatenate((np.array([anchor]), self.extra.current[a, :, j] + shift))
+            else:
+                vals = np.concatenate((np.array([raw_last]), self.extra.current[a, :, j]))
+            out[k] = float(np.interp(h, knots, vals))
+        return out
 
     def predict_from(
         self,
@@ -730,7 +938,7 @@ class CoupledForecaster:
         Paths for every real channel if the binary inputs in ``hold`` (name ->
         0/1) are held at those values from the next minute on; other inputs
         keep their current value. Returns ``{name: [(minutes, value), ...]}``
-        with the current anchor at minute 0. Nothing is learned or copied.
+        with the current fused anchor at minute 0. Nothing is learned or copied.
         With an empty hold this is the model's own forecast (inputs held where
         they are). ``response=True`` forces the switch-response path even when
         the hold does not move an input."""
@@ -758,15 +966,17 @@ class CoupledForecaster:
             out,
             bool(response),
         )
-        return {
-            k: (
-                None
-                if not np.isfinite(b.state.last[j]) or b.binary[j]
-                else [(0, float(b.state.last[j]))]
-                + [(int(wi.LAGS[i]), float(out[j, i])) for i in range(len(wi.LAGS))]
-            )
-            for k, j in b.registry.items()
-        }
+        paths: dict[str, list[tuple[int, float]] | None] = {}
+        for k, j in b.registry.items():
+            if not np.isfinite(b.state.last[j]) or b.binary[j]:
+                paths[k] = None
+                continue
+            anchor = self._fused_anchor(j)
+            shift = anchor - float(b.state.last[j])
+            paths[k] = [(0, anchor)] + [
+                (int(wi.LAGS[i]), float(out[j, i]) + shift) for i in range(len(wi.LAGS))
+            ]
+        return paths
 
     def time_to(
         self,
@@ -792,13 +1002,13 @@ class CoupledForecaster:
         )
 
     def retire(self, name: str) -> None:
-        """Unregister ``name``; clears that channel's coupled and response heads
-        exactly, leaving every other channel's learning untouched."""
+        """Unregister ``name``; clears that channel's coupled, gate, and
+        response state (both target rows and cross-channel feature columns so
+        reusing the freed slot starts completely clean)."""
         j = self.registry[name]
+        d = len(self.base.binary)
         self.base.retire(name)
-        fresh = allocate_state(
-            len(self.base.binary), len(self.base.horizons), int(max(self.base.horizons)) + 1
-        )
+        fresh = allocate_state(d, len(self.base.horizons), int(max(self.base.horizons)) + 1)
         arrays = state_arrays(self.extra)
         fresh_arrays = state_arrays(fresh)
         for field_name, axis in _CHANNEL_AXIS.items():
@@ -807,28 +1017,44 @@ class CoupledForecaster:
             selector: list[slice | int] = [slice(None)] * current.ndim
             selector[axis] = j
             current[tuple(selector)] = source[tuple(selector)]
+        # Clear retired channel's feature columns in every other channel's coupled head
+        for col in (NPOOL + j, NPOOL + d + j):
+            self.extra.weights[:, :, col] = 0.0
+            self.extra.precision[:, :, col, :] = 0.0
+            self.extra.precision[:, :, :, col] = 0.0
+            self.extra.precision[:, :, col, col] = _CPL_PREC_INIT
         self.extra.stamps[:] = -1
-        fresh_response = wi.allocate_state(len(self.base.binary), len(wi.LAGS), 0.1)
+        # Clear retired channel in whatif (both as target and as binary input)
+        fresh_response = wi.allocate_state(d, len(wi.LAGS), 0.1)
         self.resp.weights[j] = fresh_response.weights[j]
         self.resp.precision[j] = fresh_response.precision[j]
         self.resp.counts[j] = fresh_response.counts[j]
+        self.resp.held_levels[:, j] = 0.0
+        for m in range(1 + wi.NS):
+            col = wi.INPUT_OFFSET + m * d + j
+            self.resp.weights[:, :, col] = 0.0
+            self.resp.precision[:, :, col, :] = 0.0
+            self.resp.precision[:, :, :, col] = 0.0
+            self.resp.precision[:, :, col, col] = 10.0
+        fs.retire_slot(self.fusion, j)
 
     @property
     def state_bytes(self) -> int:
-        """Total bytes of held state (base ensemble + coupled + response)."""
+        """Total bytes of held state (base ensemble + coupled + response + fusion)."""
         extras = sum(x.nbytes for x in state_arrays(self.extra).values())
         responses = sum(x.nbytes for x in wi.state_arrays(self.resp).values())
-        return int(self.base.state_bytes + extras + responses)
+        fusions = sum(x.nbytes for x in fs.state_arrays(self.fusion).values())
+        return int(self.base.state_bytes + extras + responses + fusions)
 
     # ---- checkpoints --------------------------------------------------
 
     def save(self, path: str | Path) -> None:
-        """Write an ``echo.coupled`` format-version-1 checkpoint (compressed
-        npz: metadata JSON plus ``ens_``/``cpl_``/``rsp_`` prefixed arrays)."""
+        """Write an ``echo.coupled`` format-version-3 checkpoint (compressed
+        npz: metadata JSON plus ``ens_``/``cpl_``/``rsp_``/``fus_`` arrays)."""
         b = self.base
         meta: dict[str, Any] = dict(
             format="echo.coupled",
-            format_version=1,
+            format_version=3,
             adjust_labels=self.adjust_labels,
             budget=self.budget,
             lam=self.lam,
@@ -848,6 +1074,9 @@ class CoupledForecaster:
         arrays.update(
             {f"rsp_{RESP_LEGACY_KEYS[k]}": v for k, v in wi.state_arrays(self.resp).items()}
         )
+        arrays.update(
+            {f"fus_{fs.CHECKPOINT_KEYS[k]}": v for k, v in fs.state_arrays(self.fusion).items()}
+        )
         payload: dict[str, Any] = {"metadata": np.array(json.dumps(meta)), "binary": b.binary}
         payload.update(arrays)
         p = Path(path)
@@ -856,43 +1085,49 @@ class CoupledForecaster:
             np.savez_compressed(f, **payload)
 
     @classmethod
-    def load(cls, path: str | Path) -> CoupledForecaster:
-        """Load a checkpoint written by :meth:`save`, or a legacy ``coupled4g``
-        v6/v7/v8 checkpoint from the original lab stack."""
+    def load(cls, path: str | Path, backend: str = "auto") -> CoupledForecaster:
+        """Load a checkpoint written by :meth:`save` (v3), or a legacy
+        ``echo.coupled`` v1-v2 / ``coupled4g`` v6-v8 checkpoint."""
         with np.load(path, allow_pickle=False) as z:
             meta = cast(dict[str, Any], json.loads(str(z["metadata"])))
             tag = meta.get("format")
             version = meta.get("format_version")
-            if tag == "echo.coupled" and version == 1:
+            is_v3 = tag == "echo.coupled" and version == 3
+            is_v2 = tag == "echo.coupled" and version == 2
+            is_v1 = tag == "echo.coupled" and version == 1
+            is_lab = tag == "coupled4g" and version in (6, 7, 8)
+            is_modern = is_v3 or is_v2
+            if is_v3 or is_v2 or is_v1:
                 prefix = ("ens_", "cpl_", "rsp_")
-            elif tag == "coupled4g" and version in (6, 7, 8):
+            elif is_lab:
                 prefix = ("b_", "e_", "r_")
             else:
                 raise ValueError("explicit migration required")
+            config = dict(cast(dict[str, Any], meta["config"]))
             m = cls(
-                meta["config"]["capacity"],
-                float(meta["budget"]),
-                float(meta.get("lam", 0.0)),
-                float(meta.get("fast_decay", 0.0)),
-                float(meta.get("gate_alpha", 0.0)),
-                bool(meta.get("adjust_labels", False)),
+                capacity=int(config["capacity"]),
+                budget=float(meta["budget"]),
+                lam=float(meta.get("lam", 0.0)),
+                fast_decay=float(meta.get("fast_decay", 0.0)),
+                gate_alpha=float(meta.get("gate_alpha", 0.0)),
+                adjust_labels=bool(meta.get("adjust_labels", False)),
+                backend=backend,
+                horizons=cast(Sequence[int], config["horizons"]),
+                width=int(config["width"]),
+                stride=int(config["stride"]),
             )
             b = m.base
-            base_keys = {name: base_checkpoint_key(name) for name in BASE_FIELDS}
-            base_state = _rebuild_group(
-                z, prefix[0], BASE_FIELDS, base_state_arrays(b.state), base_keys, EnsembleState
+            base_state = rebuild_ensemble_state(
+                z, prefix[0], base_state_arrays(b.state), legacy_v1=not is_modern
             )
-            m.extra = _rebuild_group(
+            m.extra = _rebuild_coupled_group(
                 z,
                 prefix[1],
-                STATE_FIELDS,
                 state_arrays(m.extra),
-                LEGACY_CHECKPOINT_KEYS if tag == "coupled4g" else CHECKPOINT_KEYS,
-                CoupledState,
-                legacy_squeeze=True,
+                LEGACY_CHECKPOINT_KEYS if is_lab else CHECKPOINT_KEYS,
+                legacy=not is_modern,
             )
-            # coupled4g before v8 carried no what-if head (or one with fewer lags): start it fresh.
-            if tag != "coupled4g" or version >= 8:
+            if is_modern:
                 m.resp = _rebuild_group(
                     z,
                     prefix[2],
@@ -901,7 +1136,21 @@ class CoupledForecaster:
                     RESP_LEGACY_KEYS,
                     wi.WhatIfState,
                 )
-            config = cast(dict[str, Any], meta["config"])
+            elif not is_lab or (isinstance(version, int) and version >= 8):
+                # Legacy v1 / coupled4g v8 what-if head had 4+4*d features (no 6 context scalars):
+                # carry over the held-level ring and counts, embedding legacy weights/precision.
+                m.resp = _rebuild_legacy_whatif(z, prefix[2], wi.state_arrays(m.resp))
+            if is_v3:
+                m.fusion = _rebuild_group(
+                    z,
+                    "fus_",
+                    fs.STATE_FIELDS,
+                    fs.state_arrays(m.fusion),
+                    fs.CHECKPOINT_KEYS,
+                    fs.FusionState,
+                )
+            else:
+                fs.seed_from_base(m.fusion, base_state.last, base_state.last_time)
             b.adopt_checkpoint(
                 config=config,
                 binary=np.asarray(z["binary"]).copy().astype(bool),
@@ -922,25 +1171,88 @@ def _rebuild_group[StateT](
     references: Mapping[str, npt.NDArray[Any]],
     keys: Mapping[str, str],
     build: Callable[..., StateT],
-    legacy_squeeze: bool = False,
 ) -> StateT:
-    """Rebuild one state structure from checkpoint arrays after validation."""
+    """Rebuild one state structure strictly from v2 checkpoint arrays."""
     rebuilt: dict[str, npt.NDArray[Any]] = {}
     for name in field_names:
         a = np.asarray(z[f"{prefix}{keys[name]}"]).copy()
         ref = references[name]
-        if (
-            legacy_squeeze
-            and name in ("contexts", "weights", "precision")
-            and a.shape != ref.shape
-            and a.shape[-1] == 54
-            and ref.shape[-1] < 54
-        ):
-            # legacy checkpoints preceded the capacity-following context width:
-            # slots past capacity were always zero
-            f = ref.shape[-1]
-            a = a[..., :f] if name != "precision" else a[..., :f, :f]
         if a.shape != ref.shape or a.dtype != ref.dtype:
             raise ValueError(f"invalid tensor {name}")
         rebuilt[name] = a
     return build(**rebuilt)
+
+
+def _rebuild_coupled_group(
+    z: NpzFile,
+    prefix: str,
+    references: Mapping[str, npt.NDArray[Any]],
+    keys: Mapping[str, str],
+    legacy: bool = False,
+) -> CoupledState:
+    """Rebuild :class:`CoupledState`, migrating legacy v1 / ``coupled4g``
+    narrower context widths and missing v2 gate arrays cleanly."""
+    rebuilt: dict[str, npt.NDArray[Any]] = {}
+    d = references["raw_count"].shape[0]
+    legacy_f = NPOOL + d
+    for name in STATE_FIELDS:
+        ref = references[name]
+        key = f"{prefix}{keys[name]}"
+        if legacy and name in _V2_ONLY_COUPLED_FIELDS and key not in z.files:
+            rebuilt[name] = ref.copy()
+            continue
+        a = np.asarray(z[key]).copy()
+        if legacy and name in ("contexts", "weights", "precision") and a.shape != ref.shape:
+            # Trim pre-capacity-following 54-wide lab checkpoints, then embed into NPOOL+2*d
+            src_f = a.shape[-1]
+            if src_f == 54 and legacy_f < 54:
+                a = a[..., :legacy_f] if name != "precision" else a[..., :legacy_f, :legacy_f]
+                src_f = legacy_f
+            if src_f == legacy_f and ref.shape[-1] == NPOOL + 2 * d:
+                out = ref.copy()
+                if name == "precision":
+                    out[..., :src_f, :src_f] = a
+                else:
+                    out[..., :src_f] = a
+                a = out
+        if a.shape != ref.shape or a.dtype != ref.dtype:
+            raise ValueError(f"invalid tensor {name}")
+        rebuilt[name] = a
+    return CoupledState(**rebuilt)
+
+
+def _rebuild_legacy_whatif(
+    z: NpzFile,
+    prefix: str,
+    references: Mapping[str, npt.NDArray[Any]],
+) -> wi.WhatIfState:
+    """Migrate a legacy v1 / ``coupled4g`` v8 what-if head (``4 + 4*d`` features)
+    into the v2 layout (``10 + 4*d`` features)."""
+    d = references["counts"].shape[0]
+    old_f = (1 + wi.NS) * (1 + d)
+    rebuilt: dict[str, npt.NDArray[Any]] = {}
+    for name in wi.STATE_FIELDS:
+        ref = references[name]
+        key = f"{prefix}{RESP_LEGACY_KEYS[name]}"
+        if key not in z.files:
+            rebuilt[name] = ref.copy()
+            continue
+        a = np.asarray(z[key]).copy()
+        if name == "weights" and a.shape[-1] == old_f:
+            out = ref.copy()
+            out[..., : 1 + wi.NS] = a[..., : 1 + wi.NS]
+            out[..., wi.INPUT_OFFSET :] = a[..., 1 + wi.NS :]
+            a = out
+        elif name == "precision" and a.shape[-2:] == (old_f, old_f):
+            out = ref.copy()
+            s0 = 1 + wi.NS
+            off = wi.INPUT_OFFSET
+            out[..., :s0, :s0] = a[..., :s0, :s0]
+            out[..., :s0, off:] = a[..., :s0, s0:]
+            out[..., off:, :s0] = a[..., s0:, :s0]
+            out[..., off:, off:] = a[..., s0:, s0:]
+            a = out
+        if a.shape != ref.shape or a.dtype != ref.dtype:
+            raise ValueError(f"invalid tensor {name}")
+        rebuilt[name] = a
+    return wi.WhatIfState(**rebuilt)

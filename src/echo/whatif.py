@@ -10,15 +10,17 @@ combinations in the stream.
 Training sample (one per switch minute ``e``, per lag ``k``, per target that
 actually reported at ``e-1+k``):
 
-    features  phi = [1, slopes..., x_i..., x_i * slope_m ...]
+    features  phi = [1, slopes..., context..., x_i..., x_i * slope_m ...]
         slope_m = (y_j(e-1) - y_j(e-1-m)) / scale_j   pre-switch trend
+        context = [day_chg_k, med7_chg_k, rel_level, bin_frac, real_hi, real_lo]
         x_i     = mean(u_i[e..e-1+k]) - u_i(e-1)      realised held deviation
     label     (y_j(e-1+k) - y_j(e-1)) / scale_j
 
 Query at minute ``t`` with hold ``v``: ``x_i = v_i - u_i(t)`` and
 ``path(k) = y_j(t) + scale_j * W . phi``.
-Only the switch minute's pre-state is used as context, so the feedback loop
-that opens an input *because* the target moved is not in the regressor.
+Only the switch minute's pre-state and causal past-day baselines are used as
+context, so the feedback loop that opens an input *because* the target moved is
+not in the regressor.
 
 ``effect`` is the input-dependent part of that fit (the ``x`` terms only).
 Callers that adjust arm labels subtract the realised effect so their arms model
@@ -49,6 +51,11 @@ RING: int = int(LAGS.max()) + 16
 """Held-level ring length: the longest lag plus slack (496 minutes)."""
 NS: int = len(SLOPES)
 """Number of pre-switch trend features."""
+NCTX: int = 6
+"""Causal baseline & global pre-switch context scalars
+(day_chg, med7_chg, rel_level, bin_frac, real_hi, real_lo)."""
+INPUT_OFFSET: int = 1 + NS + NCTX
+"""Start index of the held-input terms ``x_i`` inside ``phi``."""
 
 STATE_FIELDS = ("weights", "precision", "counts", "held_levels", "switched", "stamps")
 """Canonical field order used for checkpointing."""
@@ -58,7 +65,7 @@ LEGACY_KEYS: tuple[str, ...] = ("W", "P", "count", "csum", "switched", "stamps")
 
 def n_features(n_channels: int) -> int:
     """Length of the regressor's feature vector for ``n_channels`` channels."""
-    return (1 + NS) * (1 + n_channels)
+    return INPUT_OFFSET + (1 + NS) * n_channels
 
 
 @dataclass(slots=True)
@@ -116,18 +123,43 @@ def history_at(history: FloatArray, stamps: IntArray, index: int, channel: int) 
     return history[slot, channel]
 
 
+def _med7_change(
+    history: FloatArray,
+    stamps: IntArray,
+    t: int,
+    j: int,
+    lag_k: int,
+    scale_j: float,
+) -> float:
+    """Causal 7-day median lag-``lag_k`` change in scaled units."""
+    vals = np.empty(7)
+    n = 0
+    for days in range(1, 8):
+        u = history_at(history, stamps, t - days * 1440, j)
+        v = history_at(history, stamps, t - days * 1440 + lag_k, j)
+        if np.isfinite(u) and np.isfinite(v):
+            vals[n] = (v - u) / scale_j
+            n += 1
+    if n == 0:
+        return 0.0
+    m = float(np.median(vals[:n]))
+    return max(-30.0, min(30.0, m))
+
+
 def features(
     history: FloatArray,
     stamps: IntArray,
+    first: FloatArray,
     scale: FloatArray,
     binary: BoolArray,
     t: int,
+    lag_k: int,
     x: FloatArray,
     j: int,
     phi: FloatArray,
 ) -> None:
-    """Fill ``phi`` for target ``j`` given held deviations ``x`` (one per input
-    slot), reading the pre-state at minute ``t``."""
+    """Fill ``phi`` for target ``j`` at lag ``lag_k`` given held deviations
+    ``x`` (one per input slot), reading the pre-state at minute ``t``."""
     d = len(scale)
     y0 = history_at(history, stamps, t, j)
     slopes = np.zeros(NS)
@@ -138,7 +170,43 @@ def features(
     phi[0] = 1.0
     for m in range(NS):
         phi[1 + m] = slopes[m]
-    offset = 1 + NS
+    pos = 1 + NS
+
+    # Causal diurnal baseline and target relative level (zero extra state)
+    yb_d = history_at(history, stamps, t - 1440, j)
+    yv_d = history_at(history, stamps, t - 1440 + lag_k, j)
+    if np.isfinite(yb_d) and np.isfinite(yv_d):
+        phi[pos] = max(-30.0, min(30.0, (yv_d - yb_d) / scale[j]))
+    else:
+        phi[pos] = 0.0
+    phi[pos + 1] = _med7_change(history, stamps, t, j, lag_k, float(scale[j]))
+    phi[pos + 2] = float(np.arcsinh((y0 - first[j]) / scale[j]) / 3.0) if np.isfinite(y0) else 0.0
+
+    # Global pre-switch state: active binary fraction and real channel extremes
+    n_bin = 0
+    bin_sum = 0.0
+    n_real = 0
+    real_hi = -10.0
+    real_lo = 10.0
+    for c in range(d):
+        vc = history_at(history, stamps, t, c)
+        if not np.isfinite(vc):
+            continue
+        if binary[c]:
+            n_bin += 1
+            bin_sum += vc
+        else:
+            n_real += 1
+            z = float(np.arcsinh((vc - first[c]) / scale[c]) / 3.0)
+            if z > real_hi:
+                real_hi = z
+            if z < real_lo:
+                real_lo = z
+    phi[pos + 3] = (bin_sum / n_bin) if n_bin > 0 else 0.0
+    phi[pos + 4] = real_hi if n_real > 0 else 0.0
+    phi[pos + 5] = real_lo if n_real > 0 else 0.0
+
+    offset = INPUT_OFFSET
     for i in range(d):
         xi = x[i] if binary[i] else 0.0
         phi[offset + i] = xi
@@ -151,6 +219,7 @@ def step(
     ages: FloatArray,
     stamps: IntArray,
     last: FloatArray,
+    first: FloatArray,
     scale: FloatArray,
     binary: BoolArray,
     t: int,
@@ -215,7 +284,7 @@ def step(
             y1 = last[j]
             if not (np.isfinite(y0) and np.isfinite(y1)):
                 continue
-            features(history, stamps, scale, binary, switch_minute - 1, x, j, phi)
+            features(history, stamps, first, scale, binary, switch_minute - 1, k, x, j, phi)
             rls_step(
                 state.weights[j, lag],
                 state.precision[j, lag],
@@ -231,6 +300,7 @@ def issue(
     history: FloatArray,
     stamps: IntArray,
     last: FloatArray,
+    first: FloatArray,
     scale: FloatArray,
     binary: BoolArray,
     t: int,
@@ -257,8 +327,8 @@ def issue(
             out[j, lag] = np.nan
         if binary[j] or not np.isfinite(last[j]):
             continue
-        features(history, stamps, scale, binary, t, x, j, phi)
         for lag in range(len(lags)):
+            features(history, stamps, first, scale, binary, t, int(lags[lag]), x, j, phi)
             out[j, lag] = last[j] + scale[j] * max(
                 -30.0, min(30.0, dot(state.weights[j, lag], phi))
             )
@@ -288,9 +358,11 @@ def first_passage(
 def effect(
     history: FloatArray,
     stamps: IntArray,
+    first: FloatArray,
     scale: FloatArray,
     binary: BoolArray,
     t0: int,
+    lag_k: int,
     x: FloatArray,
     j: int,
     weights: FloatArray,
@@ -298,9 +370,9 @@ def effect(
 ) -> float:
     """Input-dependent part of the fitted change of target ``j`` (in target
     units) for held deviations ``x``, with the pre-state read at minute ``t0``."""
-    features(history, stamps, scale, binary, t0, x, j, phi)
+    features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi)
     value = 0.0
-    for q in range(1 + NS, len(phi)):
+    for q in range(INPUT_OFFSET, len(phi)):
         value += weights[q] * phi[q]
     return scale[j] * max(-30.0, min(30.0, value))
 
@@ -344,6 +416,7 @@ def realized_x(
 def adjust(
     history: FloatArray,
     stamps: IntArray,
+    first: FloatArray,
     scale: FloatArray,
     binary: BoolArray,
     horizons: IntArray,
@@ -371,17 +444,21 @@ def adjust(
             adj[h, j] = 0.0
         if not realized_x(state.held_levels, state.stamps, history, stamps, binary, t0, t, cur, x):
             continue
+        lag_idx = int(horizon_lags[h])
+        lag_k = int(horizons[h])
         for j in range(d):
-            if binary[j] or counts[j, int(horizon_lags[h])] < _LABEL_TRUST:
+            if binary[j] or counts[j, lag_idx] < _LABEL_TRUST:
                 continue
             adj[h, j] = effect(
                 history,
                 stamps,
+                first,
                 scale,
                 binary,
                 t0,
+                lag_k,
                 x,
                 j,
-                weights[j, int(horizon_lags[h])],
+                weights[j, lag_idx],
                 phi,
             )

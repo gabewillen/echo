@@ -14,8 +14,9 @@ Design contract:
   column-accumulated mat-vec and python-ordered scalar dots instead; no
   ``np.clip`` (manual clamps); medians match numpy's value-unique order
   statistics. Elementwise updates use the same association order as the numpy
-  kernels. Scalar transcendental calls (``tanh``/``exp``) are library-level
-  ulp-equivalent, verified within FP tolerance by the differential suite.
+  kernels. Scalar transcendental calls (``tanh``/``arcsinh``/``exp``) are
+  library-level ulp-equivalent, verified within FP tolerance by the parity
+  suite.
 - Not covered by basedpyright strict (numba ships no stubs); behavior is
   pinned by :mod:`tests.test_backends` and ``scripts/equivalence_check.py``.
 """
@@ -30,6 +31,7 @@ import numpy.typing as npt
 if TYPE_CHECKING:  # annotations only; runtime imports stay lazy to avoid cycles
     from echo.coupled import CoupledState
     from echo.ensemble import EnsembleState
+    from echo.fusion import FusionState
     from echo.whatif import WhatIfState
 
 try:  # pragma: no cover - import path exercised in environments without numba
@@ -41,8 +43,12 @@ _PRECISION_CAP = 1e30
 _DIAG_CAP = 1000.0
 _LABEL_TRUST = 50
 _FAST_HORIZON = 2  # horizon index (40 min at defaults) acting as the fast reference
+_AR_HALF_LIFE = 2880.0
+_INPUT_OFFSET = 10  # 1 + NS(3) + NCTX(6)
 _LAGS_CONST = np.array([5, 10, 15, 20, 30, 40, 60, 90, 120, 180, 240, 480], dtype=np.int64)
 """Numba-side constant twin of echo.whatif.LAGS (same values, same order)."""
+_SHRINK_GRID = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.15], dtype=np.float64)
+"""Numba-side constant twin of echo.coupled._SHRINK_GRID."""
 
 # Type aliases reused for readability; numba specializes on runtime types.
 F = np.float64
@@ -72,20 +78,23 @@ if njit is not None:  # all kernels below compile lazily on first call
     # ---- shared numeric kernels (mirrors of echo._numeric) --------------
 
     @njit(cache=True)
-    def _dot(w, x):  # sequential accumulation, python order
+    def _dot(w, x):  # sequential accumulation, python order, exact-zero skip
         total = 0.0
         for i in range(len(x)):
-            total += w[i] * x[i]
+            xi = x[i]
+            if xi != 0.0:
+                total += w[i] * xi
         return total
 
     @njit(cache=True)
-    def _matvec(P, x):  # column accumulation: px[a] ascends in b, like the numpy kernel
+    def _matvec(P, x):  # column accumulation: px[a] ascends in b, skipping exact zeros
         f = x.shape[0]
         px = np.zeros(f)
         for b in range(f):
             xb = x[b]
-            for a in range(f):
-                px[a] += xb * P[a, b]
+            if xb != 0.0:
+                for a in range(f):
+                    px[a] += xb * P[a, b]
         return px
 
     @njit(cache=True)
@@ -105,7 +114,9 @@ if njit is not None:  # all kernels below compile lazily on first call
         px = _matvec(P, x)
         den = 1.0
         for a in range(f):
-            den += x[a] * px[a]
+            xa = x[a]
+            if xa != 0.0:
+                den += xa * px[a]
         if den < 1e-12:
             den = 1e-12
         error = y - _dot(w, x)
@@ -114,18 +125,26 @@ if njit is not None:  # all kernels below compile lazily on first call
                 error = error_clip
             elif error < -error_clip:
                 error = -error_clip
+        step_scale = error / den
         for a in range(f):
-            w[a] += px[a] * (error / den)
+            w[a] += px[a] * step_scale
+        for a in range(f):
+            pa = px[a]
+            if pa == 0.0:
+                if forget != 1.0:
+                    for b in range(f):
+                        P[a, b] = P[a, b] / forget
+            else:
+                for b in range(f):
+                    P[a, b] = (P[a, b] - pa * px[b] / den) / forget
+        _diag_cap(P)
         for a in range(f):
             for b in range(f):
-                offdiag = px[a] * px[b] / den
-                v = (P[a, b] - offdiag) / forget
+                v = P[a, b]
                 if v > _PRECISION_CAP:
-                    v = _PRECISION_CAP
+                    P[a, b] = _PRECISION_CAP
                 elif v < -_PRECISION_CAP:
-                    v = -_PRECISION_CAP
-                P[a, b] = v
-        _diag_cap(P)
+                    P[a, b] = -_PRECISION_CAP
 
     @njit(cache=True)
     def _nlms(w, x, y, lr):
@@ -155,7 +174,12 @@ if njit is not None:  # all kernels below compile lazily on first call
         return v
 
     @njit(cache=True)
-    def _day_weights(history, stamps, scale, t):
+    def _day_weights(history, stamps, scale, binary, t):
+        has_real = False
+        for c in range(scale.shape[0]):
+            if not binary[c]:
+                has_real = True
+                break
         dist = np.full(6, np.nan)
         span = stamps.shape[0]
         for k in range(6):
@@ -165,6 +189,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             total = 0.0
             n = 0
             for c in range(scale.shape[0]):
+                if has_real and binary[c]:
+                    continue
                 xn = _hv(history, stamps, t, c, np.nan)
                 xb = _hv(history, stamps, b, c, np.nan)
                 if not (np.isfinite(xn) and np.isfinite(xb)):
@@ -182,6 +208,25 @@ if njit is not None:  # all kernels below compile lazily on first call
                         d2 = 4.0
                     total += d2
                     n += 1
+            if n == 0 and has_real:
+                for c in range(scale.shape[0]):
+                    xn = _hv(history, stamps, t, c, np.nan)
+                    xb = _hv(history, stamps, b, c, np.nan)
+                    if not (np.isfinite(xn) and np.isfinite(xb)):
+                        continue
+                    d = abs(xn - xb) / scale[c]
+                    if d > 4.0:
+                        d = 4.0
+                    total += d
+                    n += 1
+                    for lag in (60, 120, 240, 480):
+                        pn = _hv(history, stamps, t - lag, c, xn)
+                        pb = _hv(history, stamps, b - lag, c, xb)
+                        d2 = abs((xn - pn) - (xb - pb)) / scale[c]
+                        if d2 > 4.0:
+                            d2 = 4.0
+                        total += d2
+                        n += 1
             if n > 0:
                 dist[k] = total / n
         weights = np.zeros(6)
@@ -261,16 +306,31 @@ if njit is not None:  # all kernels below compile lazily on first call
         return day, median, anchor + day - base, anchor + median - mbase, base, mbase, n / 7.0
 
     @njit(cache=True)
+    def _ar_features(history, stamps, t, j, scale, anchor):
+        ax = np.zeros(9)
+        ax[0] = 1.0
+        lags = (1, 2, 3, 5, 10, 20, 40, 60)
+        for q in range(8):
+            v = (anchor - _hv(history, stamps, t - lags[q], j, anchor)) / scale
+            if v > 30.0:
+                v = 30.0
+            elif v < -30.0:
+                v = -30.0
+            ax[1 + q] = v
+        return ax
+
+    @njit(cache=True)
     def _context(
         history, ages, stamps, t, j, width, stride, first, scale, horizon, fourier, day_w, day_conf
     ):
         anchor = _hv(history, stamps, t, j, np.nan)
-        nx = np.zeros(width + 1)
+        ax = np.zeros(9)
         dx = np.zeros(2 * width + 2)
         ex = np.zeros(24)
-        sx = np.zeros(15)
+        sx = np.zeros(18)
         if not np.isfinite(anchor):
-            return nx, dx, ex, sx, 0.0, 0.0, False
+            return ax, dx, ex, sx, 0.0, 0.0, False
+        ax = _ar_features(history, stamps, t, j, scale, anchor)
         win = np.empty(width)
         for q in range(width):
             past = _hv(history, stamps, t - (width - 1 - q) * stride, j, anchor)
@@ -280,14 +340,10 @@ if njit is not None:  # all kernels below compile lazily on first call
                 win[q] = 30.0
             elif win[q] < -30.0:
                 win[q] = -30.0
-        anchored_mean = (anchor - first) / scale
         total = 0.0
         for q in range(width):
             total += win[q]
         mean = total / width
-        for q in range(width):
-            nx[q] = win[q] - anchored_mean
-        nx[width] = 1.0
         prefix = np.zeros(width + 1)
         for q in range(width):
             prefix[q + 1] = prefix[q] + win[q]
@@ -330,12 +386,15 @@ if njit is not None:  # all kernels below compile lazily on first call
         sx[12] = analog_change / scale
         sx[13] = analog_best / scale
         sx[14] = day_conf
-        for q in range(1, 15):
+        slags = (3, 5, 20)
+        for q in range(3):
+            sx[15 + q] = (anchor - _hv(history, stamps, t - slags[q], j, anchor)) / scale
+        for q in range(1, 18):
             if sx[q] > 30.0:
                 sx[q] = 30.0
             elif sx[q] < -30.0:
                 sx[q] = -30.0
-        return nx, dx, ex, sx, anchor, first + scale * mean, True
+        return ax, dx, ex, sx, anchor, first + scale * mean, True
 
     # ---- fused ensemble step (mirror of echo.ensemble.step) --------------
 
@@ -371,6 +430,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             packets,
             rejections,
             n_weights,
+            n_inverse,
             d_weights,
             e_weights,
             e_inverse,
@@ -387,6 +447,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         ) = s_tuple
         d = last.shape[0]
         h_count = hs.shape[0]
+        span = stamps.shape[0]
         issued_span = issued.shape[0]
         accepted = np.zeros(d, np.bool_)
         for j in range(d):
@@ -407,15 +468,21 @@ if njit is not None:  # all kernels below compile lazily on first call
             if not np.isfinite(last[j]):
                 first[j] = v
                 scale[j] = max(0.05 * abs(v), 0.1)
+        forget_ar = np.exp(-np.log(2.0) / _AR_HALF_LIFE)
+        forget_half = np.exp(-np.log(2.0) / half_life)
         for h in range(h_count):
             origin = t - hs[h]
             if origin < 0:
                 continue
-            dwo, cfo = _day_weights(history, stamps, scale, origin)
+            dwo, cfo = _day_weights(history, stamps, scale, binary, origin)
+            max_stale = max(float(hs[h]), 180.0)
             for j in range(d):
                 if not accepted[j]:
                     continue
-                nx, dx, ex, sx, anchor, mean, valid = _context(
+                orig_age = ages[origin % span, j]
+                if not np.isfinite(orig_age) or orig_age > max_stale:
+                    continue
+                ax, dx, ex, sx, anchor, mean, valid = _context(
                     history,
                     ages,
                     stamps,
@@ -435,7 +502,11 @@ if njit is not None:  # all kernels below compile lazily on first call
                 actual = raw[j] - adj[h, j]
                 reference = risk_time[h, j]
                 decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
-                alpha = 1.0 - np.exp(-max(1.0, t - reference) / decay)
+                dt_risk = max(1.0, t - reference)
+                max_dt = 0.1 * decay
+                if dt_risk > max_dt:
+                    dt_risk = max_dt
+                alpha = 1.0 - np.exp(-dt_risk / decay)
                 issued_row = issued[origin % issued_span, h, j]
                 for k in range(11):
                     p = issued_row[k]
@@ -448,7 +519,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                         risk[h, j, k] += (loss - risk[h, j, k]) * alpha
                 risk_count[h, j] += 1
                 risk_time[h, j] = t
-                _nlms(n_weights[h, j], nx, (actual - anchor) / scale[j], lr)
+                _rls_k(
+                    n_weights[h, j],
+                    n_inverse[h, j],
+                    ax,
+                    (actual - anchor) / scale[j],
+                    forget_ar,
+                    20.0,
+                )
                 _nlms(d_weights[h, j], dx, (actual - first[j]) / scale[j], lr)
                 _rls_k(
                     e_weights[h, j], e_inverse[h, j], ex, (actual - mean) / scale[j], 1.0, np.nan
@@ -458,7 +536,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     a_inverse[h, j],
                     sx,
                     (actual - anchor) / scale[j],
-                    np.exp(-np.log(2.0) / half_life),
+                    forget_half,
                     20.0,
                 )
                 _rls_k(
@@ -478,7 +556,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     low[j] = raw[j]
                 if raw[j] > high[j]:
                     high[j] = raw[j]
-        slot = t % stamps.shape[0]
+        slot = t % span
         stamps[slot] = t
         for j in range(d):
             if np.isfinite(last[j]):
@@ -491,7 +569,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             for h in range(current.shape[1]):
                 for j in range(current.shape[2]):
                     current[row, h, j] = np.nan
-        dwt, cft = _day_weights(history, stamps, scale, t)
+        dwt, cft = _day_weights(history, stamps, scale, binary, t)
         for j in range(d):
             if not np.isfinite(last[j]):
                 continue
@@ -500,7 +578,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             if scale[j] > span_lim:
                 span_lim = scale[j]
             for h in range(h_count):
-                nx, dx, ex, sx, _anc, mean, _valid = _context(
+                ax, dx, ex, sx, _anc, mean, _valid = _context(
                     history,
                     ages,
                     stamps,
@@ -520,7 +598,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 pred[0] = anchor
                 pred[1] = day
                 pred[2] = med
-                pred[3] = anchor + scale[j] * _dot(n_weights[h, j], nx)
+                pred[3] = anchor + scale[j] * _dot(n_weights[h, j], ax)
                 pred[4] = first[j] + scale[j] * _dot(d_weights[h, j], dx)
                 pred[5] = mean + scale[j] * _dot(e_weights[h, j], ex)
                 pred[6] = anchor + scale[j] * _dot(a_weights[h, j], sx)
@@ -612,7 +690,26 @@ if njit is not None:  # all kernels below compile lazily on first call
     # ---- response head (mirror of echo.whatif) --------------------------
 
     @njit(cache=True)
-    def _rp_features(history, stamps, scale, binary, t, x, j, phi):
+    def _rp_med7_change(history, stamps, t, j, lag_k, scale_j):
+        vals = np.empty(7)
+        n = 0
+        for days in range(1, 8):
+            u = _hv(history, stamps, t - days * 1440, j, np.nan)
+            v = _hv(history, stamps, t - days * 1440 + lag_k, j, np.nan)
+            if np.isfinite(u) and np.isfinite(v):
+                vals[n] = (v - u) / scale_j
+                n += 1
+        if n == 0:
+            return 0.0
+        m = np.median(vals[:n].copy())
+        if m > 30.0:
+            m = 30.0
+        elif m < -30.0:
+            m = -30.0
+        return m
+
+    @njit(cache=True)
+    def _rp_features(history, stamps, first, scale, binary, t, lag_k, x, j, phi):
         d = scale.shape[0]
         y0 = _hv(history, stamps, t, j, np.nan)
         slopes = np.zeros(3)
@@ -629,7 +726,46 @@ if njit is not None:  # all kernels below compile lazily on first call
         phi[0] = 1.0
         for m in range(3):
             phi[1 + m] = slopes[m]
-        offset = 1 + 3
+
+        # Causal diurnal baseline and target relative level
+        yb_d = _hv(history, stamps, t - 1440, j, np.nan)
+        yv_d = _hv(history, stamps, t - 1440 + lag_k, j, np.nan)
+        dc = 0.0
+        if np.isfinite(yb_d) and np.isfinite(yv_d):
+            dc = (yv_d - yb_d) / scale[j]
+            if dc > 30.0:
+                dc = 30.0
+            elif dc < -30.0:
+                dc = -30.0
+        phi[4] = dc
+        phi[5] = _rp_med7_change(history, stamps, t, j, lag_k, scale[j])
+        phi[6] = np.arcsinh((y0 - first[j]) / scale[j]) / 3.0 if np.isfinite(y0) else 0.0
+
+        # Global pre-switch state
+        n_bin = 0
+        bin_sum = 0.0
+        n_real = 0
+        real_hi = -10.0
+        real_lo = 10.0
+        for c in range(d):
+            vc = _hv(history, stamps, t, c, np.nan)
+            if not np.isfinite(vc):
+                continue
+            if binary[c]:
+                n_bin += 1
+                bin_sum += vc
+            else:
+                n_real += 1
+                z = np.arcsinh((vc - first[c]) / scale[c]) / 3.0
+                if z > real_hi:
+                    real_hi = z
+                if z < real_lo:
+                    real_lo = z
+        phi[7] = (bin_sum / n_bin) if n_bin > 0 else 0.0
+        phi[8] = real_hi if n_real > 0 else 0.0
+        phi[9] = real_lo if n_real > 0 else 0.0
+
+        offset = _INPUT_OFFSET
         for i in range(d):
             xi = x[i] if binary[i] else 0.0
             phi[offset + i] = xi
@@ -637,7 +773,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 phi[offset + (1 + m) * d + i] = xi * slopes[m]
 
     @njit(cache=True)
-    def _rp_step(resp_tuple, history, ages, stamps, last, scale, binary, t, lags, forget):
+    def _rp_step(resp_tuple, history, ages, stamps, last, first, scale, binary, t, lags, forget):
         weights, precision, counts, held_levels, switched, rstamp = resp_tuple
         d = last.shape[0]
         ring = rstamp.shape[0]
@@ -659,7 +795,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     sw = True
         switched[slot] = sw
         rstamp[slot] = t
-        f_count = (1 + 3) * (1 + d)
+        f_count = _INPUT_OFFSET + 4 * d
         phi = np.zeros(f_count)
         x = np.zeros(d)
         for lag in range(lags.shape[0]):
@@ -690,7 +826,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 y1 = last[j]
                 if not (np.isfinite(y0) and np.isfinite(y1)):
                     continue
-                _rp_features(history, stamps, scale, binary, switch_minute - 1, x, j, phi)
+                _rp_features(history, stamps, first, scale, binary, switch_minute - 1, k, x, j, phi)
                 label = (y1 - y0) / scale[j]
                 if label > 30.0:
                     label = 30.0
@@ -724,23 +860,24 @@ if njit is not None:  # all kernels below compile lazily on first call
         return True
 
     @njit(cache=True)
-    def _rp_effect(history, stamps, scale, binary, t0, x, j, w_row, phi):
-        _rp_features(history, stamps, scale, binary, t0, x, j, phi)
+    def _rp_effect(history, stamps, first, scale, binary, t0, lag_k, x, j, w_row, phi):
+        _rp_features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi)
         value = 0.0
-        for q in range(1 + 3, phi.shape[0]):
+        for q in range(_INPUT_OFFSET, phi.shape[0]):
             value += w_row[q] * phi[q]
-        v = scale[j] * value
-        if v > 30.0:
-            v = 30.0
-        elif v < -30.0:
-            v = -30.0
-        return v
+        if value > 30.0:
+            value = 30.0
+        elif value < -30.0:
+            value = -30.0
+        return scale[j] * value
 
     @njit(cache=True)
-    def _rp_adjust(resp_tuple, history, stamps, scale, binary, horizons, horizon_lags, t, cur, adj):
+    def _rp_adjust(
+        resp_tuple, history, stamps, first, scale, binary, horizons, horizon_lags, t, cur, adj
+    ):
         weights, precision, counts, held_levels, switched, rstamp = resp_tuple
         d = scale.shape[0]
-        phi = np.zeros((1 + 3) * (1 + d))
+        phi = np.zeros(_INPUT_OFFSET + 4 * d)
         x = np.zeros(d)
         for h in range(horizons.shape[0]):
             t0 = t - horizons[h]
@@ -749,19 +886,35 @@ if njit is not None:  # all kernels below compile lazily on first call
             if not _rp_realized_x(held_levels, rstamp, history, stamps, binary, t0, t, cur, x):
                 continue
             lag = horizon_lags[h]
+            lag_k = horizons[h]
             for j in range(d):
                 if binary[j]:
                     continue
                 if counts[j, lag] < _LABEL_TRUST:
                     continue
                 adj[h, j] = _rp_effect(
-                    history, stamps, scale, binary, t0, x, j, weights[j, lag], phi
+                    history, stamps, first, scale, binary, t0, lag_k, x, j, weights[j, lag], phi
                 )
 
     # ---- coupled layer (mirror of echo.coupled kernels) --------------------
 
     @njit(cache=True)
-    def _admit(cpl_tuple, raw, binary):
+    def _softmin_grid(prof, scale_j):
+        best_g = prof[0]
+        for gi in range(1, _SHRINK_GRID.shape[0]):
+            if prof[gi] < best_g:
+                best_g = prof[gi]
+        temp_g = max(0.08 * best_g, 0.001 * scale_j, 1e-10)
+        gn = 0.0
+        gd = 0.0
+        for gi in range(_SHRINK_GRID.shape[0]):
+            wg = np.exp(max(-50.0, -(prof[gi] - best_g) / temp_g))
+            gn += wg * _SHRINK_GRID[gi]
+            gd += wg
+        return gn / gd
+
+    @njit(cache=True)
+    def _admit(cpl_tuple, raw, binary, t, last_time, xhat, use_fusion):
         (
             buffer_,
             raw_count,
@@ -787,6 +940,10 @@ if njit is not None:  # all kernels below compile lazily on first call
             rejected_extreme,
             move_ratio,
             anchor_ring,
+            gate_mae,
+            gate_count,
+            gate_clock,
+            blended_ring,
         ) = cpl_tuple
         out = np.full(raw.shape[0], np.nan)
         for j in range(raw.shape[0]):
@@ -821,55 +978,248 @@ if njit is not None:  # all kernels below compile lazily on first call
             n = min(63, trusted_count[j])
             window = trusted_buffer[j, :n].copy()
             loc = np.median(window)
-            mad = np.median(np.abs(window - loc))
-            radius = max(12.0 * mad, 4.0 * reference_scale[j], 1e-9)
-            if abs(v - loc) > radius:
+            mad63 = np.median(np.abs(window - loc))
+            ref_scale = reference_scale[j]
+            radius = max(12.0 * mad63, 4.0 * ref_scale, 1e-9)
+            age = t - last_time[j] if (use_fusion and t >= 0 and last_time[j] >= 0) else 0
+            if age > 15:
+                gap_allow = min(6.0, 0.5 * np.sqrt(age / 15.0)) * ref_scale
+                dist = abs(v - loc)
+                if np.isfinite(xhat[j]):
+                    d_x = abs(v - xhat[j])
+                    if d_x < dist:
+                        dist = d_x
+                if dist > radius + gap_allow:
+                    rejected_extreme[j] += 1
+                    clipped[j] += 1
+                    continue
+            elif abs(v - loc) > radius:
                 rejected_extreme[j] += 1
                 clipped[j] += 1
                 continue
             buffer_[j, trusted_count[j] % 7] = v
             med = np.median(buffer_[j])
             mad = np.median(np.abs(buffer_[j] - med))
-            radius = 6.0 * mad + 1e-6 * max(1.0, abs(med))
-            admitted = max(med - radius, min(med + radius, v))
-            if admitted != v:
-                clipped[j] += 1
+            r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale)
+            if age >= 30 and abs(v - med) > r_clip:
+                for q in range(7):
+                    buffer_[j, q] = v
+                admitted = v
+            else:
+                admitted = max(med - r_clip, min(med + r_clip, v))
+                if admitted != v:
+                    clipped[j] += 1
             trusted_buffer[j, trusted_count[j] % 63] = v
             trusted_count[j] += 1
             out[j] = admitted
         return out
 
     @njit(cache=True)
-    def _pool(t, base_tuple, binary):
+    def _fusion_step(fus_tuple, safe, t, binary, first, scale, low, high):
         (
-            history,
-            ages,
-            stamps,
-            last,
+            xhat,
+            rate_weights,
+            rate_precision,
+            eq_weights,
+            eq_precision,
+            rate_labels,
+            eq_labels,
+            ring,
+            ring_stamps,
+            phi_acc,
+            dt_acc,
+            last_obs,
             last_time,
-            first,
-            scale,
-            low,
-            high,
-            _pb,
-            _pkts,
-            _rej,
-            _n,
-            _d_w,
-            _e_w,
-            _e_p,
-            _a_w,
-            _a_p,
-            _c_w,
-            _c_p,
-            _issued,
-            _risk,
-            _rc,
-            _rt,
-            _cur,
-            _labels,
-        ) = base_tuple
+        ) = fus_tuple
+        d = safe.shape[0]
+        nf_r = 2 * d + 2
+        own_pos = nf_r - 1
+        nf_e = d + 1
+        forget_r = np.exp(-np.log(2.0) / 4320.0)
+        forget_e = np.exp(-np.log(2.0) / 10080.0)
+        min_damp = 0.002
+        eq_pull = 0.006
+        max_rate_scale = 0.15
+
+        live = np.empty(d, dtype=np.float64)
+        fresh_real = np.zeros(d, dtype=np.bool_)
+        n_fresh_real = 0
+        for j in range(d):
+            v = safe[j]
+            if np.isfinite(v) and not np.isfinite(xhat[j]):
+                xhat[j] = v
+                last_obs[j] = v
+                last_time[j] = t
+            live[j] = v if np.isfinite(v) else xhat[j]
+            if not binary[j] and np.isfinite(live[j]):
+                is_fresh = np.isfinite(v) or (last_time[j] >= 0 and (t - last_time[j]) <= 90)
+                fresh_real[j] = is_fresh
+                if is_fresh:
+                    n_fresh_real += 1
+
+        prev_t = t - 10
+        prev_slot = prev_t % 16
+        has_prev = prev_t >= 0 and ring_stamps[prev_slot] == prev_t
+        z_all = np.zeros(d, dtype=np.float64)
+        dz_all = np.zeros(d, dtype=np.float64)
+        blag_all = np.zeros(d, dtype=np.float64)
+        for j in range(d):
+            lv = live[j]
+            if binary[j]:
+                bsum = 0.0
+                bcnt = 0
+                for lag in range(4, 13):
+                    at = t - lag
+                    if at >= 0:
+                        sl = at % 16
+                        if ring_stamps[sl] == at and np.isfinite(ring[sl, j]):
+                            bsum += ring[sl, j]
+                            bcnt += 1
+                blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
+            elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
+                z_all[j] = np.arcsinh((lv - first[j]) / scale[j]) / 3.0
+                if has_prev and np.isfinite(ring[prev_slot, j]):
+                    dz_all[j] = np.arcsinh((lv - ring[prev_slot, j]) / scale[j])
+
+        phi_r = np.zeros(nf_r, dtype=np.float64)
+        phi_e = np.zeros(nf_e, dtype=np.float64)
+        avg_phi = np.empty(nf_r, dtype=np.float64)
+
+        for j in range(d):
+            v = safe[j]
+            if binary[j]:
+                if np.isfinite(v):
+                    xhat[j] = v
+                    last_obs[j] = v
+                    last_time[j] = t
+                continue
+            if not np.isfinite(xhat[j]) or not np.isfinite(first[j]) or scale[j] <= 0.0:
+                continue
+
+            sc_j = scale[j]
+            fi_j = first[j]
+            xh_j = xhat[j]
+
+            phi_r[0] = 1.0
+            phi_e[0] = 1.0
+            for k in range(d):
+                if k == j or not np.isfinite(live[k]):
+                    phi_r[1 + k] = 0.0
+                    phi_r[1 + d + k] = 0.0
+                    phi_e[1 + k] = 0.0
+                    continue
+                lv = live[k]
+                if binary[k]:
+                    phi_r[1 + k] = lv
+                    phi_r[1 + d + k] = blag_all[k]
+                    phi_e[1 + k] = 0.0
+                else:
+                    if np.isfinite(first[k]) and scale[k] > 0.0:
+                        sc_k = scale[k]
+                        fi_k = first[k]
+                        if (
+                            abs(fi_k - fi_j) <= 10.0 * sc_j
+                            and sc_k <= 5.0 * sc_j
+                            and sc_j <= 5.0 * sc_k
+                        ):
+                            phi_r[1 + k] = np.arcsinh((lv - xh_j) / sc_j) / 3.0
+                        else:
+                            phi_r[1 + k] = z_all[k]
+                    else:
+                        phi_r[1 + k] = 0.0
+                    phi_r[1 + d + k] = dz_all[k]
+                    phi_e[1 + k] = z_all[k]
+            phi_r[own_pos] = np.arcsinh((xh_j - fi_j) / sc_j) / 3.0
+
+            rate = 0.0
+            if rate_labels[j] >= 60:
+                acc = 0.0
+                for k in range(nf_r):
+                    wk = rate_weights[j, k]
+                    if k == own_pos and wk > -min_damp:
+                        wk = -min_damp
+                    acc += wk * phi_r[k]
+                rate = acc * sc_j
+                cap = max_rate_scale * sc_j
+                if rate > cap:
+                    rate = cap
+                elif rate < -cap:
+                    rate = -cap
+
+            n_fresh_other = n_fresh_real - (1 if fresh_real[j] else 0)
+            z_eq = xh_j
+            has_eq = False
+            if eq_labels[j] >= 60 and n_fresh_other >= 1:
+                se = _dot(eq_weights[j], phi_e)
+                if se > 2.5:
+                    se = 2.5
+                elif se < -2.5:
+                    se = -2.5
+                z_eq = fi_j + sc_j * np.sinh(se * 3.0)
+                has_eq = True
+
+            for k in range(nf_r):
+                phi_acc[j, k] += phi_r[k]
+            dt_acc[j] += 1
+
+            if np.isfinite(v):
+                dt = dt_acc[j]
+                if 1 <= dt <= 60 and np.isfinite(last_obs[j]):
+                    avg_rate_n = ((v - last_obs[j]) / dt) / sc_j
+                    if abs(avg_rate_n) <= max_rate_scale:
+                        inv_dt = 1.0 / dt
+                        for k in range(nf_r):
+                            avg_phi[k] = phi_acc[j, k] * inv_dt
+                        _rls_k(
+                            rate_weights[j],
+                            rate_precision[j],
+                            avg_phi,
+                            avg_rate_n,
+                            forget_r,
+                            max_rate_scale,
+                        )
+                        if rate_weights[j, own_pos] > -min_damp:
+                            rate_weights[j, own_pos] = -min_damp
+                        rate_labels[j] += 1
+                if t % 5 == 0 and n_fresh_other >= 1:
+                    tgt_e = np.arcsinh((v - fi_j) / sc_j) / 3.0
+                    _rls_k(eq_weights[j], eq_precision[j], phi_e, tgt_e, forget_e, 1.0)
+                    eq_labels[j] += 1
+                xhat[j] = v
+                last_obs[j] = v
+                last_time[j] = t
+                for k in range(nf_r):
+                    phi_acc[j, k] = 0.0
+                dt_acc[j] = 0
+            else:
+                nx = xh_j + rate
+                if has_eq:
+                    nx += eq_pull * (z_eq - nx)
+                lo_b = low[j] - 4.0 * sc_j if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
+                hi_b = high[j] + 4.0 * sc_j if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+                if nx < lo_b:
+                    nx = lo_b
+                elif nx > hi_b:
+                    nx = hi_b
+                xhat[j] = nx
+                if dt_acc[j] > 60:
+                    for k in range(nf_r):
+                        phi_acc[j, k] = 0.0
+
+        slot = t % 16
+        for j in range(d):
+            ring[slot, j] = xhat[j]
+        ring_stamps[slot] = t
+
+    @njit(cache=True)
+    def _pool(t, base_tuple, binary):
+        history = base_tuple[0]
+        stamps = base_tuple[2]
+        last = base_tuple[3]
+        first = base_tuple[5]
+        scale = base_tuple[6]
         d = last.shape[0]
+        span = stamps.shape[0]
         lags = (10, 20, 40, 120, 240, 480)
         high_f = np.zeros(7)
         low_f = np.zeros(7)
@@ -877,31 +1227,37 @@ if njit is not None:  # all kernels below compile lazily on first call
             if not np.isfinite(last[j]):
                 continue
             x = np.zeros(7)
-            x[0] = np.tanh((last[j] - first[j]) / scale[j])
+            if binary[j]:
+                x[0] = np.tanh((last[j] - first[j]) / scale[j])
+            else:
+                x[0] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
             for k in range(6):
                 at = t - lags[k]
                 v = last[j]
-                at_ring = at % stamps.shape[0]
+                at_ring = at % span
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
                     v = history[at_ring, j]
-                x[k + 1] = np.tanh((last[j] - v) / scale[j])
+                if binary[j]:
+                    x[k + 1] = np.tanh((last[j] - v) / scale[j])
+                else:
+                    x[k + 1] = np.arcsinh((last[j] - v) / scale[j]) / 3.0
             for k in range(7):
                 if x[k] > high_f[k]:
                     high_f[k] = x[k]
                 if x[k] < low_f[k]:
                     low_f[k] = x[k]
-        ans = np.zeros(22 + d)
+        ans = np.zeros(22 + 2 * d)
         ans[:7] = high_f
         ans[7:14] = low_f
         nb = 0
         bsum = 0.0
         bact = 0.0
         nr = 0
-        lhi = -1.0
-        llo = 1.0
+        lhi = -10.0
+        llo = 10.0
         lsum = 0.0
-        dhi = -1.0
-        dlo = 1.0
+        dhi = -10.0
+        dlo = 10.0
         dsum = 0.0
         for j in range(d):
             if not np.isfinite(last[j]):
@@ -910,25 +1266,25 @@ if njit is not None:  # all kernels below compile lazily on first call
                 nb += 1
                 bsum += last[j]
                 at = t - 120
-                at_ring = at % stamps.shape[0]
+                at_ring = at % span
                 v = last[j]
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
                     v = history[at_ring, j]
                 bact += abs(last[j] - v)
             else:
                 nr += 1
-                level = np.tanh((last[j] - first[j]) / scale[j])
+                level = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
                 if level > lhi:
                     lhi = level
                 if level < llo:
                     llo = level
                 lsum += level
                 at = t - 1440
-                at_ring = at % stamps.shape[0]
+                at_ring = at % span
                 v = last[j]
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
                     v = history[at_ring, j]
-                deviation = np.tanh((last[j] - v) / scale[j])
+                deviation = np.arcsinh((last[j] - v) / scale[j]) / 3.0
                 if deviation > dhi:
                     dhi = deviation
                 if deviation < dlo:
@@ -946,7 +1302,32 @@ if njit is not None:  # all kernels below compile lazily on first call
             ans[21] = dsum / nr
         for j in range(d):
             if np.isfinite(last[j]):
-                ans[22 + j] = np.tanh((last[j] - first[j]) / scale[j])
+                if binary[j]:
+                    ans[22 + j] = 2.0 * last[j] - 1.0
+                else:
+                    ans[22 + j] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
+        for j in range(d):
+            if not np.isfinite(last[j]):
+                continue
+            if binary[j]:
+                acc = 0.0
+                cnt = 0
+                for lag in (1, 3, 5, 10, 15, 20, 25, 30):
+                    at = t - lag
+                    if at >= 0:
+                        r = at % span
+                        if stamps[r] == at and np.isfinite(history[r, j]):
+                            acc += history[r, j]
+                            cnt += 1
+                ans[22 + d + j] = (2.0 * (acc / cnt) - 1.0) if cnt > 0 else (2.0 * last[j] - 1.0)
+            else:
+                at = t - 15
+                v = last[j]
+                if at >= 0:
+                    r = at % span
+                    if stamps[r] == at and np.isfinite(history[r, j]):
+                        v = history[r, j]
+                ans[22 + d + j] = np.arcsinh((last[j] - v) / scale[j])
         return ans
 
     @njit(cache=True)
@@ -967,6 +1348,8 @@ if njit is not None:  # all kernels below compile lazily on first call
         base_tuple,
         cpl_tuple,
         resp_tuple,
+        fus_tuple,
+        use_fusion,
         raw,
         t,
         binary,
@@ -1010,14 +1393,19 @@ if njit is not None:  # all kernels below compile lazily on first call
             rejected_extreme,
             move_ratio,
             anchor_ring,
+            gate_mae,
+            gate_count,
+            gate_clock,
+            blended_ring,
         ) = cpl_tuple
-        safe = _admit(cpl_tuple, raw, binary)
+        safe = _admit(cpl_tuple, raw, binary, t, fus_tuple[12], fus_tuple[0], use_fusion)
         adj = np.zeros((hs.shape[0], raw.shape[0]))
         if adjust_labels:
             _rp_adjust(
                 resp_tuple,
                 base_tuple[0],
                 base_tuple[2],
+                base_tuple[5],
                 base_tuple[6],
                 binary,
                 hs,
@@ -1026,30 +1414,47 @@ if njit is not None:  # all kernels below compile lazily on first call
                 safe,
                 adj,
             )
+        base_ages = base_tuple[1]
+        base_span = base_tuple[2].shape[0]
+        g_decay = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
+        forget_half = np.exp(-np.log(2.0) / half)
         for h in range(hs.shape[0]):
             origin = t - hs[h]
             ring = origin % stamps.shape[0]
             if origin < 0 or stamps[ring] != origin:
                 continue
+            max_stale = max(float(hs[h]), 180.0)
             for j in range(raw.shape[0]):
                 base_value = bases[ring, h, j]
                 bound = bounds[ring, j]
                 if not np.isfinite(safe[j]) or not np.isfinite(base_value) or bound <= 0:
                     continue
+                orig_age = base_ages[origin % base_span, j]
+                if not np.isfinite(orig_age) or orig_age > max_stale:
+                    continue
                 y = safe[j] - adj[h, j]
-                if h == _FAST_HORIZON and gate_alpha > 0.0:
-                    predicted = issued[ring, _FAST_HORIZON, j]
+                if gate_alpha > 0.0:
+                    predicted = blended_ring[ring, h, j]
                     anchor_then = anchor_ring[ring, j]
-                    if (
-                        np.isfinite(predicted)
-                        and np.isfinite(anchor_then)
-                        and abs(predicted - anchor_then) > 1e-6
-                    ):
-                        ratio = abs(y - anchor_then) / abs(predicted - anchor_then)
-                        if ratio > 2.0:
-                            ratio = 2.0
-                        move_ratio[j] += gate_alpha * (ratio - move_ratio[j])
-                alpha = 1.0 - np.exp(-max(1.0, t - clock[h, j]) / decay)
+                    if np.isfinite(predicted) and np.isfinite(anchor_then):
+                        dp = predicted - anchor_then
+                        dt_g = max(1.0, t - gate_clock[h, j])
+                        if dt_g > 60.0:
+                            dt_g = 60.0
+                        ga = 1.0 - np.exp(-dt_g / g_decay)
+                        for gi in range(_SHRINK_GRID.shape[0]):
+                            loss = abs(y - (anchor_then + _SHRINK_GRID[gi] * dp))
+                            if gate_count[h, j] == 0:
+                                gate_mae[h, j, gi] = loss
+                            else:
+                                gate_mae[h, j, gi] += ga * (loss - gate_mae[h, j, gi])
+                        gate_count[h, j] += 1
+                        gate_clock[h, j] = t
+                dt_c = max(1.0, t - clock[h, j])
+                max_dt_c = 0.1 * decay
+                if dt_c > max_dt_c:
+                    dt_c = max_dt_c
+                alpha = 1.0 - np.exp(-dt_c / decay)
                 v0 = abs(y - base_value)
                 v1 = abs(y - issued[ring, h, j])
                 if counts[h, j] == 0:
@@ -1065,7 +1470,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     precision[h, j],
                     contexts[ring],
                     (y - base_value) / bound,
-                    np.exp(-np.log(2.0) / half),
+                    forget_half,
                 )
                 labels[h, j] += 1
         _ensemble_fused(
@@ -1090,18 +1495,35 @@ if njit is not None:  # all kernels below compile lazily on first call
         for q in range(x.shape[0]):
             contexts[ring, q] = x[q]
         stamps[ring] = t
-        anchor_cur = current
-        for h in range(anchor_cur.shape[1]):
-            for j in range(anchor_cur.shape[2]):
-                anchor_cur[0, h, j] = np.nan
-                anchor_cur[1, h, j] = np.nan
+        for h in range(current.shape[1]):
+            for j in range(current.shape[2]):
+                current[0, h, j] = np.nan
+                current[1, h, j] = np.nan
+        base_last = base_tuple[3]
+        base_scale = base_tuple[6]
+        base_current = base_tuple[25]
         for j in range(raw.shape[0]):
-            anchor_ring[ring, j] = base_tuple[3][j]
+            anchor_ring[ring, j] = base_last[j]
+
+        g_house = np.ones(hs.shape[0])
+        if gate_alpha > 0.0:
+            start_h = _FAST_HORIZON if hs.shape[0] > _FAST_HORIZON else hs.shape[0]
+            for h in range(start_h, hs.shape[0]):
+                vals = np.empty(raw.shape[0])
+                cnt_g = 0
+                for c in range(raw.shape[0]):
+                    if not binary[c] and np.isfinite(base_last[c]) and gate_count[h, c] > 0:
+                        gv = _softmin_grid(gate_mae[h, c], base_scale[c])
+                        vals[cnt_g] = 1.0 if gv > 1.0 else gv
+                        cnt_g += 1
+                if cnt_g > 0:
+                    g_house[h] = np.median(vals[:cnt_g].copy())
+
         for j in range(raw.shape[0]):
-            bound = budget * base_tuple[6][j]
+            bound = budget * base_scale[j]
             bounds[ring, j] = bound
             for h in range(hs.shape[0]):
-                candidate = base_tuple[24][11, h, j]
+                candidate = base_current[11, h, j]
                 bases[ring, h, j] = candidate
                 if not np.isfinite(candidate):
                     continue
@@ -1119,7 +1541,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 issued[ring, h, j] = coupled_prediction
                 blend = 0.0
                 if counts[h, j] > 0:
-                    temp = max(0.1 * risk[h, j, 0], 0.001 * base_tuple[6][j], 1e-9)
+                    temp = max(0.1 * risk[h, j, 0], 0.001 * base_scale[j], 1e-9)
                     v = (risk[h, j, 0] - risk[h, j, 1]) / temp
                     if v > 30.0:
                         v = 30.0
@@ -1127,33 +1549,59 @@ if njit is not None:  # all kernels below compile lazily on first call
                         v = -30.0
                     blend = 1.0 / (1.0 + np.exp(-v))
                 current[0, h, j] = candidate
-                current[1, h, j] = candidate + blend * (coupled_prediction - candidate)
-                if gate_alpha > 0.0 and h >= 3 and np.isfinite(base_tuple[3][j]):
-                    g = move_ratio[j]
-                    if g > 1.0:
-                        g = 1.0
-                    current[1, h, j] = base_tuple[3][j] + g * (current[1, h, j] - base_tuple[3][j])
+                blended = candidate + blend * (coupled_prediction - candidate)
+                blended_ring[ring, h, j] = blended
+                if (
+                    gate_alpha > 0.0
+                    and h >= 3
+                    and np.isfinite(base_last[j])
+                    and gate_count[h, j] > 0
+                ):
+                    gv = _softmin_grid(gate_mae[h, j], base_scale[j])
+                    g_own = 1.0 if gv > 1.0 else gv
+                    g = 0.5 * g_own + 0.5 * g_house[h]
+                    if hs.shape[0] > _FAST_HORIZON and gate_count[_FAST_HORIZON, j] > 0:
+                        gvf = _softmin_grid(gate_mae[_FAST_HORIZON, j], base_scale[j])
+                        g_fast = 1.0 if gvf > 1.0 else gvf
+                        g_f = 0.5 * g_fast + 0.5 * g_house[_FAST_HORIZON]
+                        if g_f < g:
+                            g = g_f
+                    blended = base_last[j] + g * (blended - base_last[j])
+                current[1, h, j] = blended
         _rp_step(
             resp_tuple,
             base_tuple[0],
             base_tuple[1],
             base_tuple[2],
             base_tuple[3],
+            base_tuple[5],
             base_tuple[6],
             binary,
             t,
             _LAGS_CONST,
             resp_forget,
         )
+        if use_fusion:
+            _fusion_step(
+                fus_tuple,
+                safe,
+                t,
+                binary,
+                base_tuple[5],
+                base_tuple[6],
+                base_tuple[7],
+                base_tuple[8],
+            )
         return current
 
     @njit(cache=True)
     def _issue_from(base_tuple, resp_tuple, binary, hs, t, hold, current, out, force_response):
         weights = resp_tuple[0]
         d = binary.shape[0]
-        phi = np.zeros((1 + 3) * (1 + d))
+        phi = np.zeros(_INPUT_OFFSET + 4 * d)
         x = np.zeros(d)
         last = base_tuple[3]
+        first = base_tuple[5]
         scale = base_tuple[6]
         moved = force_response
         for i in range(d):
@@ -1166,8 +1614,19 @@ if njit is not None:  # all kernels below compile lazily on first call
             if binary[j] or not np.isfinite(last[j]):
                 continue
             if moved:
-                _rp_features(base_tuple[0], base_tuple[2], scale, binary, t, x, j, phi)
                 for lag in range(12):
+                    _rp_features(
+                        base_tuple[0],
+                        base_tuple[2],
+                        first,
+                        scale,
+                        binary,
+                        t,
+                        _LAGS_CONST[lag],
+                        x,
+                        j,
+                        phi,
+                    )
                     vdot = _dot(weights[j, lag], phi)
                     if vdot > 30.0:
                         vdot = 30.0
@@ -1217,15 +1676,21 @@ if njit is not None:  # all kernels below compile lazily on first call
         fast_decay: float = 0.0,
         gate_alpha: float = 0.0,
         adjust_labels: bool = False,
+        fusion: FusionState | None = None,
     ) -> npt.NDArray[np.float64]:
+        from echo import fusion as fs
         from echo import whatif as wi
         from echo.coupled import state_arrays as coupled_arrays
         from echo.ensemble import state_arrays as base_arrays
 
+        use_fusion = fusion is not None
+        fus_state = fusion if fusion is not None else fs.allocate_state(len(raw))
         return _coupled_fused(
             tuple(base_arrays(base).values()),
             tuple(coupled_arrays(state).values()),
             tuple(wi.state_arrays(resp).values()),
+            tuple(fs.state_arrays(fus_state).values()),
+            use_fusion,
             raw,
             t,
             binary,

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from echo import whatif
-from echo.whatif import LAGS, first_passage
+from echo.whatif import INPUT_OFFSET, LAGS, NCTX, NS, first_passage
 
 
 def test_first_passage_statuses() -> None:
@@ -27,6 +27,7 @@ def test_issue_is_the_anchor_with_zero_weights() -> None:
     # two channels: 0 = real target, 1 = binary input; all weights zero
     d, lags = 2, len(LAGS)
     state = whatif.allocate_state(d, lags, ridge=0.1)
+    first = np.array([10.0, 1.0])
     scale = np.array([1.0, 1.0])
     binary = np.array([False, True])
     last = np.array([10.0, 1.0])
@@ -38,7 +39,7 @@ def test_issue_is_the_anchor_with_zero_weights() -> None:
         stamps[t] = t
     hold = np.array([np.nan, 0.0])  # the input was ON; holding OFF is a moved switch
     out = np.empty((d, lags))
-    whatif.issue(history, stamps, last, scale, binary, 59, hold, state, LAGS, out)
+    whatif.issue(history, stamps, last, first, scale, binary, 59, hold, state, LAGS, out)
     assert out[0, 0] == pytest.approx(10.0)  # the anchor: zero weights add nothing
     assert np.isnan(out[1, 3])  # binary targets are never issued
 
@@ -46,8 +47,10 @@ def test_issue_is_the_anchor_with_zero_weights() -> None:
 def test_features_contract() -> None:
     d = 2
     width = whatif.n_features(d)
-    assert width == (1 + whatif.NS) * (1 + d)
+    assert width == INPUT_OFFSET + (1 + NS) * d
+    assert INPUT_OFFSET == 1 + NS + NCTX
     phi = np.zeros(width)
+    first = np.array([10.0, 1.0])
     scale = np.array([2.0, 2.0])
     binary = np.array([False, True])
     span = whatif.RING
@@ -58,14 +61,20 @@ def test_features_contract() -> None:
         stamps[t] = t
     x = np.array([0.0, -1.0])
     t = 59
-    whatif.features(history, stamps, scale, binary, t, x, 0, phi)
+    whatif.features(history, stamps, first, scale, binary, t, 10, x, 0, phi)
     # y0 = 19.5; y(t-3) = 18.0 -> slope = 1.5 / scale = 0.75
     assert phi[0] == 1.0  # bias
     assert phi[1] == pytest.approx(0.75)  # slope over SLOPES[0] = 3 minutes, scaled
-    assert phi[1 + whatif.NS + 0] == 0.0  # real input carries no held deviation
-    assert phi[1 + whatif.NS + 1] == -1.0  # held deviation of the binary input
+    assert phi[4] == 0.0  # no yesterday history yet
+    assert phi[5] == 0.0  # no 7-day median history yet
+    assert phi[6] == pytest.approx(np.arcsinh((19.5 - 10.0) / 2.0) / 3.0)  # relative level
+    assert phi[7] == pytest.approx(1.0)  # active binary fraction
+    assert phi[8] == pytest.approx(phi[6])  # real high z
+    assert phi[9] == pytest.approx(phi[6])  # real low z
+    assert phi[INPUT_OFFSET + 0] == 0.0  # real input carries no held deviation
+    assert phi[INPUT_OFFSET + 1] == -1.0  # held deviation of the binary input
     # trend x deviation interaction terms exist for each slope window
-    assert phi[1 + whatif.NS + d + 1] == pytest.approx(-1.0 * 0.75)
+    assert phi[INPUT_OFFSET + d + 1] == pytest.approx(-1.0 * 0.75)
 
 
 def test_realized_x_window_semantics() -> None:

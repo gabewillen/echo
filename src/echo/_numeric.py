@@ -34,7 +34,9 @@ def dot(weights: FloatingArray, features: FloatingArray) -> float:
     """Field-ordered dot product with ascending sequential accumulation."""
     total = 0.0
     for i in range(len(features)):
-        total += weights[i] * features[i]
+        fi = features[i]
+        if fi != 0.0:
+            total += weights[i] * fi
     return total
 
 
@@ -42,11 +44,13 @@ def matvec_rows(precision: FloatingArray, features: FloatingArray) -> FloatingAr
     """``P @ x`` with each row accumulating over ``x`` in ascending order,
     matching the reference kernels' ``px[a] += P[a, b] * x[b]`` loops.
 
-    Implemented as ascending column accumulation, which keeps the exact same
-    per-component product order without a python double loop over F^2."""
+    Implemented as ascending column accumulation, skipping exact-zero features
+    (bit-identical to adding 0.0) without a python double loop over F^2."""
     projection = np.zeros(len(features))
     for b in range(len(features)):
-        projection += features[b] * precision[:, b]
+        fb = features[b]
+        if fb != 0.0:
+            projection += fb * precision[:, b]
     return projection
 
 
@@ -86,7 +90,9 @@ def rls_step(
     projection: FloatingArray = matvec_rows(precision, features)
     den = 1.0
     for i in range(len(features)):
-        den += features[i] * projection[i]
+        fi = features[i]
+        if fi != 0.0:
+            den += fi * projection[i]
     den = max(den, 1e-12)
     error = target - dot(weights, features)
     if error_clip is not None:

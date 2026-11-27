@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 
 from echo import CoupledForecaster, EnsembleForecaster
 from echo.coupled import NPOOL, admit, allocate_state, n_context
-from echo.whatif import LAGS
+from echo.whatif import INPUT_OFFSET, LAGS, NS
 
 
 def point(d: dict[str, float | None], name: str) -> float:
@@ -64,10 +65,24 @@ def test_admit_binary_domain_and_reference_discipline() -> None:
     assert np.isnan(wild[1]) and state.rejected_extreme[1] >= 1
 
 
+def test_admit_does_not_lag_quantized_sensor_step() -> None:
+    """A flat sensor stepping by 0.02 should not be clipped when mad_7 == 0."""
+    state = allocate_state(1, 3, 64)
+    binary = np.array([False])
+    for _ in range(21):
+        admit(np.array([70.0]), binary, state)
+    for _ in range(7):
+        admit(np.array([70.0]), binary, state)
+    before_clips = int(state.clipped[0])
+    out = admit(np.array([70.02]), binary, state)
+    assert out[0] == pytest.approx(70.02)
+    assert int(state.clipped[0]) == before_clips
+
+
 def test_pool_context_follows_capacity() -> None:
     m = CoupledForecaster(5)
     assert m.extra.contexts.shape[1] == n_context(5)
-    assert n_context(5) == NPOOL + 5
+    assert n_context(5) == NPOOL + 2 * 5
 
 
 def test_coupled_forecaster_predict_from_is_pure_and_time_to() -> None:
@@ -124,34 +139,55 @@ def test_save_load_roundtrip(tmp_path: Path) -> None:
     assert loaded.predict(40, "coupled") == pytest.approx(m.predict(40, "coupled"), abs=0.0)
 
 
-def test_retire_isolates_generations() -> None:
-    m = CoupledForecaster(6)
+def test_save_load_non_default_config(tmp_path: Path) -> None:
+    m = CoupledForecaster(4, horizons=(10, 40, 120), width=32)
+    m.register("x", "real")
+    m.register("u", "binary")
+    for t in range(50):
+        m.observe(t, {"x": 70.0 + 0.05 * t, "u": int((t // 10) % 2)})
+    path = tmp_path / "custom.coupled.npz"
+    m.save(path)
+    loaded = CoupledForecaster.load(path)
+    assert loaded.base.fourier.shape == (24, 32)
+    m.observe(50, {"x": 72.5, "u": 1})
+    loaded.observe(50, {"x": 72.5, "u": 1})
+    assert loaded.predict(40) == pytest.approx(m.predict(40), abs=0.0)
+
+
+def test_retire_isolates_generations_and_cross_columns() -> None:
+    d = 6
+    m = CoupledForecaster(d)
     m.register("a", "real")
     m.register("b", "real")
     m.register("u", "binary")
     for t in range(120):
         m.observe(t, {"a": 70.0 + 0.1 * t, "b": 50.0 - 0.1 * t, "u": int((t // 20) % 2)})
     a_pred = m.predict(40)["a"]
+    jb = m.registry["b"]
+    ju = m.registry["u"]
     m.retire("b")
     assert "b" not in m.registry
     assert m.predict(40)["a"] == pytest.approx(a_pred)  # other channels untouched
+    # Retired slot's cross-channel feature columns in other targets are cleared
+    assert np.all(m.extra.weights[:, :, NPOOL + jb] == 0.0)
+    assert np.all(m.extra.weights[:, :, NPOOL + d + jb] == 0.0)
+    assert np.all(m.extra.gate_count[:, jb] == 0)
+    # Retiring a binary input clears held_levels and its input columns in whatif
+    m.retire("u")
+    assert np.all(m.resp.held_levels[:, ju] == 0.0)
+    for k in range(1 + NS):
+        assert np.all(m.resp.weights[:, :, INPUT_OFFSET + k * d + ju] == 0.0)
 
 
 def test_base_install_shape_matches_coupled() -> None:
     m = CoupledForecaster(4)
     assert isinstance(m.base, EnsembleForecaster)
     assert m.base.gate is False  # the coupled layer owns admission
-    assert m.extra.contexts.shape == (481, NPOOL + 4)
+    assert m.extra.contexts.shape == (481, NPOOL + 2 * 4)
 
 
-def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path):
-    """coupled4g v6-v8 checkpoints name two coupled tensors in the singular."""
-    import json
-
-    import numpy as np
-
-    from echo import CoupledForecaster
-
+def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path: Path) -> None:
+    """coupled4g v6-v8 checkpoints use legacy tensor widths and singular names."""
     m = CoupledForecaster(8, budget=1.0, gate_alpha=0.1)
     m.register("x", "real")
     for t in range(40):
@@ -160,12 +196,47 @@ def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path):
     with np.load(tmp_path / "echo.npz", allow_pickle=False) as z:
         arrays = {k: z[k] for k in z.files}
     meta = json.loads(str(arrays.pop("metadata")))
-    legacy = {}
+    d = 8
+    old_f = NPOOL + d
+    old_wi_f = (1 + NS) * (1 + d)
+    from typing import Any
+
+    legacy: dict[str, Any] = {}
     for k, v in arrays.items():
+        if k.startswith("fus_") or k in (
+            "ens_n_inverse",
+            "cpl_gate_mae",
+            "cpl_gate_count",
+            "cpl_gate_clock",
+            "cpl_blended_ring",
+        ):
+            continue
         name = k.replace("ens_", "b_", 1).replace("cpl_", "e_", 1).replace("rsp_", "r_", 1)
-        name = {"e_contexts": "e_context", "e_counts": "e_count"}.get(name, name)
+        if name == "e_contexts":
+            name = "e_context"
+        elif name == "e_counts":
+            name = "e_count"
+        if name == "b_n_weights":
+            v = np.zeros((6, d, 49))
+        elif name in ("b_a_weights", "b_c_weights"):
+            v = v[..., :15]
+        elif name in ("b_a_inverse", "b_c_inverse"):
+            v = v[..., :15, :15]
+        elif name in ("e_context", "e_W"):
+            v = v[..., :old_f]
+        elif name == "e_P":
+            v = v[..., :old_f, :old_f]
+        elif name == "r_W":
+            v = np.zeros((d, len(LAGS), old_wi_f))
+        elif name == "r_P":
+            v = np.zeros((d, len(LAGS), old_wi_f, old_wi_f))
         legacy[name] = v
     meta.update(format="coupled4g", format_version=8)
-    np.savez_compressed(tmp_path / "lab.npz", metadata=np.array(json.dumps(meta)), **legacy)
+    legacy["metadata"] = np.array(json.dumps(meta))
+    with (tmp_path / "lab.npz").open("wb") as fh:
+        np.savez_compressed(fh, **legacy)
     loaded = CoupledForecaster.load(tmp_path / "lab.npz")
     assert loaded.predict(40) == m.predict(40)
+    # Continues learning cleanly after legacy migration
+    loaded.observe(40, {"x": 70.45})
+    assert loaded.predict(40)["x"] is not None

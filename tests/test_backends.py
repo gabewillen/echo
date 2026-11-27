@@ -6,14 +6,12 @@ Parity envelope:
   any sub-ulp divergence between backends is quantized away: the fused kernels
   must reproduce the numpy kernels exactly there (asserted bit-equal).
 - the coupled layer's blend and the response head are float64; scalar
-  transcendental library calls (``tanh`` in the pooled context, ``exp``) may
-  differ by one ulp between the numpy and numba libm implementations, and the
-  RLS feedback can amplify that over hundreds of minutes. float64 surfaces of
-  the coupled layer are therefore asserted equal within a documented envelope
-  (relative 1e-6), while the response head still matches bit-for-bit (its
-  inputs are pure python-order arithmetic on both sides). Each backend is
-  individually deterministic: identical inputs give identical state bits,
-  verified by repeated training here and by the equivalence script.
+  transcendental library calls (``arcsinh``/``tanh``/``exp``) may differ by
+  one ulp between the numpy and numba libm implementations, and the RLS
+  feedback can amplify that over hundreds of minutes. float64 surfaces of the
+  coupled layer are therefore asserted equal within a documented envelope
+  (relative 1e-6). Each backend is individually deterministic: identical inputs
+  give identical state bits.
 """
 
 from __future__ import annotations
@@ -60,17 +58,25 @@ def _train_ensemble(backend: str) -> EnsembleForecaster:
 
 
 def _train_coupled(
-    budget: float = 0.1,
-    gate_alpha: float = 0.0,
+    budget: float = 1.0,
+    gate_alpha: float = 0.1,
+    adjust_labels: bool = False,
     backend: str = "auto",
+    minutes: int = 360,
 ) -> CoupledForecaster:
-    m = CoupledForecaster(4, budget=budget, gate_alpha=gate_alpha, backend=backend)
+    m = CoupledForecaster(
+        4,
+        budget=budget,
+        gate_alpha=gate_alpha,
+        adjust_labels=adjust_labels,
+        backend=backend,
+    )
     m.register("x", "real")
     m.register("u", "binary")
     rng = np.random.default_rng(0)
     level, u = 70.0, 0
-    for t in range(600):
-        if t % 30 == 0:
+    for t in range(minutes):
+        if t % 12 == 0:
             u = 1 - u
         level += (-0.05 if u else 0.05) + rng.normal(0, 0.01)
         m.observe(t, {"x": round(level, 2), "u": u})
@@ -79,8 +85,11 @@ def _train_coupled(
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
 def test_ensemble_backend_surface_parity() -> None:
-    left = np.asarray(_train_ensemble("numpy").state.current)
-    right = np.asarray(_train_ensemble("numba").state.current)
+    ens_np = _train_ensemble("numpy")
+    ens_nb = _train_ensemble("numba")
+    assert ens_np.backend == "numpy" and ens_nb.backend == "numba"
+    left = np.asarray(ens_np.state.current)
+    right = np.asarray(ens_nb.state.current)
     assert np.array_equal(np.isnan(left), np.isnan(right))  # same window pattern
     values_left = np.nan_to_num(left.astype(np.float64), nan=0.0)
     values_right = np.nan_to_num(right.astype(np.float64), nan=0.0)
@@ -89,19 +98,40 @@ def test_ensemble_backend_surface_parity() -> None:
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
 def test_coupled_backend_parity() -> None:
+    models = {
+        bk: _train_coupled(budget=1.0, gate_alpha=0.1, backend=bk) for bk in ("numpy", "numba")
+    }
+    assert models["numpy"].backend == "numpy" and models["numba"].backend == "numba"
     for arm in ("base", "coupled"):
         for dt in (0, 17, 240):
-            per_backend: dict[str, dict[str, float]] = {}
-            for backend in ("numpy", "numba"):
-                m = _train_coupled(budget=1.0, gate_alpha=0.1)
-                out = m.predict(dt, arm)
-                assert out is not None
-                values = {name: value for name, value in out.items() if value is not None}
-                assert values
-                per_backend[backend] = values
-            for channel, value in per_backend["numpy"].items():
-                assert channel in per_backend["numba"]
-                assert value == pytest.approx(per_backend["numba"][channel], rel=1e-6, abs=1e-9)
+            out_np = models["numpy"].predict(dt, arm)
+            out_nb = models["numba"].predict(dt, arm)
+            for channel, val_np in out_np.items():
+                val_nb = out_nb[channel]
+                if val_np is None or val_nb is None:
+                    assert val_np is None and val_nb is None
+                else:
+                    assert val_np == pytest.approx(val_nb, rel=1e-6, abs=1e-9)
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_coupled_adjust_labels_backend_parity() -> None:
+    """Verify whatif label surgery (_rp_adjust / _rp_effect) matches across backends."""
+    # Needs >50 switch labels for _LABEL_TRUST=50 to activate label surgery
+    models = {
+        bk: _train_coupled(budget=1.0, gate_alpha=0.1, adjust_labels=True, backend=bk, minutes=700)
+        for bk in ("numpy", "numba")
+    }
+    assert int(models["numpy"].resp.counts[0, 1]) >= 50
+    for dt in (10, 40, 240):
+        out_np = models["numpy"].predict(dt, "coupled")
+        out_nb = models["numba"].predict(dt, "coupled")
+        for ch, val_np in out_np.items():
+            val_nb = out_nb[ch]
+            if val_np is None or val_nb is None:
+                assert val_np is None and val_nb is None
+            else:
+                assert val_np == pytest.approx(val_nb, rel=1e-6, abs=1e-9)
 
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
@@ -120,7 +150,7 @@ def test_coupled_backends_float32_issued_parity() -> None:
 def test_coupled_backends_issue_from_parity() -> None:
     paths: dict[str, list[tuple[int, float]]] = {}
     for backend in ("numpy", "numba"):
-        m = _train_coupled(budget=1.0, gate_alpha=0.1)
+        m = _train_coupled(budget=1.0, gate_alpha=0.1, backend=backend)
         raw_path = m.predict_from({"u": 1}).get("x")
         assert raw_path is not None
         paths[backend] = raw_path
@@ -131,17 +161,66 @@ def test_coupled_backends_issue_from_parity() -> None:
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
 def test_coupled_checkpoint_backend_interop(tmp_path: Path) -> None:
-    """A checkpoint written by one backend must serve identical forecasts from the other."""
-    m = _train_coupled(budget=1.0, gate_alpha=0.1)
+    """A checkpoint written by numpy must serve and continue identically on numba."""
+    m = _train_coupled(budget=1.0, gate_alpha=0.1, backend="numpy", minutes=180)
     path = tmp_path / "ck.npz"
     m.save(path)
-    reloaded = CoupledForecaster.load(path)
-    native = m.predict(240, "coupled")
-    cross = reloaded.predict(240, "coupled")
-    assert native is not None and cross is not None
-    for name, value in native.items():
-        other = cross[name]
+    reloaded = CoupledForecaster.load(path, backend="numba")
+    assert reloaded.backend == "numba"
+    for dt in (10, 40, 240):
+        native = m.predict(dt, "coupled")
+        cross = reloaded.predict(dt, "coupled")
+        for name, value in native.items():
+            other = cross[name]
+            if value is None or other is None:
+                assert value is None and other is None
+            else:
+                assert value == pytest.approx(other, abs=1e-9)
+    # Continued training across backends stays within FP envelope
+    for t in range(180, 200):
+        obs = {"x": 70.1 + 0.02 * (t - 180), "u": int((t // 10) % 2)}
+        m.observe(t, obs)
+        reloaded.observe(t, obs)
+    for name, value in m.predict(40, "coupled").items():
+        other = reloaded.predict(40, "coupled")[name]
         if value is None or other is None:
             assert value is None and other is None
         else:
-            assert value == pytest.approx(other, abs=1e-9)
+            assert value == pytest.approx(other, rel=1e-6, abs=1e-9)
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_coupled_outage_and_recovery_backend_parity() -> None:
+    """Multi-hour sensor outage, post-outage extreme spike, and clean recovery
+    stay within parity across numpy and numba backends."""
+    models: dict[str, CoupledForecaster] = {}
+    for bk in ("numpy", "numba"):
+        m = CoupledForecaster(6, backend=bk)
+        m.register("x", "real")
+        m.register("y", "real")
+        m.register("u", "binary")
+        rng = np.random.default_rng(7)
+        x, y, u = 70.0, 68.0, 0
+        for t in range(460):
+            if t % 20 == 0:
+                u = 1 - u
+            x += (0.06 if u else -0.04) + 0.01 * (y - x) + rng.normal(0, 0.005)
+            y += 0.02 * np.sin(t / 40.0) + rng.normal(0, 0.005)
+            if 260 <= t < 440:
+                m.observe(t, {"y": round(y, 3), "u": u})
+            elif t == 440:
+                m.observe(t, {"x": 1e6, "y": round(y, 3), "u": u})
+            else:
+                m.observe(t, {"x": round(x, 3), "y": round(y, 3), "u": u})
+        models[bk] = m
+
+    m_np, m_nb = models["numpy"], models["numba"]
+    assert int(m_np.extra.rejected_extreme[0]) == int(m_nb.extra.rejected_extreme[0]) >= 1
+    np.testing.assert_allclose(m_np.fusion.xhat[:2], m_nb.fusion.xhat[:2], rtol=1e-6, atol=1e-9)
+    for dt in (0, 10, 40, 240):
+        out_np = m_np.predict(dt, "coupled")
+        out_nb = m_nb.predict(dt, "coupled")
+        for ch in ("x", "y"):
+            val_np, val_nb = out_np[ch], out_nb[ch]
+            assert val_np is not None and val_nb is not None
+            assert val_np == pytest.approx(val_nb, rel=1e-6, abs=1e-9)

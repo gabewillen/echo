@@ -49,6 +49,7 @@ from importlib.metadata import version as _package_version
 
 from echo.coupled import NPOOL, CoupledForecaster, CoupledState
 from echo.ensemble import ARMS, HORIZONS, EnsembleForecaster, EnsembleState
+from echo.fusion import FusionState
 from echo.whatif import LAGS, SLOPES, first_passage
 
 EchoForecaster = CoupledForecaster
@@ -60,6 +61,7 @@ __all__ = [
     "CoupledState",
     "EnsembleForecaster",
     "EnsembleState",
+    "FusionState",
     "NPOOL",
     "ARMS",
     "HORIZONS",

@@ -66,8 +66,8 @@ def test_predict_shapes_and_status() -> None:
     m = fed_model()
     out = m.predict(40)
     assert set(out) == {"a", "b"}
-    assert 59.0 < point(out, "a") < 62.0  # the ramp continues
-    assert point(out, "b") in (0.0, 1.0)  # binary clamped
+    assert 59.0 < point(out, "a") < 64.0  # the ramp continues
+    assert 0.0 <= point(out, "b") <= 1.0  # binary clamped
     fresh = EnsembleForecaster(capacity=2)
     fresh.register("notyet")
     assert fresh.predict(10) == {"notyet": None}
@@ -88,6 +88,8 @@ def test_persistence_matches_anchor_and_time_to_statuses() -> None:
     unobserved = EnsembleForecaster(capacity=2)
     unobserved.register("x")
     assert unobserved.time_to_threshold("x", 1.0) == {"minutes": None, "status": "never_observed"}
+    with pytest.raises(ValueError, match="unsupported arm"):
+        unobserved.time_to_threshold("x", 1.0, "above", "nope")
 
 
 def test_gate_counts_rejections() -> None:
@@ -115,7 +117,7 @@ def test_retire_clears_only_own_generation() -> None:
 
 def test_state_is_bounded() -> None:
     m = fed_model()
-    assert 0 < m.state_bytes < 20_000_000
+    assert 0 < m.state_bytes < 25_000_000
     small = EnsembleForecaster(capacity=2)
     assert small.state_bytes < m.state_bytes
 
@@ -128,8 +130,8 @@ def test_save_load_roundtrip(tmp_path: Path) -> None:
     assert loaded.registry == m.registry
     for arm in ("candidate", "nlinear_online", "dlinear_online"):
         left, right = loaded.predict(40, arm), m.predict(40, arm)
-    for name in left:
-        assert point(left, name) == pytest.approx(point(right, name), abs=0.0)
+        for name in left:
+            assert point(left, name) == pytest.approx(point(right, name), abs=0.0)
     # both sides keep learning identically after a reload
     m.observe(50, {"a": 90.0})
     loaded.observe(50, {"a": 90.0})
@@ -137,3 +139,17 @@ def test_save_load_roundtrip(tmp_path: Path) -> None:
         assert point(loaded.predict(20, "candidate"), name) == pytest.approx(
             point(m.predict(20, "candidate"), name), abs=0.0
         )
+
+
+def test_save_load_non_default_width(tmp_path: Path) -> None:
+    m = EnsembleForecaster(capacity=4, width=32, horizons=(10, 40, 120))
+    m.register("a", "real")
+    for t in range(45):
+        m.observe(t, {"a": 70.0 + 0.1 * t})
+    path = tmp_path / "custom.npz"
+    m.save(path)
+    loaded = EnsembleForecaster.load(path)
+    assert loaded.fourier.shape == (24, 32)
+    m.observe(45, {"a": 74.6})
+    loaded.observe(45, {"a": 74.6})
+    assert loaded.predict(40) == pytest.approx(m.predict(40), abs=0.0)

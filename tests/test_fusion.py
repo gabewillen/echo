@@ -191,3 +191,159 @@ def test_fusion_checkpoint_v3_roundtrip_and_v2_migration(tmp_path: Path) -> None
     )
     migrated.observe(280, {"x": 70.0, "y": 66.6, "u": 1})
     assert migrated.predict(0.0)["x"] == pytest.approx(70.0, abs=0.0)
+
+
+def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> None:
+    """Earlier v3 checkpoints lacking optional adaptive fusion stat arrays load cleanly."""
+    m = _trained_two_room_model(240)
+    for t in range(240, 260):
+        m.observe(t, {"y": 66.5, "u": 1})
+    p_full = tmp_path / "v3_full.npz"
+    m.save(p_full)
+
+    optional_keys = {"fus_step_speed", "fus_obs_mean", "fus_eq_err", "fus_eq_mad"}
+    with np.load(p_full, allow_pickle=False) as z:
+        assert optional_keys.issubset(set(z.files))
+        early_v3: dict[str, Any] = {k: z[k] for k in z.files if k not in optional_keys}
+
+    p_early = tmp_path / "v3_early.npz"
+    with p_early.open("wb") as fh:
+        np.savez_compressed(fh, **early_v3)
+
+    reloaded = CoupledForecaster.load(p_early)
+    assert reloaded.predict(0.0)["x"] == pytest.approx(m.predict(0.0)["x"], abs=0.0)
+    assert np.all(reloaded.fusion.step_speed == 0.0)
+    assert np.all(np.isnan(reloaded.fusion.obs_mean))
+    # Subsequent live and silent steps succeed and populate the new stats cleanly
+    cur_x = reloaded.predict(0.0)["x"]
+    assert cur_x is not None
+    next_x = round(cur_x + 0.1, 3)
+    reloaded.observe(260, {"x": next_x, "y": 66.6, "u": 1})
+    assert reloaded.predict(0.0)["x"] == pytest.approx(next_x, abs=0.0)
+    assert np.isfinite(reloaded.fusion.obs_mean[reloaded.registry["x"]])
+    reloaded.observe(261, {"y": 66.7, "u": 1})
+    p_silent = reloaded.predict(0.0)["x"]
+    assert p_silent is not None and np.isfinite(p_silent)
+
+
+def test_fusion_asymmetric_physical_floor_prevents_blowout() -> None:
+    """A right-skewed floor-bounded signal (e.g. CO2 / power) does not drift far below
+    its observed physical floor during an extended idle-regime outage."""
+    m = CoupledForecaster(6)
+    m.register("floor_sig", "real")
+    m.register("aux", "real")
+    m.register("occ", "binary")
+    rng = np.random.default_rng(7)
+    val = 420.0
+    for t in range(1800):
+        # Occupied ~18% of the time -> right-skewed distribution hugging 410 floor
+        occ = 1 if (t % 300) < 55 else 0
+        target = 1250.0 if occ else 410.0
+        val += 0.08 * (target - val) + rng.normal(0.0, 2.0)
+        val = max(410.0, val)
+        aux = 20.0 + 0.004 * (val - 410.0) + rng.normal(0.0, 0.05)
+        m.observe(t, {"floor_sig": round(val, 2), "aux": round(aux, 3), "occ": occ})
+
+    lo_obs = float(m.base.state.low[m.registry["floor_sig"]])
+    sc_obs = float(m.base.state.scale[m.registry["floor_sig"]])
+    # Long idle outage: occ=0 and aux slightly cool -> naive symmetric clamp would dive to lo - 4*sc
+    min_pred = float("inf")
+    for t in range(1800, 2400):
+        m.observe(t, {"aux": 19.6, "occ": 0})
+        p = m.predict(0.0)["floor_sig"]
+        assert p is not None and np.isfinite(p)
+        min_pred = min(min_pred, p)
+    # Asymmetric floor clamp keeps predictions tightly anchored near the physical floor
+    assert min_pred >= lo_obs - 0.5 * sc_obs
+
+
+def test_fusion_coarse_cadence_and_high_dynamic_range_tracking() -> None:
+    """Coarse-cadence streams with large per-step jumps and wide dynamic range
+    (> 15 * initial scale) adapt both rate cap and equilibrium pull cleanly."""
+    m = CoupledForecaster(6)
+    m.register("target", "real")
+    m.register("driver_a", "real")
+    m.register("driver_b", "real")
+    rng = np.random.default_rng(19)
+    # Start near a small initial value (small base.scale) and oscillate smoothly across wide span
+    for t in range(1000):
+        phase = t / 12.0  # fast cadence (~75 steps/cycle, like 10m-1h telemetry)
+        a = 15.0 + 12.0 * np.sin(phase) + rng.normal(0.0, 0.05)
+        b = 50.0 - 16.0 * np.cos(phase) + rng.normal(0.0, 0.1)
+        y = 1.15 * a - 0.25 * b + 1.0 + rng.normal(0.0, 0.08)
+        m.observe(t, {"target": round(y, 3), "driver_a": round(a, 3), "driver_b": round(b, 3)})
+
+    j_t = m.registry["target"]
+    span = float(m.base.state.high[j_t] - m.base.state.low[j_t])
+    assert span > 15.0 * float(m.base.state.scale[j_t])
+
+    last_live = m.predict(0.0)["target"]
+    assert last_live is not None
+    y_true: list[float] = []
+    y_fused: list[float] = []
+    y_frozen: list[float] = []
+    for t in range(1000, 1180):
+        phase = t / 12.0
+        a = 15.0 + 12.0 * np.sin(phase) + rng.normal(0.0, 0.05)
+        b = 50.0 - 16.0 * np.cos(phase) + rng.normal(0.0, 0.1)
+        y = 1.15 * a - 0.25 * b + 1.0
+        m.observe(t, {"driver_a": round(a, 3), "driver_b": round(b, 3)})
+        p = m.predict(0.0)["target"]
+        assert p is not None and np.isfinite(p)
+        y_true.append(y)
+        y_fused.append(p)
+        y_frozen.append(last_live)
+
+    mae_fused = float(np.mean(np.abs(np.array(y_fused) - np.array(y_true))))
+    mae_frozen = float(np.mean(np.abs(np.array(y_frozen) - np.array(y_true))))
+    corr = float(np.corrcoef(y_true, y_fused)[0, 1])
+    assert mae_fused < 0.25 * mae_frozen
+    assert corr > 0.90
+
+
+def test_fusion_numpy_numba_parity_adaptive_and_asymmetric() -> None:
+    """Python and Numba fusion kernels match bit-for-bit across adaptive cadence,
+    skill tracking, and asymmetric boundary clamping."""
+    import echo._fast as acceleration
+
+    if not acceleration.available():
+        pytest.skip("numba backend unavailable")
+
+    m_py = CoupledForecaster(6, backend="numpy")
+    m_nb = CoupledForecaster(6, backend="numba")
+    for m in (m_py, m_nb):
+        m.register("fast", "real")
+        m.register("skew", "real")
+        m.register("drv", "real")
+        m.register("u", "binary")
+
+    rng = np.random.default_rng(123)
+    skew = 415.0
+    for t in range(420):
+        u = 1 if (t % 120) < 20 else 0
+        drv = 10.0 + (0.0 if t < 50 else 15.0 * np.sin(t / 10.0)) + rng.normal(0.0, 0.1)
+        fast = 2.0 * drv + 5.0 + rng.normal(0.0, 0.1)
+        skew = max(410.0, skew + 0.1 * ((950.0 if u else 410.0) - skew) + rng.normal(0.0, 1.5))
+        obs: dict[str, float | None]
+        if t < 320:
+            obs = {
+                "fast": round(fast, 3),
+                "skew": round(skew, 3),
+                "drv": round(drv, 3),
+                "u": float(u),
+            }
+        else:
+            obs = {"drv": round(drv, 3), "u": 0.0}
+        m_py.observe(t, obs)
+        m_nb.observe(t, obs)
+
+    for dt in (0.0, 40.0, 240.0):
+        assert m_py.predict(dt) == pytest.approx(m_nb.predict(dt), abs=1e-11)
+    for arr_name in ("xhat", "step_speed", "obs_mean", "eq_err", "eq_mad"):
+        np.testing.assert_allclose(
+            getattr(m_py.fusion, arr_name),
+            getattr(m_nb.fusion, arr_name),
+            rtol=0.0,
+            atol=1e-11,
+            equal_nan=True,
+        )

@@ -1148,6 +1148,7 @@ class CoupledForecaster:
                     fs.state_arrays(m.fusion),
                     fs.CHECKPOINT_KEYS,
                     fs.FusionState,
+                    optional_fields=fs.OPTIONAL_V3_FIELDS,
                 )
             else:
                 fs.seed_from_base(m.fusion, base_state.last, base_state.last_time)
@@ -1171,12 +1172,18 @@ def _rebuild_group[StateT](
     references: Mapping[str, npt.NDArray[Any]],
     keys: Mapping[str, str],
     build: Callable[..., StateT],
+    optional_fields: frozenset[str] = frozenset(),
 ) -> StateT:
-    """Rebuild one state structure strictly from v2 checkpoint arrays."""
+    """Rebuild one state structure from checkpoint arrays, default-filling
+    explicitly listed optional fields for backward-compatible minor upgrades."""
     rebuilt: dict[str, npt.NDArray[Any]] = {}
     for name in field_names:
-        a = np.asarray(z[f"{prefix}{keys[name]}"]).copy()
         ref = references[name]
+        key = f"{prefix}{keys[name]}"
+        if name in optional_fields and key not in z.files:
+            rebuilt[name] = ref.copy()
+            continue
+        a = np.asarray(z[key]).copy()
         if a.shape != ref.shape or a.dtype != ref.dtype:
             raise ValueError(f"invalid tensor {name}")
         rebuilt[name] = a

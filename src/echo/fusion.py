@@ -48,8 +48,20 @@ _EQ_RIDGE = 5.0
 _RATE_HALF_LIFE = 4320.0  # 3-day forgetting for rate dynamics
 _EQ_HALF_LIFE = 10080.0  # 7-day forgetting for cross-channel level equilibrium
 _MIN_DAMP = 0.002  # minimum self-damping (500-min time constant floor)
-_EQ_PULL = 0.006  # gentle equilibrium restoring pull during silence (~167-min tau)
-_MAX_RATE_SCALE = 0.15  # cap |dx/dt| <= 0.15 * scale per minute
+_EQ_PULL = 0.006  # baseline equilibrium restoring pull during silence (~167-step tau)
+_EQ_PULL_MAX = 0.35  # upper cap on adaptive equilibrium pull
+_REF_STEP_FRAC = 0.006  # reference 1-min step fraction of observed range
+_SKILL_BOOST_LO = 0.78  # eq skill threshold above which equilibrium pull accelerates
+_MAX_RATE_SCALE = 0.15  # baseline cap |dx/dt| <= 0.15 * scale per step
+_MAX_RATE_CAP = 50.0  # hard ceiling on adaptive normalized rate cap
+_EQ_LIN_CAP = 200.0 / 3.0  # linear equilibrium feature/target saturation cap
+_SPEED_ALPHA = 0.02  # EWMA rate for per-step normalized movement speed
+_MEAN_ALPHA = 0.002  # slow EWMA rate (~500-step window) for local eq_mad and boundary skew
+_EQ_STAT_ALPHA = 0.02  # EWMA rate for out-of-sample equilibrium skill tracking
+_POS_LO_TIGHT = 0.22  # mean-position threshold for tight physical lower floor
+_POS_HI_TIGHT = 0.78  # mean-position threshold for tight physical upper ceiling
+_POS_BLEND_SPAN = 0.18  # smooth transition width from tight boundary to full headroom
+_MIN_BOUND_MULT = 0.02  # floor/ceiling margin multiplier when distribution hugs a boundary
 _WARM_LABELS = 60  # minimum observations before propagating a silent channel
 _FRESH_AGE = 90  # max age (min) for another real channel to count as fresh
 _MAX_TRAIN_DT = 60  # max gap (min) used to train the rate head
@@ -69,8 +81,15 @@ STATE_FIELDS = (
     "dt_acc",
     "last_obs",
     "last_time",
+    "step_speed",
+    "obs_mean",
+    "eq_err",
+    "eq_mad",
 )
 """Canonical field order used for checkpointing and Numba tuple packing."""
+
+OPTIONAL_V3_FIELDS: frozenset[str] = frozenset(("step_speed", "obs_mean", "eq_err", "eq_mad"))
+"""Fields added after initial v3 release; default-filled when loading earlier v3 checkpoints."""
 
 CHECKPOINT_KEYS: dict[str, str] = {
     name: (
@@ -115,6 +134,10 @@ class FusionState:
     dt_acc: IntArray  # (d,) int64 minutes elapsed since last obs
     last_obs: FloatArray  # (d,) last accepted observation per channel
     last_time: IntArray  # (d,) int64 minute of last accepted observation (-1 = none)
+    step_speed: FloatArray  # (d,) EWMA of |dv/dt| / scale for cadence adaptation
+    obs_mean: FloatArray  # (d,) slow EWMA of live values for asymmetric boundary detection
+    eq_err: FloatArray  # (d,) EWMA of out-of-sample equilibrium prediction |error|
+    eq_mad: FloatArray  # (d,) EWMA of target |deviation from obs_mean| in eq space
 
 
 def allocate_state(d: int) -> FusionState:
@@ -140,6 +163,10 @@ def allocate_state(d: int) -> FusionState:
         dt_acc=np.zeros(d, dtype=np.int64),
         last_obs=np.full(d, np.nan, dtype=np.float64),
         last_time=np.full(d, -1, dtype=np.int64),
+        step_speed=np.zeros(d, dtype=np.float64),
+        obs_mean=np.full(d, np.nan, dtype=np.float64),
+        eq_err=np.zeros(d, dtype=np.float64),
+        eq_mad=np.zeros(d, dtype=np.float64),
     )
 
 
@@ -159,6 +186,7 @@ def seed_from_base(
         if np.isfinite(last[j]):
             state.xhat[j] = float(last[j])
             state.last_obs[j] = float(last[j])
+            state.obs_mean[j] = float(last[j])
             if np.isfinite(last_time[j]):
                 state.last_time[j] = int(last_time[j])
 
@@ -182,6 +210,10 @@ def retire_slot(state: FusionState, j: int) -> None:
     state.dt_acc[j] = 0
     state.last_obs[j] = np.nan
     state.last_time[j] = -1
+    state.step_speed[j] = 0.0
+    state.obs_mean[j] = np.nan
+    state.eq_err[j] = 0.0
+    state.eq_mad[j] = 0.0
     # Clear retired slot's predictor columns in all other targets
     for col in (1 + j, 1 + d + j):
         if col < nf_r:
@@ -224,6 +256,7 @@ def step(
     live = np.empty(d, dtype=np.float64)
     fresh_real = np.zeros(d, dtype=np.bool_)
     n_fresh_real = 0
+    n_live_real = 0
     for j in range(d):
         v = safe[j]
         if np.isfinite(v) and not np.isfinite(s.xhat[j]):
@@ -232,6 +265,7 @@ def step(
             s.last_time[j] = t
         live[j] = v if np.isfinite(v) else s.xhat[j]
         if not binary[j] and np.isfinite(live[j]):
+            n_live_real += 1
             is_fresh = bool(np.isfinite(v)) or (
                 s.last_time[j] >= 0 and (t - int(s.last_time[j])) <= _FRESH_AGE
             )
@@ -244,6 +278,7 @@ def step(
     prev_slot = prev_t % _RING_SPAN
     has_prev = prev_t >= 0 and int(s.ring_stamps[prev_slot]) == prev_t
     z_all = np.zeros(d, dtype=np.float64)
+    ze_all = np.zeros(d, dtype=np.float64)
     dz_all = np.zeros(d, dtype=np.float64)
     blag_all = np.zeros(d, dtype=np.float64)
     for j in range(d):
@@ -260,7 +295,14 @@ def step(
                         bcnt += 1
             blag_all[j] = (bsum / bcnt) if bcnt > 0 else (float(lv) if np.isfinite(lv) else 0.0)
         elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
-            z_all[j] = math.asinh((lv - float(first[j])) / float(scale[j])) / 3.0
+            u_j = (lv - float(first[j])) / float(scale[j])
+            z_all[j] = math.asinh(u_j) / 3.0
+            ze = u_j / 3.0
+            if ze > _EQ_LIN_CAP:
+                ze = _EQ_LIN_CAP
+            elif ze < -_EQ_LIN_CAP:
+                ze = -_EQ_LIN_CAP
+            ze_all[j] = ze
             if has_prev and np.isfinite(s.ring[prev_slot, j]):
                 dz_all[j] = math.asinh((lv - float(s.ring[prev_slot, j])) / float(scale[j]))
 
@@ -282,6 +324,22 @@ def step(
         sc_j = float(scale[j])
         fi_j = float(first[j])
         xh_j = float(s.xhat[j])
+        has_lohi = np.isfinite(low[j]) and np.isfinite(high[j])
+        rng_j = (float(high[j]) - float(low[j])) if has_lohi else 0.0
+        span_j = rng_j if rng_j > sc_j else sc_j
+
+        # Adaptive rate cap scales with observed per-step speed so coarse cadences
+        # (10m/15m/1h) retain labels while 1m slow channels keep the 0.15 * scale floor.
+        rate_cap_n = 3.5 * float(s.step_speed[j])
+        if rate_cap_n < _MAX_RATE_SCALE:
+            rate_cap_n = _MAX_RATE_SCALE
+        max_span_cap = 0.5 * (span_j / sc_j)
+        if max_span_cap < _MAX_RATE_SCALE:
+            max_span_cap = _MAX_RATE_SCALE
+        if rate_cap_n > max_span_cap:
+            rate_cap_n = max_span_cap
+        if rate_cap_n > _MAX_RATE_CAP:
+            rate_cap_n = _MAX_RATE_CAP
 
         # Build feature vectors strictly excluding channel j from cross slots
         phi_r[0] = 1.0
@@ -312,10 +370,10 @@ def step(
                 else:
                     phi_r[1 + k] = 0.0
                 phi_r[1 + d + k] = dz_all[k]
-                phi_e[1 + k] = z_all[k]
+                phi_e[1 + k] = ze_all[k]
         phi_r[own_pos] = math.asinh((xh_j - fi_j) / sc_j) / 3.0
 
-        # Predict 1-minute rate with stability damping constraint
+        # Predict 1-step rate with stability damping constraint
         rate = 0.0
         if int(s.rate_labels[j]) >= _WARM_LABELS:
             acc = 0.0
@@ -325,7 +383,7 @@ def step(
                     wk = -_MIN_DAMP
                 acc += wk * float(phi_r[k])
             rate = acc * sc_j
-            cap = _MAX_RATE_SCALE * sc_j
+            cap = rate_cap_n * sc_j
             if rate > cap:
                 rate = cap
             elif rate < -cap:
@@ -335,56 +393,158 @@ def step(
         n_fresh_other = n_fresh_real - (1 if fresh_real[j] else 0)
         z_eq = xh_j
         has_eq = False
+        pred_e = 0.0
         if int(s.eq_labels[j]) >= _WARM_LABELS and n_fresh_other >= 1:
             se = dot(s.eq_weights[j], phi_e)
-            if se > 2.5:
-                se = 2.5
-            elif se < -2.5:
-                se = -2.5
-            z_eq = fi_j + sc_j * math.sinh(se * 3.0)
+            if se > _EQ_LIN_CAP:
+                se = _EQ_LIN_CAP
+            elif se < -_EQ_LIN_CAP:
+                se = -_EQ_LIN_CAP
+            pred_e = se
+            z_eq = fi_j + sc_j * (se * 3.0)
             has_eq = True
 
         s.phi_acc[j] += phi_r
         s.dt_acc[j] += 1
 
         if np.isfinite(v):
+            vf = float(v)
+            if np.isfinite(s.obs_mean[j]):
+                s.obs_mean[j] = (1.0 - _MEAN_ALPHA) * float(s.obs_mean[j]) + _MEAN_ALPHA * vf
+            else:
+                s.obs_mean[j] = vf
             dt = int(s.dt_acc[j])
             if 1 <= dt <= _MAX_TRAIN_DT and np.isfinite(s.last_obs[j]):
-                avg_rate_n = ((float(v) - float(s.last_obs[j])) / dt) / sc_j
-                if abs(avg_rate_n) <= _MAX_RATE_SCALE:
+                avg_rate_n = ((vf - float(s.last_obs[j])) / dt) / sc_j
+                spd_sample = abs(avg_rate_n)
+                if spd_sample > max_span_cap:
+                    spd_sample = max_span_cap
+                if spd_sample > _MAX_RATE_CAP:
+                    spd_sample = _MAX_RATE_CAP
+                if float(s.step_speed[j]) <= 0.0:
+                    s.step_speed[j] = spd_sample
+                else:
+                    s.step_speed[j] = (1.0 - _SPEED_ALPHA) * float(
+                        s.step_speed[j]
+                    ) + _SPEED_ALPHA * spd_sample
+                if abs(avg_rate_n) <= rate_cap_n:
                     rls_step(
                         s.rate_weights[j],
                         s.rate_precision[j],
                         s.phi_acc[j] / dt,
                         avg_rate_n,
                         forget_r,
-                        error_clip=_MAX_RATE_SCALE,
+                        error_clip=rate_cap_n,
                     )
                     if float(s.rate_weights[j, own_pos]) > -_MIN_DAMP:
                         s.rate_weights[j, own_pos] = -_MIN_DAMP
                     s.rate_labels[j] += 1
             if t % _EQ_STRIDE == 0 and n_fresh_other >= 1:
-                tgt_e = math.asinh((float(v) - fi_j) / sc_j) / 3.0
+                tgt_e = ((vf - fi_j) / sc_j) / 3.0
+                if tgt_e > _EQ_LIN_CAP:
+                    tgt_e = _EQ_LIN_CAP
+                elif tgt_e < -_EQ_LIN_CAP:
+                    tgt_e = -_EQ_LIN_CAP
+                # Track strictly out-of-sample equilibrium skill before RLS update
+                if int(s.eq_labels[j]) >= 10:
+                    pre_e = pred_e if has_eq else dot(s.eq_weights[j], phi_e)
+                    if pre_e > _EQ_LIN_CAP:
+                        pre_e = _EQ_LIN_CAP
+                    elif pre_e < -_EQ_LIN_CAP:
+                        pre_e = -_EQ_LIN_CAP
+                    err_e = abs(tgt_e - pre_e)
+                    mean_e = ((float(s.obs_mean[j]) - fi_j) / sc_j) / 3.0
+                    mad_e = abs(tgt_e - mean_e)
+                    if float(s.eq_mad[j]) <= 0.0:
+                        s.eq_err[j] = err_e
+                        s.eq_mad[j] = mad_e
+                    else:
+                        s.eq_err[j] = (1.0 - _EQ_STAT_ALPHA) * float(
+                            s.eq_err[j]
+                        ) + _EQ_STAT_ALPHA * err_e
+                        s.eq_mad[j] = (1.0 - _EQ_STAT_ALPHA) * float(
+                            s.eq_mad[j]
+                        ) + _EQ_STAT_ALPHA * mad_e
+                eq_clip = 0.5 * (span_j / sc_j) / 3.0
+                if eq_clip < 1.0:
+                    eq_clip = 1.0
+                elif eq_clip > 30.0:
+                    eq_clip = 30.0
                 rls_step(
                     s.eq_weights[j],
                     s.eq_precision[j],
                     phi_e,
                     tgt_e,
                     forget_e,
-                    error_clip=1.0,
+                    error_clip=eq_clip,
                 )
                 s.eq_labels[j] += 1
-            s.xhat[j] = float(v)
-            s.last_obs[j] = float(v)
+            s.xhat[j] = vf
+            s.last_obs[j] = vf
             s.last_time[j] = t
             s.phi_acc[j, :] = 0.0
             s.dt_acc[j] = 0
         else:
+            # Asymmetric physical boundary headroom based on observed distribution skew
+            lo_mult = 1.0
+            hi_mult = 1.0
+            if (
+                has_lohi
+                and rng_j > 0.0
+                and int(s.rate_labels[j]) >= _WARM_LABELS
+                and np.isfinite(s.obs_mean[j])
+            ):
+                pos = (float(s.obs_mean[j]) - float(low[j])) / rng_j
+                if pos < 0.0:
+                    pos = 0.0
+                elif pos > 1.0:
+                    pos = 1.0
+                lo_mult = (pos - _POS_LO_TIGHT) / _POS_BLEND_SPAN
+                if lo_mult < _MIN_BOUND_MULT:
+                    lo_mult = _MIN_BOUND_MULT
+                elif lo_mult > 1.0:
+                    lo_mult = 1.0
+                hi_mult = (_POS_HI_TIGHT - pos) / _POS_BLEND_SPAN
+                if hi_mult < _MIN_BOUND_MULT:
+                    hi_mult = _MIN_BOUND_MULT
+                elif hi_mult > 1.0:
+                    hi_mult = 1.0
+            lo_b = (
+                float(low[j]) - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
+            )
+            hi_b = (
+                float(high[j]) + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+            )
+
             nx = xh_j + rate
             if has_eq:
-                nx += _EQ_PULL * (z_eq - nx)
-            lo_b = float(low[j]) - 4.0 * sc_j if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
-            hi_b = float(high[j]) + 4.0 * sc_j if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+                if z_eq < lo_b:
+                    z_eq = lo_b
+                elif z_eq > hi_b:
+                    z_eq = hi_b
+                # Cadence- and skill-adaptive equilibrium pull
+                eq_skill = 0.0
+                if float(s.eq_mad[j]) > 1e-6:
+                    eq_skill = 1.0 - float(s.eq_err[j]) / float(s.eq_mad[j])
+                    if eq_skill < 0.0:
+                        eq_skill = 0.0
+                    elif eq_skill > 1.0:
+                        eq_skill = 1.0
+                step_frac = (float(s.step_speed[j]) * sc_j) / span_j
+                speed_ratio = step_frac / _REF_STEP_FRAC
+                if speed_ratio < 1.0:
+                    speed_ratio = 1.0
+                cadence_pull = _EQ_PULL * speed_ratio * (0.25 + 0.75 * eq_skill)
+                n_other_real = n_live_real - 1
+                fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
+                high_skill = (eq_skill - _SKILL_BOOST_LO) / (1.0 - _SKILL_BOOST_LO)
+                if high_skill < 0.0:
+                    high_skill = 0.0
+                skill_pull = _EQ_PULL + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
+                eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
+                if eq_pull > _EQ_PULL_MAX:
+                    eq_pull = _EQ_PULL_MAX
+                nx += eq_pull * (z_eq - nx)
             if nx < lo_b:
                 nx = lo_b
             elif nx > hi_b:

@@ -1030,6 +1030,10 @@ if njit is not None:  # all kernels below compile lazily on first call
             dt_acc,
             last_obs,
             last_time,
+            step_speed,
+            obs_mean,
+            eq_err,
+            eq_mad,
         ) = fus_tuple
         d = safe.shape[0]
         nf_r = 2 * d + 2
@@ -1038,12 +1042,25 @@ if njit is not None:  # all kernels below compile lazily on first call
         forget_r = np.exp(-np.log(2.0) / 4320.0)
         forget_e = np.exp(-np.log(2.0) / 10080.0)
         min_damp = 0.002
-        eq_pull = 0.006
+        base_eq_pull = 0.006
+        eq_pull_max = 0.35
+        ref_step_frac = 0.006
+        skill_boost_lo = 0.78
         max_rate_scale = 0.15
+        max_rate_cap = 50.0
+        eq_lin_cap = 200.0 / 3.0
+        speed_alpha = 0.02
+        mean_alpha = 0.002
+        eq_stat_alpha = 0.02
+        pos_lo_tight = 0.22
+        pos_hi_tight = 0.78
+        pos_blend_span = 0.18
+        min_bound_mult = 0.02
 
         live = np.empty(d, dtype=np.float64)
         fresh_real = np.zeros(d, dtype=np.bool_)
         n_fresh_real = 0
+        n_live_real = 0
         for j in range(d):
             v = safe[j]
             if np.isfinite(v) and not np.isfinite(xhat[j]):
@@ -1052,6 +1069,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 last_time[j] = t
             live[j] = v if np.isfinite(v) else xhat[j]
             if not binary[j] and np.isfinite(live[j]):
+                n_live_real += 1
                 is_fresh = np.isfinite(v) or (last_time[j] >= 0 and (t - last_time[j]) <= 90)
                 fresh_real[j] = is_fresh
                 if is_fresh:
@@ -1061,6 +1079,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         prev_slot = prev_t % 16
         has_prev = prev_t >= 0 and ring_stamps[prev_slot] == prev_t
         z_all = np.zeros(d, dtype=np.float64)
+        ze_all = np.zeros(d, dtype=np.float64)
         dz_all = np.zeros(d, dtype=np.float64)
         blag_all = np.zeros(d, dtype=np.float64)
         for j in range(d):
@@ -1077,7 +1096,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                             bcnt += 1
                 blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
             elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
-                z_all[j] = np.arcsinh((lv - first[j]) / scale[j]) / 3.0
+                u_j = (lv - first[j]) / scale[j]
+                z_all[j] = np.arcsinh(u_j) / 3.0
+                ze = u_j / 3.0
+                if ze > eq_lin_cap:
+                    ze = eq_lin_cap
+                elif ze < -eq_lin_cap:
+                    ze = -eq_lin_cap
+                ze_all[j] = ze
                 if has_prev and np.isfinite(ring[prev_slot, j]):
                     dz_all[j] = np.arcsinh((lv - ring[prev_slot, j]) / scale[j])
 
@@ -1099,6 +1125,20 @@ if njit is not None:  # all kernels below compile lazily on first call
             sc_j = scale[j]
             fi_j = first[j]
             xh_j = xhat[j]
+            has_lohi = np.isfinite(low[j]) and np.isfinite(high[j])
+            rng_j = (high[j] - low[j]) if has_lohi else 0.0
+            span_j = rng_j if rng_j > sc_j else sc_j
+
+            rate_cap_n = 3.5 * step_speed[j]
+            if rate_cap_n < max_rate_scale:
+                rate_cap_n = max_rate_scale
+            max_span_cap = 0.5 * (span_j / sc_j)
+            if max_span_cap < max_rate_scale:
+                max_span_cap = max_rate_scale
+            if rate_cap_n > max_span_cap:
+                rate_cap_n = max_span_cap
+            if rate_cap_n > max_rate_cap:
+                rate_cap_n = max_rate_cap
 
             phi_r[0] = 1.0
             phi_e[0] = 1.0
@@ -1128,7 +1168,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     else:
                         phi_r[1 + k] = 0.0
                     phi_r[1 + d + k] = dz_all[k]
-                    phi_e[1 + k] = z_all[k]
+                    phi_e[1 + k] = ze_all[k]
             phi_r[own_pos] = np.arcsinh((xh_j - fi_j) / sc_j) / 3.0
 
             rate = 0.0
@@ -1140,7 +1180,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         wk = -min_damp
                     acc += wk * phi_r[k]
                 rate = acc * sc_j
-                cap = max_rate_scale * sc_j
+                cap = rate_cap_n * sc_j
                 if rate > cap:
                     rate = cap
                 elif rate < -cap:
@@ -1149,13 +1189,15 @@ if njit is not None:  # all kernels below compile lazily on first call
             n_fresh_other = n_fresh_real - (1 if fresh_real[j] else 0)
             z_eq = xh_j
             has_eq = False
+            pred_e = 0.0
             if eq_labels[j] >= 60 and n_fresh_other >= 1:
                 se = _dot(eq_weights[j], phi_e)
-                if se > 2.5:
-                    se = 2.5
-                elif se < -2.5:
-                    se = -2.5
-                z_eq = fi_j + sc_j * np.sinh(se * 3.0)
+                if se > eq_lin_cap:
+                    se = eq_lin_cap
+                elif se < -eq_lin_cap:
+                    se = -eq_lin_cap
+                pred_e = se
+                z_eq = fi_j + sc_j * (se * 3.0)
                 has_eq = True
 
             for k in range(nf_r):
@@ -1163,10 +1205,25 @@ if njit is not None:  # all kernels below compile lazily on first call
             dt_acc[j] += 1
 
             if np.isfinite(v):
+                if np.isfinite(obs_mean[j]):
+                    obs_mean[j] = (1.0 - mean_alpha) * obs_mean[j] + mean_alpha * v
+                else:
+                    obs_mean[j] = v
                 dt = dt_acc[j]
                 if 1 <= dt <= 60 and np.isfinite(last_obs[j]):
                     avg_rate_n = ((v - last_obs[j]) / dt) / sc_j
-                    if abs(avg_rate_n) <= max_rate_scale:
+                    spd_sample = abs(avg_rate_n)
+                    if spd_sample > max_span_cap:
+                        spd_sample = max_span_cap
+                    if spd_sample > max_rate_cap:
+                        spd_sample = max_rate_cap
+                    if step_speed[j] <= 0.0:
+                        step_speed[j] = spd_sample
+                    else:
+                        step_speed[j] = (1.0 - speed_alpha) * step_speed[
+                            j
+                        ] + speed_alpha * spd_sample
+                    if abs(avg_rate_n) <= rate_cap_n:
                         inv_dt = 1.0 / dt
                         for k in range(nf_r):
                             avg_phi[k] = phi_acc[j, k] * inv_dt
@@ -1176,14 +1233,38 @@ if njit is not None:  # all kernels below compile lazily on first call
                             avg_phi,
                             avg_rate_n,
                             forget_r,
-                            max_rate_scale,
+                            rate_cap_n,
                         )
                         if rate_weights[j, own_pos] > -min_damp:
                             rate_weights[j, own_pos] = -min_damp
                         rate_labels[j] += 1
                 if t % 5 == 0 and n_fresh_other >= 1:
-                    tgt_e = np.arcsinh((v - fi_j) / sc_j) / 3.0
-                    _rls_k(eq_weights[j], eq_precision[j], phi_e, tgt_e, forget_e, 1.0)
+                    tgt_e = ((v - fi_j) / sc_j) / 3.0
+                    if tgt_e > eq_lin_cap:
+                        tgt_e = eq_lin_cap
+                    elif tgt_e < -eq_lin_cap:
+                        tgt_e = -eq_lin_cap
+                    if eq_labels[j] >= 10:
+                        pre_e = pred_e if has_eq else _dot(eq_weights[j], phi_e)
+                        if pre_e > eq_lin_cap:
+                            pre_e = eq_lin_cap
+                        elif pre_e < -eq_lin_cap:
+                            pre_e = -eq_lin_cap
+                        err_e = abs(tgt_e - pre_e)
+                        mean_e = ((obs_mean[j] - fi_j) / sc_j) / 3.0
+                        mad_e = abs(tgt_e - mean_e)
+                        if eq_mad[j] <= 0.0:
+                            eq_err[j] = err_e
+                            eq_mad[j] = mad_e
+                        else:
+                            eq_err[j] = (1.0 - eq_stat_alpha) * eq_err[j] + eq_stat_alpha * err_e
+                            eq_mad[j] = (1.0 - eq_stat_alpha) * eq_mad[j] + eq_stat_alpha * mad_e
+                    eq_clip = 0.5 * (span_j / sc_j) / 3.0
+                    if eq_clip < 1.0:
+                        eq_clip = 1.0
+                    elif eq_clip > 30.0:
+                        eq_clip = 30.0
+                    _rls_k(eq_weights[j], eq_precision[j], phi_e, tgt_e, forget_e, eq_clip)
                     eq_labels[j] += 1
                 xhat[j] = v
                 last_obs[j] = v
@@ -1192,11 +1273,57 @@ if njit is not None:  # all kernels below compile lazily on first call
                     phi_acc[j, k] = 0.0
                 dt_acc[j] = 0
             else:
+                lo_mult = 1.0
+                hi_mult = 1.0
+                if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
+                    pos = (obs_mean[j] - low[j]) / rng_j
+                    if pos < 0.0:
+                        pos = 0.0
+                    elif pos > 1.0:
+                        pos = 1.0
+                    lo_mult = (pos - pos_lo_tight) / pos_blend_span
+                    if lo_mult < min_bound_mult:
+                        lo_mult = min_bound_mult
+                    elif lo_mult > 1.0:
+                        lo_mult = 1.0
+                    hi_mult = (pos_hi_tight - pos) / pos_blend_span
+                    if hi_mult < min_bound_mult:
+                        hi_mult = min_bound_mult
+                    elif hi_mult > 1.0:
+                        hi_mult = 1.0
+                lo_b = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
+                hi_b = high[j] + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+
                 nx = xh_j + rate
                 if has_eq:
+                    if z_eq < lo_b:
+                        z_eq = lo_b
+                    elif z_eq > hi_b:
+                        z_eq = hi_b
+                    eq_skill = 0.0
+                    if eq_mad[j] > 1e-6:
+                        eq_skill = 1.0 - eq_err[j] / eq_mad[j]
+                        if eq_skill < 0.0:
+                            eq_skill = 0.0
+                        elif eq_skill > 1.0:
+                            eq_skill = 1.0
+                    step_frac = (step_speed[j] * sc_j) / span_j
+                    speed_ratio = step_frac / ref_step_frac
+                    if speed_ratio < 1.0:
+                        speed_ratio = 1.0
+                    cadence_pull = base_eq_pull * speed_ratio * (0.25 + 0.75 * eq_skill)
+                    n_other_real = n_live_real - 1
+                    fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
+                    high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
+                    if high_skill < 0.0:
+                        high_skill = 0.0
+                    skill_pull = (
+                        base_eq_pull + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
+                    )
+                    eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
+                    if eq_pull > eq_pull_max:
+                        eq_pull = eq_pull_max
                     nx += eq_pull * (z_eq - nx)
-                lo_b = low[j] - 4.0 * sc_j if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
-                hi_b = high[j] + 4.0 * sc_j if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
                 if nx < lo_b:
                     nx = lo_b
                 elif nx > hi_b:

@@ -58,33 +58,42 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # steps or inf
 
 ## Benchmarks
 
-Out-of-the-box evaluation (zero pretraining, zero domain hints, zero per-dataset tuning) across **live multi-horizon forecasting (`h = 10..480` + history-length sweeps)**, **80 rolling-origin real-world sensor blackouts** across 7 public datasets against 5 baselines (Frozen, Seasonal Naive, Online RLS, Offline Batch Ridge, Online AR-RLS), **reproducible closed-loop 4-zone HVAC control**, **adversarial spike & multi-sensor failure stress tests**, and **Numba vs. NumPy scaling (`d = 8..64`)**.
+Out-of-the-box evaluation (zero pretraining, zero domain hints, zero per-dataset tuning) across **live multi-horizon forecasting (`h = 10..480`) vs. LightGBM, DLinear, scikit-learn RidgeCV, Nixtla StatsForecast, and River**, **online history-length sweeps (`500 → 11,500` steps)**, **80 rolling-origin real-world sensor blackouts**, **reproducible closed-loop 4-zone HVAC control**, **adversarial spike & multi-sensor failure stress tests**, and **Numba vs. NumPy scaling (`d = 8..64`)**.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for all full tables, honest failure-mode analysis (including `admit()` step-regime lockouts and `O(d³)` scaling), and exact reproduction commands.
+See [BENCHMARKS.md](BENCHMARKS.md) for all full tables, honest failure-mode analysis (including `admit()` `>20×` step-regime lockouts and `O(d³)` scaling), and exact reproduction commands.
 
-### Live Multi-Horizon Forecasting & Online Learning Curve
+### Live Forecasting: ECHO vs. Existing Libraries & Algorithms (`h = 10..480`)
 
-![Live Multi-Horizon Forecasting and History-Length Sweeps](docs/charts/forecasting_horizons.svg)
+![ECHO vs Forecasting Libraries and Algorithms Bakeoff](docs/charts/library_bakeoff.svg)
 
-### Rolling-Origin Public Sensor Blackouts (80 Windows, 7 Datasets)
+![Live Multi-Horizon Prediction Trajectories h=40](docs/charts/prediction_traces.svg)
+
+### Per-Dataset Horizon Sweep & Online Learning Curve
+
+![Per-Dataset Horizon Sweep and Online History-Length Learning Curve](docs/charts/forecasting_horizons.svg)
+
+### Sensor Fusion Blackouts, Closed-Loop Control & Scaling
 
 ![Rolling-Origin Public Sensor Blackout Benchmarks](docs/charts/public_datasets_gains.svg)
 
-![Real Public Sensor Blackout Trajectories](docs/charts/public_blackout_traces.svg)
-
 <details>
-<summary>Closed-loop 4-zone control, 9 synthetic domains vs. Online RLS, stress tests &amp; latency/RAM scaling</summary>
+<summary>Real blackout trajectories, closed-loop 4-zone HVAC, 9 synthetic domains vs. Online RLS, stress tests &amp; latency/RAM scaling</summary>
+
+![Real Public Sensor Blackout Trajectories](docs/charts/public_blackout_traces.svg)
 
 ![Closed-Loop Control, Stress Resilience, Multi-Domain and Scaling Dashboard](docs/charts/control_stress_perf.svg)
 
 </details>
 
 ```bash
-uv run python -m benchmarks.perf_scaling                     # latency, RAM & checkpoint scaling
-uv run python -m benchmarks.synthetic_domains                # 9 synthetic domains vs. RLS/Ridge
-uv run python -m benchmarks.stress_tests                     # spikes, degradation, warmup & closed-loop HVAC
+# Live forecasting vs. LightGBM, sklearn RidgeCV, DLinear, Nixtla StatsForecast & River
+uv run --with scikit-learn --with lightgbm --with river --with statsforecast \
+  python -m benchmarks.library_bakeoff --download
+
 uv run python -m benchmarks.forecasting_horizons --download  # live h=10..480 + history sweep (7 datasets)
 uv run python -m benchmarks.public_datasets --download       # 80 rolling-origin blackouts (5 baselines)
+uv run python -m benchmarks.stress_tests                     # spikes, degradation, warmup & closed-loop HVAC
+uv run python -m benchmarks.perf_scaling                     # latency, RAM & checkpoint scaling (d=8..64)
 ```
 
 ## Modules

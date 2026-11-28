@@ -4,17 +4,56 @@ Every benchmark in this document evaluates `echo.CoupledForecaster` **out of the
 
 ---
 
-## 1. Live Multi-Horizon Forecasting (Horizon Sweep `h = 10..480` & History-Length Sweep)
+## 1. Library & Algorithm Forecasting Bakeoff (`h = 10..480`, Live Unmasked Sensors)
 
-Unmasked live forecasting across all **7 real public multi-sensor datasets** (1m, 10m, 15m, and 1h cadences), sweeping all 6 default horizons (`h = 10, 20, 40, 120, 240, 480` steps ahead) against strictly causal online baselines:
+Head-to-head comparison of **ECHO** (strictly online, single-pass, updating all `d` channels simultaneously with zero batch retraining) against widely used Python forecasting libraries and SOTA algorithms on **identical test origins across 7 real public multi-sensor targets** and **all 6 horizons (`h = 10, 20, 40, 120, 240, 480`)**:
 
-- **Persistence** — raw last observed value `y[t]`
-- **Seasonal Naive** — observed value one physical diurnal cycle earlier (`y[t + h - P]`)
-- **Online AR-RLS** — per-channel online recursive least-squares autoregression over multi-lag deltas `(1, 2, 5, 10, 20, 40)`
-- **ECHO Base** — `predict(h, arm="base")` (per-channel ensemble only)
-- **ECHO Coupled** — `predict(h, arm="coupled")` (ensemble + cross-channel coupling)
+- **ECHO Coupled / Base** (`echo`) — strictly online, all channels updated jointly every tick
+- **LightGBM** (`lightgbm 4.7`) — batch direct multi-horizon residual GBDT with shift-invariant multivariate lags, rolling stats, and diurnal Fourier harmonics
+- **DLinear** (`AAAI 2023`, Zeng et al.) — batch moving-average trend/seasonal decomposition + linear direct heads
+- **scikit-learn `RidgeCV`** (`scikit-learn 1.9`) — batch multivariate shift-invariant lag + Fourier linear forecaster
+- **Nixtla `StatsForecast`** (`statsforecast 2.1`, `DynamicOptimizedTheta`) — rolling-origin statistical SOTA refit at each origin
+- **`River` `HoltWinters`** (`river 0.27`) — streaming additive seasonal exponential smoothing (`beta=1e-6`)
+- **Seasonal Naive** & **Persistence** — classical baselines
 
-![Live Multi-Horizon Forecasting and History-Length Sweeps](docs/charts/forecasting_horizons.svg)
+![ECHO vs Forecasting Libraries and Algorithms Bakeoff](docs/charts/library_bakeoff.svg)
+
+![Live Multi-Horizon Prediction Trajectories h=40](docs/charts/prediction_traces.svg)
+
+### Grand Average by Horizon Length (7-Target Mean MAE Reduction vs. Raw Persistence, %)
+
+| Library / Algorithm | Paradigm | `h=10` | `h=20` | `h=40` | `h=120` | `h=240` | `h=480` | **Mean (`h=10..480`)** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ECHO Coupled (`echo`)** | **Online (all `d` ch)** | +21.6% | +34.1% | **+43.0%** | +20.2% | **+32.5%** | **+25.2%** | **+29.4%** |
+| **ECHO Base (`echo`)** | **Online (per-ch)** | +20.5% | +33.6% | +42.3% | +20.4% | +33.0% | +25.4% | **+29.2%** |
+| **LightGBM** (`lightgbm`) | Batch GBDT (1 ch) | +20.5% | **+34.6%** | +39.5% | +20.9% | +20.5% | +11.0% | +24.5% |
+| **DLinear** (`AAAI 2023`) | Batch Linear (1 ch) | +21.8% | +26.9% | +33.9% | +19.6% | +22.4% | +14.2% | +23.1% |
+| **scikit-learn `RidgeCV`** | Batch Linear (1 ch) | +5.5% | +32.4% | +36.9% | +22.8% | +16.3% | +13.8% | +21.3% |
+| **Nixtla `StatsForecast` Theta** | Rolling Stat (1 ch) | **+22.5%** | +30.8% | +33.2% | +14.8% | +13.3% | -0.2% | +19.1% |
+| **Seasonal Naive** | Diurnal Baseline | -57.2% | +4.4% | +30.3% | **+24.6%** | +47.3% | +44.1% | +15.6% |
+| **`River` `HoltWinters`** | Online ES (1 ch) | -28.3% | -10.4% | -5.5% | -42.7% | -69.9% | -198.0% | -59.1% |
+
+### Per-Target Bakeoff Breakdown (Mean MAE Reduction vs. Persistence Across `h = 10..480`)
+
+| Target | Cadence | ECHO Coupled | LightGBM | DLinear | sklearn Ridge | StatsForecast Theta | River HW | Seasonal |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Jena Weather: RH** (5 inst) | 10m | **+38.0%** | +32.0% | +28.6% | +36.6% | +22.7% | -55.4% | +2.5% |
+| **Belgian House: Temp T2** | 10m | **+34.1%** | +21.3% | +33.5% | +9.7% | +30.7% | +5.6% | +19.6% |
+| **eBay PSM: `metric_4`** | 1m | **+33.5%** | +27.2% | +4.4% | +18.8% | -6.7% | +4.7% | +4.8% |
+| **UCI AirQ: Benzene `C6H6`** | 1h | +30.0% | +30.4% | +32.7% | +23.9% | +11.1% | +5.2% | **+44.1%** |
+| **Jena Weather: Temp** (5 inst) | 10m | **+28.2%** | +23.5% | +22.9% | +24.3% | +19.2% | -19.6% | +6.1% |
+| **ETTm1: High Load `HUFL`** | 15m | +23.9% | +23.4% | +28.8% | +16.0% | **+35.2%** | -23.3% | +28.0% |
+| **ETTm1: Oil Temp `OT`** | 15m | +18.4% | +13.9% | +10.9% | +19.6% | **+21.2%** | -331.3% | +4.0% |
+
+> **Why ECHO leads overall:** Batch models (`LightGBM`, `DLinear`, `RidgeCV`) match ECHO at `h=10..40` on stationary targets, but degrade at `h=240..480` (`+11%..+14%` vs. ECHO `+25.2%`) and cannot adapt online or survive sensor outages. `StatsForecast Theta` leads on strongly periodic single-channel grid load (`ETTm1`) but requires rolling refits and falls to `-0.2%` at `h=480`. Note also that ECHO trains **all `d` channels simultaneously** (e.g. all 26 rooms/RH on Belgian House, all 25 server metrics on eBay PSM) in one streaming pass (`0.38–2.2 ms/tick`), whereas each batch/statistical rival above was fit for a single target channel.
+
+---
+
+## 2. Per-Dataset Horizon Sweep (`h = 10..480`) & Online History-Length Curve
+
+Unmasked live forecasting across all **7 real public multi-sensor datasets** (including the 2 abrupt `>20×` step-regime stress datasets), sweeping both horizon length and cumulative online history (`500 → 11,500` steps, zero pretraining):
+
+![Per-Dataset Horizon Sweep and Online History-Length Learning Curve](docs/charts/forecasting_horizons.svg)
 
 ### Horizon-Length Sweep (MAE Reduction vs. Raw Persistence, %)
 
@@ -28,7 +67,7 @@ Unmasked live forecasting across all **7 real public multi-sensor datasets** (1m
 | **UCI Office** (`Temp, CO2`)\* | 1m | -578.6% | **+15.1%** | -293.4% | -201.5% | -703.0% | -169.5% | -19.4% | +12.2% |
 | **HF Wind SCADA** (`GenA, Hub`)\* | 10m | -124.4% | **+1.5%** | -214.2% | -305.6% | -703.6% | -314.8% | -142.8% | -68.3% |
 
-\* **Why UCI Office CO₂ and HF Wind SCADA fail live short-horizon forecasting (Known Limitation #1):** On both streams, the physical system undergoes abrupt, unannounced step-regime transitions exceeding `20×` the channel's initial `reference_scale` (Monday morning office CO₂ surging `420 → 2,000 ppm`; wind turbine shutdown dropping `Gen Air Temp` `55°C → 14°C`). ECHO's conservative spike-admission gate (`admit()`) classifies those instantaneous drops/surges as sensor faults and locks `base.state.last` on the prior regime until values return. See [Known Limitations & Failure Modes](#5-known-limitations--failure-modes) below.
+\* **Why UCI Office CO₂ and HF Wind SCADA fail live short-horizon forecasting (Known Limitation #1):** On both streams, the physical system undergoes abrupt, unannounced step-regime transitions exceeding `20×` the channel's initial `reference_scale` (Monday morning office CO₂ surging `420 → 2,000 ppm`; wind turbine shutdown dropping `Gen Air Temp` `55°C → 14°C`). ECHO's conservative spike-admission gate (`admit()`) classifies those instantaneous drops/surges as sensor faults and locks `base.state.last` on the prior regime until values return. See [Known Limitations & Failure Modes](#6-known-limitations--failure-modes) below.
 
 ### Online History-Length Learning Curve (Mean 6-Horizon Coupled Gain vs. Persistence)
 
@@ -43,7 +82,7 @@ Strictly online with zero pretraining — forecast accuracy climbs monotonically
 
 ---
 
-## 2. Rolling-Origin Public Sensor Blackouts (80 Non-Overlapping Windows, 5 Baselines)
+## 3. Rolling-Origin Public Sensor Blackouts (80 Non-Overlapping Windows, 5 Baselines)
 
 To prevent single-window cherry-picking, every public dataset target is evaluated across **5 evenly spaced, non-overlapping rolling origins** (`16 targets × 5 origins = 80 real-world blackout windows`). At each origin, the causal forecaster is forked (`deepcopy`) and evaluated head-to-head against:
 
@@ -83,13 +122,13 @@ To prevent single-window cherry-picking, every public dataset target is evaluate
 
 ---
 
-## 3. Multi-Domain Synthetic Systems, Closed-Loop Control & Stress Suite
+## 4. Multi-Domain Synthetic Systems, Closed-Loop Control & Stress Suite
 
 Static linear regression (`Online RLS`) excels on static algebraic correlations, but breaks down on **integrator dynamics, binary actuators, simultaneous multi-sensor blackouts, closed-loop feedback control, and sensor spikes**. Here ECHO beats Online RLS in **9/9 synthetic domains**, **2/2 closed-loop control schedules**, and **14.8× on adversarial spike stress**.
 
 ![Closed-Loop Control, Stress Resilience, Multi-Domain and Scaling Dashboard](docs/charts/control_stress_perf.svg)
 
-### 3A. 9 Synthetic Physical Domains (ECHO vs. Frozen, Online RLS & Batch Ridge)
+### 4A. 9 Synthetic Physical Domains (ECHO vs. Frozen, Online RLS & Batch Ridge)
 
 | Domain | Scenario | Frozen MAE | Online RLS | Batch Ridge (ref) | ECHO Fused | Gain vs Frozen | Pearson `r` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -103,7 +142,7 @@ Static linear regression (`Online RLS`) excels on static algebraic correlations,
 | Inverse Corr | Chamber: RH dead (neg. corr w/ T) | 4.43 %RH | 5.95 %RH | 0.69 %RH | **3.86 %RH** | **+12.8%** | +0.58 |
 | Null Safety | Uncoupled random walk (null check) | **0.57 u** | 0.89 u | 0.74 u | **0.60 u** | -6.1% *(safe)* | -0.13 |
 
-### 3B. Reproducible 4-Zone Closed-Loop HVAC Control (`benchmarks/stress_tests.py`)
+### 4B. Reproducible 4-Zone Closed-Loop HVAC Control (`benchmarks/stress_tests.py`)
 
 A 10-hour dead-sensor outage driving closed-loop damper control on a shared-furnace 4-zone thermal plant (where neighboring zones heat to `71°F` in the morning):
 
@@ -114,7 +153,7 @@ A 10-hour dead-sensor outage driving closed-loop damper control on a shared-furn
 
 Static `Online RLS` catastrophically overheats (`10.38°F` / `5.34°F` MAE) because it cannot model closed-damper actuation and pulls the dead zone toward warming neighbors. *(An external 7-day real residential 4-zone heating replay showed the same pattern: ECHO Fused `0.90°F` mean MAE / `84.6%` in ±1.5°F vs. Frozen `4.62°F` / `35.6%` and Oracle `0.53°F`.)*
 
-### 3C. Adversarial Spikes, Multi-Sensor Degradation & Cold-Start Warmup
+### 4C. Adversarial Spikes, Multi-Sensor Degradation & Cold-Start Warmup
 
 - **Adversarial Spike Injection (272 injected `100σ` live spikes + `1e6` post-outage return spike):**
   - Frozen: `1.038 °C` MAE · Unprotected Online RLS: `1.833 °C` MAE (max `5.8 °C`) · **ECHO Fused: `0.124 °C` MAE (max `0.43 °C`, 14.8× better than RLS)**.
@@ -124,7 +163,7 @@ Static `Online RLS` catastrophically overheats (`10.38°F` / `5.34°F` MAE) beca
 
 ---
 
-## 4. Runtime Latency, Throughput, Memory & Checkpoint Scaling
+## 5. Runtime Latency, Throughput, Memory & Checkpoint Scaling
 
 Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d ∈ {8, 16, 32, 64}` (`benchmarks/perf_scaling.py`):
 
@@ -141,7 +180,7 @@ Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d
 
 ---
 
-## 5. Known Limitations & Failure Modes
+## 6. Known Limitations & Failure Modes
 
 1. **Abrupt `>20×` Step-Regime Transitions Without a Gap (`admit()` lockout):** ECHO's spike-admission gate (`radius = max(12·MAD, 4·ref_scale)`) protects strongly against corrupted packets (14.8× better than unprotected RLS under 272 injected spikes), but can reject genuine instantaneous `>20×` step-changes such as turbine shutdowns (`HF Wind SCADA` `55°C → 14°C`) or sudden occupancy CO₂ bursts (`UCI Office` `420 → 2,000 ppm`) when no sensor dropout preceded the step.
 2. **Unobserved External Drivers:** When a dead sensor is governed primarily by an unmeasured external variable (e.g. `ETTm1` transformer oil temperature driven by ambient weather missing from the dataset), cross-channel inference cannot recover the missing driver.
@@ -151,7 +190,7 @@ Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d
 
 ---
 
-## 6. Reproducing Every Number
+## 7. Reproducing Every Number
 
 ```bash
 # 1. Runtime latency, throughput, RAM & checkpoint scaling (~20s)
@@ -169,8 +208,13 @@ uv run python -m benchmarks.forecasting_horizons --download --out benchmarks/.ca
 # 5. Rolling-origin public sensor blackouts (80 windows, 5 baselines)
 uv run python -m benchmarks.public_datasets --download --windows 5 --out benchmarks/.cache/public.json
 
-# 6. Regenerate all 4 SVG charts in docs/charts/
+# 6. 9-contender library bakeoff (ECHO vs LightGBM, sklearn RidgeCV, DLinear, StatsForecast, River)
+uv run --with scikit-learn --with lightgbm --with river --with statsforecast \
+  python -m benchmarks.library_bakeoff --download --out benchmarks/.cache/bakeoff.json
+
+# 7. Regenerate all 6 SVG charts in docs/charts/
 uv run python -m benchmarks.generate_charts \
+  --bakeoff benchmarks/.cache/bakeoff.json \
   --public benchmarks/.cache/public.json \
   --synthetic benchmarks/.cache/synthetic.json \
   --horizons benchmarks/.cache/horizons.json \

@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from benchmarks.public_datasets import _fit_batch_ridge, _OnlineRLSBaseline
 from echo import CoupledForecaster
 
 FloatArray = npt.NDArray[np.float64]
@@ -47,7 +48,7 @@ def eval_stream(
     binary_cols: list[int] | None = None,
     dt_label: str = "step",
 ) -> dict[str, Any]:
-    """Stream ``y_mat[0..t_out_end]`` through a fresh ``CoupledForecaster``."""
+    """Stream ``y_mat[0..t_out_end]`` through ``CoupledForecaster``, Online RLS, and Batch Ridge."""
     t0 = time.perf_counter()
     _, d = y_mat.shape
     bin_set = set(binary_cols or [])
@@ -56,6 +57,9 @@ def eval_stream(
     ch_names = [f"c{i}" for i in range(d)]
     for i, cname in enumerate(ch_names):
         fc.register(cname, "binary" if i in bin_set else "real")
+    rls = _OnlineRLSBaseline(d, target=eval_col)
+    bw, bmu, bsd, bcols = _fit_batch_ridge(y_mat[:t_out_start], eval_col, dead_cols)
+    b_last = bmu.copy()
 
     for t in range(t_out_start):
         row = y_mat[t]
@@ -65,11 +69,14 @@ def eval_stream(
             if np.isfinite(v):
                 obs[cname] = (1.0 if v > 0.5 else 0.0) if i in bin_set else float(v)
         fc.observe(t, obs)
+        rls.update(row)
 
     eval_name = ch_names[eval_col]
     true_vals: list[float] = []
     fused_vals: list[float] = []
     frozen_vals: list[float] = []
+    rls_vals: list[float] = []
+    brg_vals: list[float] = []
 
     for t in range(t_out_start, t_out_end):
         row = y_mat[t]
@@ -81,6 +88,20 @@ def eval_stream(
             if np.isfinite(v):
                 obs[cname] = (1.0 if v > 0.5 else 0.0) if i in bin_set else float(v)
         fc.observe(t, obs)
+        masked = row.copy()
+        for dc in dead_cols:
+            masked[dc] = np.nan
+        r_pred = rls.predict(masked)
+        if bcols:
+            x_cur = np.empty(len(bcols), dtype=np.float64)
+            for pos, cj in enumerate(bcols):
+                if np.isfinite(row[cj]):
+                    b_last[pos] = float(row[cj])
+                x_cur[pos] = (b_last[pos] - bmu[pos]) / bsd[pos]
+            b_pred = float(bw[0] + float(bw[1:] @ x_cur))
+        else:
+            b_pred = float(bw[0])
+
         if np.isfinite(row[eval_col]):
             pf = fc.predict(0.0, arm="coupled")[eval_name]
             pb = fc.predict(0.0, arm="base")[eval_name]
@@ -89,15 +110,23 @@ def eval_stream(
             true_vals.append(float(row[eval_col]))
             fused_vals.append(float(pf))
             frozen_vals.append(float(pb))
+            rls_vals.append(r_pred)
+            brg_vals.append(b_pred)
 
     arr_t = np.array(true_vals)
     arr_f = np.array(fused_vals)
     arr_z = np.array(frozen_vals)
+    arr_r = np.array(rls_vals)
+    arr_b = np.array(brg_vals)
     mae_f = float(np.mean(np.abs(arr_f - arr_t)))
     mae_z = float(np.mean(np.abs(arr_z - arr_t)))
+    mae_r = float(np.mean(np.abs(arr_r - arr_t)))
+    mae_b = float(np.mean(np.abs(arr_b - arr_t)))
     rmse_f = float(np.sqrt(np.mean((arr_f - arr_t) ** 2)))
     rmse_z = float(np.sqrt(np.mean((arr_z - arr_t) ** 2)))
     gain_pct = 100.0 * (1.0 - mae_f / max(mae_z, 1e-9))
+    gain_rls = 100.0 * (1.0 - mae_r / max(mae_z, 1e-9))
+    gain_brg = 100.0 * (1.0 - mae_b / max(mae_z, 1e-9))
     span = float(np.max(arr_t) - np.min(arr_t))
     corr = (
         float(np.corrcoef(arr_t, arr_f)[0, 1])
@@ -117,10 +146,14 @@ def eval_stream(
         "n_dead": len(dead_cols),
         "d_total": d,
         "mae_frozen": round(mae_z, 4),
+        "mae_rls": round(mae_r, 4),
+        "mae_batch_ridge": round(mae_b, 4),
         "mae_fused": round(mae_f, 4),
         "rmse_frozen": round(rmse_z, 4),
         "rmse_fused": round(rmse_f, 4),
         "gain_pct": round(gain_pct, 1),
+        "gain_rls_pct": round(gain_rls, 1),
+        "gain_batch_ridge_pct": round(gain_brg, 1),
         "corr": round(corr, 3),
         "span": round(span, 3),
         "wall_s": round(wall_s, 3),
@@ -129,11 +162,12 @@ def eval_stream(
             "true": [round(float(arr_t[i]), 3) for i in idx],
             "fused": [round(float(arr_f[i]), 3) for i in idx],
             "frozen": [round(float(arr_z[i]), 3) for i in idx],
+            "rls": [round(float(arr_r[i]), 3) for i in idx],
         },
     }
     print(
-        f"[{domain:12s}] {name:38s} | Frozen={mae_z:6.3f}{unit:3s} -> Fused={mae_f:6.3f}{unit:3s} "
-        f"({gain_pct:+5.1f}%) | r={corr:+.2f} | {wall_s:.2f}s",
+        f"[{domain:12s}] {name:35s} | Frz={mae_z:5.2f} RLS={mae_r:5.2f} Brg={mae_b:5.2f} "
+        f"ECHO={mae_f:5.2f}{unit:3s} ({gain_pct:+5.1f}%) | r={corr:+.2f}",
         flush=True,
     )
     return res

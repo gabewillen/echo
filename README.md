@@ -58,22 +58,33 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # steps or inf
 
 ## Benchmarks
 
-Out-of-the-box cross-channel sensor fusion (`predict(0.0, arm="coupled")` vs. frozen last-value hold) with zero domain hints and zero per-dataset tuning across **7 public multi-sensor datasets (16 blackouts)** spanning 1-min to 1-hour cadences and **9 synthetic multi-domain stress tests**. See [BENCHMARKS.md](BENCHMARKS.md) for full tables, closed-loop HVAC results, and reproduction commands.
+Out-of-the-box evaluation (zero pretraining, zero domain hints, zero per-dataset tuning) across **live multi-horizon forecasting (`h = 10..480` + history-length sweeps)**, **80 rolling-origin real-world sensor blackouts** across 7 public datasets against 5 baselines (Frozen, Seasonal Naive, Online RLS, Offline Batch Ridge, Online AR-RLS), **reproducible closed-loop 4-zone HVAC control**, **adversarial spike & multi-sensor failure stress tests**, and **Numba vs. NumPy scaling (`d = 8..64`)**.
 
-![Real-World Public Multi-Sensor Blackout Gains](docs/charts/public_datasets_gains.svg)
+See [BENCHMARKS.md](BENCHMARKS.md) for all full tables, honest failure-mode analysis (including `admit()` step-regime lockouts and `O(d³)` scaling), and exact reproduction commands.
 
-![Real-World Public Multi-Sensor Blackout Trajectories](docs/charts/public_blackout_traces.svg)
+### Live Multi-Horizon Forecasting & Online Learning Curve
+
+![Live Multi-Horizon Forecasting and History-Length Sweeps](docs/charts/forecasting_horizons.svg)
+
+### Rolling-Origin Public Sensor Blackouts (80 Windows, 7 Datasets)
+
+![Rolling-Origin Public Sensor Blackout Benchmarks](docs/charts/public_datasets_gains.svg)
+
+![Real Public Sensor Blackout Trajectories](docs/charts/public_blackout_traces.svg)
 
 <details>
-<summary>Multi-domain synthetic generalization &amp; null safety chart (9 benchmarks)</summary>
+<summary>Closed-loop 4-zone control, 9 synthetic domains vs. Online RLS, stress tests &amp; latency/RAM scaling</summary>
 
-![Multi-Domain Synthetic Generalization Suite](docs/charts/synthetic_domains.svg)
+![Closed-Loop Control, Stress Resilience, Multi-Domain and Scaling Dashboard](docs/charts/control_stress_perf.svg)
 
 </details>
 
 ```bash
-uv run python benchmarks/synthetic_domains.py                 # 9 synthetic domains (~15s)
-uv run python benchmarks/public_datasets.py --download        # 7 public datasets, 16 blackouts
+uv run python -m benchmarks.perf_scaling                     # latency, RAM & checkpoint scaling
+uv run python -m benchmarks.synthetic_domains                # 9 synthetic domains vs. RLS/Ridge
+uv run python -m benchmarks.stress_tests                     # spikes, degradation, warmup & closed-loop HVAC
+uv run python -m benchmarks.forecasting_horizons --download  # live h=10..480 + history sweep (7 datasets)
+uv run python -m benchmarks.public_datasets --download       # 80 rolling-origin blackouts (5 baselines)
 ```
 
 ## Modules

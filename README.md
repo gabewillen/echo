@@ -35,7 +35,7 @@ Development (uv):
 
 ```bash
 uv sync --group dev --extra numba   # everything incl. the fast path
-uv run pytest                       # 50 tests, hermetic + deterministic
+uv run pytest                       # 51 tests, hermetic + deterministic
 uv run basedpyright src tests       # strict (0 errors)
 ```
 

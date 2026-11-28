@@ -51,7 +51,9 @@ _RATE_HALF_LIFE = 4320.0  # 3-day forgetting for rate dynamics
 _EQ_HALF_LIFE = 10080.0  # 7-day forgetting for cross-channel level equilibrium
 _MIN_DAMP = 0.002  # minimum self-damping (500-min time constant floor)
 _EQ_PULL = 0.006  # baseline equilibrium restoring pull during silence (~167-step tau)
-_EQ_PULL_MAX = 0.35  # upper cap on adaptive equilibrium pull
+_EQ_PULL_MAX = 0.35  # upper cap on adaptive equilibrium pull for actuated/dynamic channels
+_STATIC_PULL_MAX = 0.92  # upper cap for proven unactuated algebraic sensor arrays
+_BIN_ACT_GUARD = 0.04  # binary-weight share above which static override is fully throttled
 _REF_STEP_FRAC = 0.006  # reference 1-min step fraction of observed range
 _SKILL_BOOST_LO = 0.78  # eq skill threshold above which equilibrium pull accelerates
 _MAX_RATE_SCALE = 0.15  # baseline cap |dx/dt| <= 0.15 * scale per step
@@ -512,6 +514,43 @@ def step(
             eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
             if eq_pull > _EQ_PULL_MAX:
                 eq_pull = _EQ_PULL_MAX
+            # Unactuated high-skill algebraic arrays: smoothly relax the conservative
+            # dynamic pull cap when binary actuators have negligible weight on channel j.
+            bin_w = 0.0
+            real_w = 0.0
+            for k in range(d):
+                if binary[k]:
+                    bin_w += abs(float(s.rate_weights[j, 1 + k])) + abs(
+                        float(s.rate_weights[j, 1 + d + k])
+                    )
+                elif k != j:
+                    real_w += abs(float(s.rate_weights[j, 1 + k])) + abs(
+                        float(s.rate_weights[j, 1 + d + k])
+                    )
+            tot_w = bin_w + real_w
+            bin_frac = (bin_w / tot_w) if tot_w > 1e-9 else 0.0
+            unactuated = 1.0 - bin_frac / _BIN_ACT_GUARD
+            if unactuated > 0.0 and eq_skill > 0.55:
+                if unactuated > 1.0:
+                    unactuated = 1.0
+                eq_hi = (eq_skill - 0.55) / 0.35
+                if eq_hi > 1.0:
+                    eq_hi = 1.0
+                eq_adv = 0.0
+                if int(s.shadow_count[j]) >= _SHADOW_WARM and float(s.shadow_err[j]) > 1e-9:
+                    eq_mae_phys = 3.0 * sc_j * float(s.eq_err[j])
+                    adv = 1.0 - eq_mae_phys / float(s.shadow_err[j])
+                    if adv > 0.0:
+                        eq_adv = 1.0 if adv > 1.0 else adv
+                static_pull = (
+                    unactuated
+                    * (fresh_frac * fresh_frac)
+                    * (0.90 * eq_hi * eq_hi + 0.35 * eq_adv * eq_skill)
+                )
+                if static_pull > _STATIC_PULL_MAX:
+                    static_pull = _STATIC_PULL_MAX
+                if static_pull > eq_pull:
+                    eq_pull = static_pull
 
         if np.isfinite(v):
             vf = float(v)

@@ -402,3 +402,38 @@ def test_fusion_predictability_gate_shrinks_uncoupled_channel_toward_persistence
         max_drift = max(max_drift, abs(pred - anchor))
     # Should stay tightly anchored near persistence instead of wandering with peers
     assert max_drift < 0.25
+
+
+def test_fusion_static_algebraic_boost_tracks_fast_waves_tightly() -> None:
+    """On an unactuated high-skill algebraic sensor array, dynamic eq_pull relaxes
+    smoothly to track fast swings tightly without needing a static-mode knob."""
+    m_py = CoupledForecaster(6, backend="numpy")
+    m_nb = CoupledForecaster(6, backend="numba")
+    for m in (m_py, m_nb):
+        m.register("target", "real")
+        m.register("peer", "real")
+    rng = np.random.default_rng(17)
+    for t in range(500):
+        peer = 10.0 + 8.0 * float(np.sin(2.0 * np.pi * t / 24.0)) + float(rng.normal(0.0, 0.1))
+        tgt = 2.5 * peer - 3.0 + float(rng.normal(0.0, 0.15))
+        for m in (m_py, m_nb):
+            m.observe(t, {"target": round(tgt, 3), "peer": round(peer, 3)})
+
+    errs_py: list[float] = []
+    errs_nb: list[float] = []
+    errs_frz: list[float] = []
+    anchor = float(m_py.fusion.xhat[m_py.registry["target"]])
+    for t in range(500, 620):
+        peer = 10.0 + 10.0 * float(np.sin(2.0 * np.pi * t / 24.0))
+        tgt = 2.5 * peer - 3.0
+        for m in (m_py, m_nb):
+            m.observe(t, {"peer": round(peer, 3)})
+        p_py = m_py.predict(0.0)["target"]
+        p_nb = m_nb.predict(0.0)["target"]
+        assert p_py is not None and p_nb is not None
+        assert p_py == pytest.approx(p_nb, abs=1e-9)
+        errs_py.append(abs(p_py - tgt))
+        errs_nb.append(abs(p_nb - tgt))
+        errs_frz.append(abs(anchor - tgt))
+    # Tight instantaneous tracking (>92% MAE reduction vs Frozen)
+    assert float(np.mean(errs_py)) < 0.08 * float(np.mean(errs_frz))

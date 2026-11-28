@@ -1201,6 +1201,8 @@ if njit is not None:  # all kernels below compile lazily on first call
         min_damp = 0.002
         base_eq_pull = 0.006
         eq_pull_max = 0.35
+        static_pull_max = 0.92
+        bin_act_guard = 0.04
         ref_step_frac = 0.006
         skill_boost_lo = 0.78
         max_rate_scale = 0.15
@@ -1419,6 +1421,37 @@ if njit is not None:  # all kernels below compile lazily on first call
                 eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
                 if eq_pull > eq_pull_max:
                     eq_pull = eq_pull_max
+                bin_w = 0.0
+                real_w = 0.0
+                for k in range(d):
+                    if binary[k]:
+                        bin_w += abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
+                    elif k != j:
+                        real_w += abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
+                tot_w = bin_w + real_w
+                bin_frac = (bin_w / tot_w) if tot_w > 1e-9 else 0.0
+                unactuated = 1.0 - bin_frac / bin_act_guard
+                if unactuated > 0.0 and eq_skill > 0.55:
+                    if unactuated > 1.0:
+                        unactuated = 1.0
+                    eq_hi = (eq_skill - 0.55) / 0.35
+                    if eq_hi > 1.0:
+                        eq_hi = 1.0
+                    eq_adv = 0.0
+                    if shadow_count[j] >= shadow_warm and shadow_err[j] > 1e-9:
+                        eq_mae_phys = 3.0 * sc_j * eq_err[j]
+                        adv = 1.0 - eq_mae_phys / shadow_err[j]
+                        if adv > 0.0:
+                            eq_adv = 1.0 if adv > 1.0 else adv
+                    static_pull = (
+                        unactuated
+                        * (fresh_frac * fresh_frac)
+                        * (0.90 * eq_hi * eq_hi + 0.35 * eq_adv * eq_skill)
+                    )
+                    if static_pull > static_pull_max:
+                        static_pull = static_pull_max
+                    if static_pull > eq_pull:
+                        eq_pull = static_pull
 
             if np.isfinite(v):
                 if rate_labels[j] >= 60:

@@ -202,6 +202,49 @@ def test_admit_cross_channel_corroboration_and_simultaneous_spike_immunity() -> 
         )
 
 
+def test_coupled_multiscale_ewma_retire_checkpoint_and_parity(tmp_path: Path) -> None:
+    """Multi-scale EWMA momentum tracks updates, clears cleanly on retire(),
+    maintains NumPy<->Numba parity, and loads early-v3 checkpoints without
+    ewma_fast/ewma_slow."""
+    models = {bk: CoupledForecaster(4, backend=bk) for bk in ("numpy", "numba")}
+    for m in models.values():
+        m.register("a", "real")
+        m.register("b", "real")
+    for t in range(180):
+        a = 10.0 + 12.0 * np.sin(2.0 * np.pi * t / 24.0)
+        b = 5.0 + 6.0 * np.cos(2.0 * np.pi * t / 24.0)
+        for m in models.values():
+            m.observe(t, {"a": float(a), "b": float(b)})
+
+    m_np, m_nb = models["numpy"], models["numba"]
+    assert np.all(np.isfinite(m_np.extra.ewma_fast[:2]))
+    assert np.all(np.isfinite(m_np.extra.ewma_slow[:2]))
+    np.testing.assert_allclose(m_np.extra.ewma_fast[:2], m_nb.extra.ewma_fast[:2], rtol=1e-12)
+    np.testing.assert_allclose(m_np.extra.ewma_slow[:2], m_nb.extra.ewma_slow[:2], rtol=1e-12)
+    for dt in (10, 40, 120, 480):
+        assert m_np.predict(dt)["a"] == pytest.approx(m_nb.predict(dt)["a"], rel=1e-6, abs=1e-9)
+
+    # Early-v3 checkpoint without cpl_ewma_fast/cpl_ewma_slow loads cleanly
+    ck = tmp_path / "v3_no_ewma.npz"
+    m_np.save(ck)
+    with np.load(ck, allow_pickle=False) as z:
+        stripped = {k: z[k] for k in z.files if k not in ("cpl_ewma_fast", "cpl_ewma_slow")}
+    ck_old = tmp_path / "v3_old.npz"
+    with ck_old.open("wb") as fh:
+        np.savez_compressed(fh, **stripped)
+    loaded = CoupledForecaster.load(ck_old)
+    assert np.all(np.isnan(loaded.extra.ewma_fast))
+    loaded.observe(180, {"a": 10.5, "b": 5.5})
+    assert np.all(np.isfinite(loaded.extra.ewma_fast[:2]))
+
+    # retire() clears ewma_fast and ewma_slow for the retired slot only
+    jb = m_np.registry["b"]
+    m_np.retire("b")
+    assert np.isnan(m_np.extra.ewma_fast[jb])
+    assert np.isnan(m_np.extra.ewma_slow[jb])
+    assert np.isfinite(m_np.extra.ewma_fast[m_np.registry["a"]])
+
+
 def test_pool_context_follows_capacity() -> None:
     m = CoupledForecaster(5)
     assert m.extra.contexts.shape[1] == n_context(5)

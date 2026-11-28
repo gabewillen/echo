@@ -294,7 +294,7 @@ def _effective_stride(period: int, width: int, base_stride: int) -> int:
     return max(1, (period + width // 2) // width)
 
 
-def _scale_decay(period: int, base_val: float, floor_val: float) -> float:
+def scale_decay(period: int, base_val: float, floor_val: float) -> float:
     """Scale a 1-minute forgetting/risk time constant to the inferred cycle."""
     if period == 1440:
         return base_val
@@ -751,7 +751,17 @@ def context(
         history, stamps, t, j, horizon, anchor, period=period
     )
     sx[0] = 1.0
-    for q, lag in enumerate((10, 40, 120, 480, period)):
+    if period == 1440:
+        sx_lags = (10, 40, 120, 480, 1440)
+    else:
+        sx_lags = (
+            max(1, (10 * period + 720) // 1440),
+            max(2, (40 * period + 720) // 1440),
+            max(4, (120 * period + 720) // 1440),
+            max(8, (480 * period + 720) // 1440),
+            period,
+        )
+    for q, lag in enumerate(sx_lags):
         sx[1 + q] = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
     sx[6] = (day - anchor) / scale
     sx[7] = (med - anchor) / scale
@@ -889,8 +899,9 @@ def step(
                 continue
             actual = float(raw[j]) - adj[h, j]
             reference = s.risk_time[h, j]
+            h_val = float(hs[h])
             base_decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
-            decay = _scale_decay(pj, base_decay, 24.0)
+            decay = max(scale_decay(pj, base_decay, 24.0), 4.0 * h_val)
             dt_risk = min(max(1.0, t - reference), 0.1 * decay)
             alpha = 1.0 - np.exp(-dt_risk / decay)
             issued_row = s.issued[origin % issued_span, h, j]
@@ -905,8 +916,10 @@ def step(
                     s.risk[h, j, k] += (loss - s.risk[h, j, k]) * alpha
             s.risk_count[h, j] += 1
             s.risk_time[h, j] = t
-            forget_ar_j = float(np.exp(-np.log(2.0) / _scale_decay(pj, _AR_HALF_LIFE, 96.0)))
-            forget_half_j = float(np.exp(-np.log(2.0) / _scale_decay(pj, half_life, 480.0)))
+            ar_hl = max(scale_decay(pj, _AR_HALF_LIFE, 96.0), 8.0 * h_val)
+            hl = max(scale_decay(pj, half_life, 480.0), 16.0 * h_val)
+            forget_ar_j = float(np.exp(-np.log(2.0) / ar_hl))
+            forget_half_j = float(np.exp(-np.log(2.0) / hl))
             rls(
                 s.nlinear_weights[h, j],
                 s.nlinear_precision[h, j],

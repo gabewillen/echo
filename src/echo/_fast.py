@@ -418,9 +418,24 @@ if njit is not None:  # all kernels below compile lazily on first call
             history, stamps, t, j, horizon, anchor, period
         )
         sx[0] = 1.0
-        lags = (10, 40, 120, 480, period)
+        if period == 1440:
+            sx_lags = (10, 40, 120, 480, 1440)
+        else:
+            sl0 = (10 * period + 720) // 1440
+            if sl0 < 1:
+                sl0 = 1
+            sl1 = (40 * period + 720) // 1440
+            if sl1 < 2:
+                sl1 = 2
+            sl2 = (120 * period + 720) // 1440
+            if sl2 < 4:
+                sl2 = 4
+            sl3 = (480 * period + 720) // 1440
+            if sl3 < 8:
+                sl3 = 8
+            sx_lags = (sl0, sl1, sl2, sl3, period)
         for q in range(5):
-            sx[1 + q] = (anchor - _hv(history, stamps, t - lags[q], j, anchor)) / scale
+            sx[1 + q] = (anchor - _hv(history, stamps, t - sx_lags[q], j, anchor)) / scale
         sx[6] = (day - anchor) / scale
         sx[7] = (med - anchor) / scale
         sx[8] = (dc - anchor) / scale
@@ -556,8 +571,11 @@ if njit is not None:  # all kernels below compile lazily on first call
                     continue
                 actual = raw[j] - adj[h, j]
                 reference = risk_time[h, j]
+                h_val = float(hs[h])
                 base_decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
                 decay = _scale_decay(pj, base_decay, 24.0)
+                if 4.0 * h_val > decay:
+                    decay = 4.0 * h_val
                 dt_risk = max(1.0, t - reference)
                 max_dt = 0.1 * decay
                 if dt_risk > max_dt:
@@ -575,8 +593,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                         risk[h, j, k] += (loss - risk[h, j, k]) * alpha
                 risk_count[h, j] += 1
                 risk_time[h, j] = t
-                forget_ar_j = np.exp(-np.log(2.0) / _scale_decay(pj, _AR_HALF_LIFE, 96.0))
-                forget_half_j = np.exp(-np.log(2.0) / _scale_decay(pj, half_life, 480.0))
+                ar_hl = _scale_decay(pj, _AR_HALF_LIFE, 96.0)
+                if 8.0 * h_val > ar_hl:
+                    ar_hl = 8.0 * h_val
+                hl = _scale_decay(pj, half_life, 480.0)
+                if 16.0 * h_val > hl:
+                    hl = 16.0 * h_val
+                forget_ar_j = np.exp(-np.log(2.0) / ar_hl)
+                forget_half_j = np.exp(-np.log(2.0) / hl)
                 _rls_k(
                     n_weights[h, j],
                     n_inverse[h, j],
@@ -1010,6 +1034,8 @@ if njit is not None:  # all kernels below compile lazily on first call
         for gi in range(1, _SHRINK_GRID.shape[0]):
             if prof[gi] < best_g:
                 best_g = prof[gi]
+        if prof[4] <= 1.01 * best_g or prof[5] <= 1.001 * best_g:
+            return 1.0
         temp_g = max(0.08 * best_g, 0.001 * scale_j, 1e-10)
         gn = 0.0
         gd = 0.0
@@ -1052,6 +1078,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             blended_ring,
             pending_buffer,
             pending_count,
+            _ewma_fast,
+            _ewma_slow,
         ) = cpl_tuple
         first = base_tuple[5]
         scale = base_tuple[6]
@@ -1773,26 +1801,62 @@ if njit is not None:  # all kernels below compile lazily on first call
         ring_stamps[slot] = t
 
     @njit(cache=True)
-    def _pool(t, base_tuple, binary):
+    def _pool(t, base_tuple, binary, ewma_fast, ewma_slow):
         history = base_tuple[0]
         stamps = base_tuple[2]
         last = base_tuple[3]
         first = base_tuple[5]
         scale = base_tuple[6]
+        low_b = base_tuple[7]
+        high_b = base_tuple[8]
         period = base_tuple[27]
         d = last.shape[0]
         span = stamps.shape[0]
-        lags = (10, 20, 40, 120, 240, 480)
+        eff_scales = np.empty(d)
+        for j in range(d):
+            if binary[j]:
+                eff_scales[j] = scale[j]
+            else:
+                sp_j = (
+                    (high_b[j] - low_b[j])
+                    if (np.isfinite(low_b[j]) and np.isfinite(high_b[j]))
+                    else 0.0
+                )
+                eff_scales[j] = scale[j] if scale[j] >= 0.15 * sp_j else 0.15 * sp_j
         high_f = np.zeros(7)
         low_f = np.zeros(7)
         for j in range(d):
             if not np.isfinite(last[j]):
                 continue
+            pj = period[j]
+            if pj == 1440:
+                lags = (10, 20, 40, 120, 240, 480)
+            else:
+                lg0 = (10 * pj + 720) // 1440
+                if lg0 < 1:
+                    lg0 = 1
+                lg1 = (20 * pj + 720) // 1440
+                if lg1 < 2:
+                    lg1 = 2
+                lg2 = (40 * pj + 720) // 1440
+                if lg2 < 4:
+                    lg2 = 4
+                lg3 = (120 * pj + 720) // 1440
+                if lg3 < 8:
+                    lg3 = 8
+                lg4 = (240 * pj + 720) // 1440
+                if lg4 < 12:
+                    lg4 = 12
+                lg5 = (480 * pj + 720) // 1440
+                if lg5 < 18:
+                    lg5 = 18
+                lags = (lg0, lg1, lg2, lg3, lg4, lg5)
+            es = eff_scales[j]
             x = np.zeros(7)
             if binary[j]:
-                x[0] = np.tanh((last[j] - first[j]) / scale[j])
+                x[0] = np.tanh((last[j] - first[j]) / es)
             else:
-                x[0] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
+                x[0] = np.arcsinh((last[j] - first[j]) / es) / 3.0
             for k in range(6):
                 at = t - lags[k]
                 v = last[j]
@@ -1800,9 +1864,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
                     v = history[at_ring, j]
                 if binary[j]:
-                    x[k + 1] = np.tanh((last[j] - v) / scale[j])
+                    x[k + 1] = np.tanh((last[j] - v) / es)
                 else:
-                    x[k + 1] = np.arcsinh((last[j] - v) / scale[j]) / 3.0
+                    x[k + 1] = np.arcsinh((last[j] - v) / es) / 3.0
             for k in range(7):
                 if x[k] > high_f[k]:
                     high_f[k] = x[k]
@@ -1835,7 +1899,8 @@ if njit is not None:  # all kernels below compile lazily on first call
                 bact += abs(last[j] - v)
             else:
                 nr += 1
-                level = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
+                es = eff_scales[j]
+                level = np.arcsinh((last[j] - first[j]) / es) / 3.0
                 if level > lhi:
                     lhi = level
                 if level < llo:
@@ -1846,7 +1911,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 v = last[j]
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
                     v = history[at_ring, j]
-                deviation = np.arcsinh((last[j] - v) / scale[j]) / 3.0
+                deviation = np.arcsinh((last[j] - v) / es) / 3.0
                 if deviation > dhi:
                     dhi = deviation
                 if deviation < dlo:
@@ -1867,7 +1932,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if binary[j]:
                     ans[22 + j] = 2.0 * last[j] - 1.0
                 else:
-                    ans[22 + j] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
+                    ans[22 + j] = np.arcsinh((last[j] - first[j]) / eff_scales[j]) / 3.0
         for j in range(d):
             if not np.isfinite(last[j]):
                 continue
@@ -1882,6 +1947,11 @@ if njit is not None:  # all kernels below compile lazily on first call
                             acc += history[r, j]
                             cnt += 1
                 ans[22 + d + j] = (2.0 * (acc / cnt) - 1.0) if cnt > 0 else (2.0 * last[j] - 1.0)
+            elif np.isfinite(ewma_fast[j]) and np.isfinite(ewma_slow[j]):
+                es = eff_scales[j]
+                fast_m = np.arcsinh((last[j] - ewma_fast[j]) / es)
+                slow_m = np.arcsinh((last[j] - ewma_slow[j]) / es)
+                ans[22 + d + j] = 0.5 * fast_m + 0.5 * slow_m
             else:
                 at = t - 15
                 v = last[j]
@@ -1889,7 +1959,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     r = at % span
                     if stamps[r] == at and np.isfinite(history[r, j]):
                         v = history[r, j]
-                ans[22 + d + j] = np.arcsinh((last[j] - v) / scale[j])
+                ans[22 + d + j] = np.arcsinh((last[j] - v) / eff_scales[j])
         return ans
 
     @njit(cache=True)
@@ -1961,6 +2031,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             blended_ring,
             pending_buffer,
             pending_count,
+            ewma_fast,
+            ewma_slow,
         ) = cpl_tuple
         safe = _admit(cpl_tuple, raw, binary, t, base_tuple, fus_tuple, use_fusion)
         adj = np.zeros((hs.shape[0], raw.shape[0]))
@@ -1981,8 +2053,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             )
         base_ages = base_tuple[1]
         base_span = base_tuple[2].shape[0]
-        g_decay = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
-        forget_half = np.exp(-np.log(2.0) / half)
+        base_period = base_tuple[27]
+        g_decay_base = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
         for h in range(hs.shape[0]):
             origin = t - hs[h]
             ring = origin % stamps.shape[0]
@@ -1998,6 +2070,18 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if not np.isfinite(orig_age) or orig_age > max_stale:
                     continue
                 y = safe[j] - adj[h, j]
+                pj = base_period[j]
+                h_val = float(hs[h])
+                g_decay_j = _scale_decay(pj, g_decay_base, 24.0)
+                if 6.0 * h_val > g_decay_j:
+                    g_decay_j = 6.0 * h_val
+                decay_j = _scale_decay(pj, decay, 24.0)
+                if 4.0 * h_val > decay_j:
+                    decay_j = 4.0 * h_val
+                half_j = _scale_decay(pj, half, 480.0)
+                if 16.0 * h_val > half_j:
+                    half_j = 16.0 * h_val
+                forget_half_j = np.exp(-np.log(2.0) / half_j)
                 if gate_alpha > 0.0:
                     predicted = blended_ring[ring, h, j]
                     anchor_then = anchor_ring[ring, j]
@@ -2006,7 +2090,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         dt_g = max(1.0, t - gate_clock[h, j])
                         if dt_g > 60.0:
                             dt_g = 60.0
-                        ga = 1.0 - np.exp(-dt_g / g_decay)
+                        ga = 1.0 - np.exp(-dt_g / g_decay_j)
                         for gi in range(_SHRINK_GRID.shape[0]):
                             loss = abs(y - (anchor_then + _SHRINK_GRID[gi] * dp))
                             if gate_count[h, j] == 0:
@@ -2016,10 +2100,10 @@ if njit is not None:  # all kernels below compile lazily on first call
                         gate_count[h, j] += 1
                         gate_clock[h, j] = t
                 dt_c = max(1.0, t - clock[h, j])
-                max_dt_c = 0.1 * decay
+                max_dt_c = 0.1 * decay_j
                 if dt_c > max_dt_c:
                     dt_c = max_dt_c
-                alpha = 1.0 - np.exp(-dt_c / decay)
+                alpha = 1.0 - np.exp(-dt_c / decay_j)
                 v0 = abs(y - base_value)
                 v1 = abs(y - issued[ring, h, j])
                 if counts[h, j] == 0:
@@ -2035,7 +2119,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     precision[h, j],
                     contexts[ring],
                     (y - base_value) / bound,
-                    forget_half,
+                    forget_half_j,
                 )
                 labels[h, j] += 1
         _ensemble_fused(
@@ -2055,7 +2139,34 @@ if njit is not None:  # all kernels below compile lazily on first call
             lam,
             fast_decay,
         )
-        x = _pool(t, base_tuple, binary)
+        base_last = base_tuple[3]
+        base_scale = base_tuple[6]
+        base_low = base_tuple[7]
+        base_high = base_tuple[8]
+        base_current = base_tuple[25]
+        for j in range(raw.shape[0]):
+            if not binary[j] and np.isfinite(base_last[j]):
+                v_l = base_last[j]
+                pj = base_period[j]
+                tau_f = pj / 48.0
+                if tau_f < 2.0:
+                    tau_f = 2.0
+                elif tau_f > 5.0:
+                    tau_f = 5.0
+                tau_s = pj / 12.0
+                if tau_s < 10.0:
+                    tau_s = 10.0
+                elif tau_s > 30.0:
+                    tau_s = 30.0
+                af = 1.0 - np.exp(-1.0 / tau_f)
+                as_ = 1.0 - np.exp(-1.0 / tau_s)
+                if not np.isfinite(ewma_fast[j]):
+                    ewma_fast[j] = v_l
+                    ewma_slow[j] = v_l
+                else:
+                    ewma_fast[j] += af * (v_l - ewma_fast[j])
+                    ewma_slow[j] += as_ * (v_l - ewma_slow[j])
+        x = _pool(t, base_tuple, binary, ewma_fast, ewma_slow)
         ring = t % stamps.shape[0]
         for q in range(x.shape[0]):
             contexts[ring, q] = x[q]
@@ -2064,9 +2175,6 @@ if njit is not None:  # all kernels below compile lazily on first call
             for j in range(current.shape[2]):
                 current[0, h, j] = np.nan
                 current[1, h, j] = np.nan
-        base_last = base_tuple[3]
-        base_scale = base_tuple[6]
-        base_current = base_tuple[25]
         for j in range(raw.shape[0]):
             anchor_ring[ring, j] = base_last[j]
 
@@ -2085,7 +2193,16 @@ if njit is not None:  # all kernels below compile lazily on first call
                     g_house[h] = np.median(vals[:cnt_g].copy())
 
         for j in range(raw.shape[0]):
-            bound = budget * base_scale[j]
+            if binary[j]:
+                bound = budget * base_scale[j]
+            else:
+                span_j = (
+                    (base_high[j] - base_low[j])
+                    if (np.isfinite(base_low[j]) and np.isfinite(base_high[j]))
+                    else 0.0
+                )
+                bs = base_scale[j] if base_scale[j] >= 0.12 * span_j else 0.12 * span_j
+                bound = budget * bs
             bounds[ring, j] = bound
             for h in range(hs.shape[0]):
                 candidate = base_current[11, h, j]
@@ -2124,12 +2241,17 @@ if njit is not None:  # all kernels below compile lazily on first call
                 ):
                     gv = _softmin_grid(gate_mae[h, j], base_scale[j])
                     g_own = 1.0 if gv > 1.0 else gv
-                    g = 0.5 * g_own + 0.5 * g_house[h]
-                    if hs.shape[0] > _FAST_HORIZON and gate_count[_FAST_HORIZON, j] > 0:
+                    gh = g_house[h]
+                    g = (0.5 * g_own + 0.5 * gh) if gh < 0.65 else g_own
+                    if (
+                        hs.shape[0] > _FAST_HORIZON
+                        and hs[_FAST_HORIZON] < base_period[j] // 2
+                        and gate_count[_FAST_HORIZON, j] > 0
+                    ):
                         gvf = _softmin_grid(gate_mae[_FAST_HORIZON, j], base_scale[j])
                         g_fast = 1.0 if gvf > 1.0 else gvf
                         g_f = 0.5 * g_fast + 0.5 * g_house[_FAST_HORIZON]
-                        if g_f < g:
+                        if g_f < 0.55 and g_f < g:
                             g = g_f
                     blended = base_last[j] + g * (blended - base_last[j])
                 current[1, h, j] = blended

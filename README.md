@@ -35,7 +35,7 @@ Development (uv):
 
 ```bash
 uv sync --group dev --extra numba   # everything incl. the fast path
-uv run pytest                       # 51 tests, hermetic + deterministic
+uv run pytest                       # 54 tests, hermetic + deterministic
 uv run basedpyright src tests       # strict (0 errors)
 ```
 
@@ -108,13 +108,14 @@ uv run python -m benchmarks.perf_scaling                     # latency, RAM & ch
 
 ## Contracts in one line each
 
-- Consecutive integer step timestamps only (default horizons and 1,440-step
-  diurnal baselines target 1-minute resolution; online state fusion adapts
-  automatically to coarser cadences); unknown channel names raise `KeyError`;
-  malformed values raise `ValueError`.
+- Consecutive integer step timestamps only (online dominant-period discovery,
+  multi-scale EWMA momentum, and state fusion adapt automatically across
+  cadences); unknown channel names raise `KeyError`; malformed values raise
+  `ValueError`.
 - Registering a channel never changes existing channels' predictions.
-- Cold real channels answer `None` (20 reports stay in explicit quarantine);
-  `time_to` answers `inf` rather than inventing a crossing.
+- Cold real channels answer `None` during adaptive startup quarantine (7–21
+  reports depending on boot stability); `time_to` answers `inf` rather than
+  inventing a crossing.
 - `predict_from`/`time_to` are pure queries: nothing is learned, copied or
   mutated.
 - Checkpoints are versioned compressed npz archives (`save`/`load`); the

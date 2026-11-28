@@ -47,6 +47,7 @@ from echo.ensemble import (
     EnsembleState,
     rebuild_ensemble_state,
     refresh_periods,
+    scale_decay,
 )
 from echo.ensemble import checkpoint_key as base_checkpoint_key
 from echo.ensemble import state_arrays as base_state_arrays
@@ -62,8 +63,8 @@ _FAST_HORIZON = 2  # horizon index (40 min at defaults) acting as the fast refer
 _LABEL_TRUST = 50  # response labels before arm-label surgery is applied
 _SHRINK_GRID: FloatArray = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.15], dtype=np.float64)
 """Interior shrinkage grid evaluated by the online fast-MAE gate (clamped at 1.0)."""
-_CPL_PREC_INIT = 1.0
-"""Initial coupled RLS precision diagonal (ridge = 1.0)."""
+_CPL_PREC_INIT = 0.1
+"""Initial coupled RLS precision diagonal (ridge = 10.0 for regularized cross-channel fit)."""
 
 
 def n_context(d: int) -> int:
@@ -102,6 +103,8 @@ STATE_FIELDS = (
     "blended_ring",
     "pending_buffer",
     "pending_count",
+    "ewma_fast",
+    "ewma_slow",
 )
 """Canonical field order used for checkpointing."""
 
@@ -119,7 +122,7 @@ LEGACY_CHECKPOINT_KEYS: dict[str, str] = {
     "counts": "count",
 }
 _V2_ONLY_COUPLED_FIELDS = frozenset({"gate_mae", "gate_count", "gate_clock", "blended_ring"})
-_OPTIONAL_COUPLED_FIELDS = frozenset({"pending_buffer", "pending_count"})
+_OPTIONAL_COUPLED_FIELDS = frozenset({"pending_buffer", "pending_count", "ewma_fast", "ewma_slow"})
 # Checkpoint keys for the response head (as written by the lab writer).
 RESP_LEGACY_KEYS: dict[str, str] = dict(zip(wi.STATE_FIELDS, wi.LEGACY_KEYS, strict=True))
 
@@ -153,6 +156,8 @@ _CHANNEL_AXIS: dict[str, int] = {
     "blended_ring": 2,
     "pending_buffer": 0,
     "pending_count": 0,
+    "ewma_fast": 0,
+    "ewma_slow": 0,
 }
 
 
@@ -194,6 +199,8 @@ class CoupledState:
     blended_ring: FloatArray  # (B, H, d) pre-gate blended predictions
     pending_buffer: FloatArray  # (d, 5) consecutive coherent out-of-envelope readings
     pending_count: IntArray  # (d,) int64 streak length in pending_buffer
+    ewma_fast: FloatArray  # (d,) fast cadence-adaptive EWMA for multi-scale momentum
+    ewma_slow: FloatArray  # (d,) slow cadence-adaptive EWMA for multi-scale momentum
 
 
 def allocate_state(d: int, H: int, B: int) -> CoupledState:
@@ -235,6 +242,8 @@ def allocate_state(d: int, H: int, B: int) -> CoupledState:
         blended_ring=np.full((B, H, d), np.nan),
         pending_buffer=np.full((d, 5), np.nan),
         pending_count=np.zeros(d, dtype=np.int64),
+        ewma_fast=np.full(d, np.nan),
+        ewma_slow=np.full(d, np.nan),
     )
 
 
@@ -271,12 +280,18 @@ def update(
 
 
 def _softmin_grid(profile: FloatArray, scale_j: float) -> float:
-    """Softmin shrinkage weight over :data:`_SHRINK_GRID` (temperature 0.08 * best)."""
+    """Softmin shrinkage weight over :data:`_SHRINK_GRID` (temperature 0.08 * best).
+
+    Returns ``1.0`` directly whenever unshrunk ``g=1.0`` (or ``1.15``) is
+    already optimal within 1%, preventing the asymmetric grid below 1.0 from
+    artificially shrinking a winning forecast toward persistence."""
     best = float(profile[0])
     for gi in range(1, len(_SHRINK_GRID)):
         val = float(profile[gi])
         if val < best:
             best = val
+    if float(profile[4]) <= 1.01 * best or float(profile[5]) <= 1.001 * best:
+        return 1.0
     temp = max(0.08 * best, 0.001 * scale_j, 1e-10)
     num = 0.0
     den = 0.0
@@ -569,33 +584,65 @@ def admit(
     return out
 
 
-def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
+def pool(
+    t: int,
+    base: EnsembleState,
+    binary: BoolArray,
+    state: CoupledState | None = None,
+) -> FloatArray:
     """Pooled cross-channel context at minute ``t``.
 
     Order statistics over non-saturating ``arcsinh`` channel levels and six
-    lagged deltas, binary mean-level/activity and real level/day-deviation
-    summaries, per-slot current levels (centered binary or ``arcsinh`` real),
-    and per-slot short-term dynamics (15-min real velocity or 30-min binary
-    duty cycle). Capacity-bounded, schema-agnostic.
+    cadence-scaled lagged deltas, binary mean-level/activity and real
+    level/cycle-deviation summaries, per-slot current levels (centered binary
+    or ``arcsinh`` real), and per-slot multi-scale dynamics (fast/slow EWMA
+    momentum for real channels or 30-min binary duty cycle). Capacity-bounded,
+    schema-agnostic.
     """
     history = base.history
     stamps = base.stamps
     last = base.last
     first = base.first
     scale = base.scale
+    low_b = base.low
+    high_b = base.high
+    period = base.period
     d = len(last)
     span = len(stamps)
-    lags = (10, 20, 40, 120, 240, 480)
+    eff_scales = np.empty(d)
+    for j in range(d):
+        if binary[j]:
+            eff_scales[j] = scale[j]
+        else:
+            sp_j = (
+                (high_b[j] - low_b[j])
+                if (np.isfinite(low_b[j]) and np.isfinite(high_b[j]))
+                else 0.0
+            )
+            eff_scales[j] = max(scale[j], 0.15 * sp_j)
     high = np.zeros(7)
     low = np.zeros(7)
     for j in range(d):
         if not np.isfinite(last[j]):
             continue
+        pj = int(period[j])
+        if pj == 1440:
+            lags = (10, 20, 40, 120, 240, 480)
+        else:
+            lags = (
+                max(1, (10 * pj + 720) // 1440),
+                max(2, (20 * pj + 720) // 1440),
+                max(4, (40 * pj + 720) // 1440),
+                max(8, (120 * pj + 720) // 1440),
+                max(12, (240 * pj + 720) // 1440),
+                max(18, (480 * pj + 720) // 1440),
+            )
+        es = eff_scales[j]
         x = np.zeros(7)
         if binary[j]:
-            x[0] = np.tanh((last[j] - first[j]) / scale[j])
+            x[0] = np.tanh((last[j] - first[j]) / es)
         else:
-            x[0] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
+            x[0] = np.arcsinh((last[j] - first[j]) / es) / 3.0
         for k in range(6):
             at = t - lags[k]
             v = last[j]
@@ -603,9 +650,9 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
             if at >= 0 and stamps[ring] == at and np.isfinite(history[ring, j]):
                 v = history[ring, j]
             if binary[j]:
-                x[k + 1] = np.tanh((last[j] - v) / scale[j])
+                x[k + 1] = np.tanh((last[j] - v) / es)
             else:
-                x[k + 1] = np.arcsinh((last[j] - v) / scale[j]) / 3.0
+                x[k + 1] = np.arcsinh((last[j] - v) / es) / 3.0
         for k in range(7):
             high[k] = max(high[k], x[k])
             low[k] = min(low[k], x[k])
@@ -613,7 +660,7 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
     ans[:7] = high
     ans[7:14] = low
     # level context: binary mean level & activity; real hi/lo/mean level and
-    # day-ago deviation
+    # cycle-ago deviation
     nb = 0
     bsum = 0.0
     bact = 0.0
@@ -638,16 +685,17 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
             bact += abs(last[j] - v)
         else:
             nr += 1
-            level = float(np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0)
+            es = eff_scales[j]
+            level = float(np.arcsinh((last[j] - first[j]) / es) / 3.0)
             lhi = max(lhi, level)
             llo = min(llo, level)
             lsum += level
-            at = t - int(base.period[j])
+            at = t - int(period[j])
             ring = at % span
             v = last[j]
             if at >= 0 and stamps[ring] == at and np.isfinite(history[ring, j]):
                 v = history[ring, j]
-            deviation = float(np.arcsinh((last[j] - v) / scale[j]) / 3.0)
+            deviation = float(np.arcsinh((last[j] - v) / es) / 3.0)
             dhi = max(dhi, deviation)
             dlo = min(dlo, deviation)
             dsum += deviation
@@ -667,8 +715,8 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
             if binary[j]:
                 ans[NPOOL + j] = 2.0 * last[j] - 1.0
             else:
-                ans[NPOOL + j] = np.arcsinh((last[j] - first[j]) / scale[j]) / 3.0
-    # per-slot short-term dynamics: 15-min real velocity or 30-min binary duty cycle
+                ans[NPOOL + j] = np.arcsinh((last[j] - first[j]) / eff_scales[j]) / 3.0
+    # per-slot multi-scale dynamics: fast/slow EWMA momentum or 30-min binary duty cycle
     for j in range(d):
         if not np.isfinite(last[j]):
             continue
@@ -683,6 +731,15 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
                         acc += history[r, j]
                         cnt += 1
             ans[NPOOL + d + j] = (2.0 * (acc / cnt) - 1.0) if cnt > 0 else (2.0 * last[j] - 1.0)
+        elif (
+            state is not None
+            and np.isfinite(state.ewma_fast[j])
+            and np.isfinite(state.ewma_slow[j])
+        ):
+            es = eff_scales[j]
+            fast_m = float(np.arcsinh((last[j] - state.ewma_fast[j]) / es))
+            slow_m = float(np.arcsinh((last[j] - state.ewma_slow[j]) / es))
+            ans[NPOOL + d + j] = 0.5 * fast_m + 0.5 * slow_m
         else:
             at = t - 15
             v = last[j]
@@ -690,7 +747,7 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
                 r = at % span
                 if stamps[r] == at and np.isfinite(history[r, j]):
                     v = history[r, j]
-            ans[NPOOL + d + j] = np.arcsinh((last[j] - v) / scale[j])
+            ans[NPOOL + d + j] = np.arcsinh((last[j] - v) / eff_scales[j])
     return ans
 
 
@@ -825,8 +882,7 @@ def step(
             periods=base.period,
         )
     span = len(base.stamps)
-    g_decay = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
-    forget_half = float(np.exp(-np.log(2.0) / half))
+    g_decay_base = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
     for h in range(len(hs)):
         origin = t - int(hs[h])
         ring = origin % len(state.stamps)
@@ -842,13 +898,19 @@ def step(
             if not np.isfinite(orig_age) or orig_age > max_stale:
                 continue
             y = safe[j] - adj[h, j]
+            pj = int(base.period[j])
+            h_val = float(hs[h])
+            g_decay_j = max(scale_decay(pj, g_decay_base, 24.0), 6.0 * h_val)
+            decay_j = max(scale_decay(pj, decay, 24.0), 4.0 * h_val)
+            half_j = max(scale_decay(pj, half, 480.0), 16.0 * h_val)
+            forget_half_j = float(np.exp(-np.log(2.0) / half_j))
             if gate_alpha > 0.0:
                 predicted = state.blended_ring[ring, h, j]
                 anchor_then = state.anchor_ring[ring, j]
                 if np.isfinite(predicted) and np.isfinite(anchor_then):
                     dp = predicted - anchor_then
                     dt_g = min(60.0, max(1.0, t - float(state.gate_clock[h, j])))
-                    ga = 1.0 - float(np.exp(-dt_g / g_decay))
+                    ga = 1.0 - float(np.exp(-dt_g / g_decay_j))
                     for gi in range(len(_SHRINK_GRID)):
                         loss = abs(y - (anchor_then + float(_SHRINK_GRID[gi]) * dp))
                         if state.gate_count[h, j] == 0:
@@ -857,8 +919,8 @@ def step(
                             state.gate_mae[h, j, gi] += ga * (loss - state.gate_mae[h, j, gi])
                     state.gate_count[h, j] += 1
                     state.gate_clock[h, j] = t
-            dt_c = min(max(1.0, t - float(state.clock[h, j])), 0.1 * decay)
-            alpha = 1.0 - float(np.exp(-dt_c / decay))
+            dt_c = min(max(1.0, t - float(state.clock[h, j])), 0.1 * decay_j)
+            alpha = 1.0 - float(np.exp(-dt_c / decay_j))
             sample = np.array([abs(y - base_value), abs(y - state.issued[ring, h, j])])
             if state.counts[h, j] == 0:
                 state.risk[h, j] = sample
@@ -871,7 +933,7 @@ def step(
                 state.precision[h, j],
                 state.contexts[ring],
                 (y - base_value) / bound,
-                forget_half,
+                forget_half_j,
             )
             state.labels[h, j] += 1
     ensemble_step(
@@ -891,7 +953,21 @@ def step(
         lam,
         fast_decay,
     )
-    x = pool(t, base, binary)
+    for j in range(len(raw)):
+        if not binary[j] and np.isfinite(base.last[j]):
+            v_l = float(base.last[j])
+            pj = int(base.period[j])
+            tau_f = max(2.0, min(5.0, pj / 48.0))
+            tau_s = max(10.0, min(30.0, pj / 12.0))
+            af = 1.0 - float(np.exp(-1.0 / tau_f))
+            as_ = 1.0 - float(np.exp(-1.0 / tau_s))
+            if not np.isfinite(state.ewma_fast[j]):
+                state.ewma_fast[j] = v_l
+                state.ewma_slow[j] = v_l
+            else:
+                state.ewma_fast[j] += af * (v_l - state.ewma_fast[j])
+                state.ewma_slow[j] += as_ * (v_l - state.ewma_slow[j])
+    x = pool(t, base, binary, state)
     ring = t % len(state.stamps)
     state.contexts[ring] = x
     state.stamps[ring] = t
@@ -914,10 +990,18 @@ def step(
                 g_house[h] = float(np.median(vals[:cnt_g]))
 
     for j in range(len(raw)):
-        bound = budget * base.scale[j]
+        if binary[j]:
+            bound = budget * float(base.scale[j])
+        else:
+            span_j = (
+                float(base.high[j] - base.low[j])
+                if (np.isfinite(base.low[j]) and np.isfinite(base.high[j]))
+                else 0.0
+            )
+            bound = budget * max(float(base.scale[j]), 0.12 * span_j)
         state.bounds[ring, j] = bound
         for h in range(len(hs)):
-            candidate = base.current[11, h, j]
+            candidate = float(base.current[11, h, j])
             state.bases[ring, h, j] = candidate
             if not np.isfinite(candidate):
                 continue
@@ -942,13 +1026,19 @@ def step(
                 and state.gate_count[h, j] > 0
             ):
                 g_own = min(1.0, _softmin_grid(state.gate_mae[h, j], float(base.scale[j])))
-                g = 0.5 * g_own + 0.5 * float(g_house[h])
-                if len(hs) > _FAST_HORIZON and state.gate_count[_FAST_HORIZON, j] > 0:
+                gh = float(g_house[h])
+                g = (0.5 * g_own + 0.5 * gh) if gh < 0.65 else g_own
+                if (
+                    len(hs) > _FAST_HORIZON
+                    and int(hs[_FAST_HORIZON]) < int(base.period[j]) // 2
+                    and state.gate_count[_FAST_HORIZON, j] > 0
+                ):
                     g_f = 0.5 * min(
                         1.0,
                         _softmin_grid(state.gate_mae[_FAST_HORIZON, j], float(base.scale[j])),
                     ) + 0.5 * float(g_house[_FAST_HORIZON])
-                    g = min(g, g_f)
+                    if g_f < 0.55 and g_f < g:
+                        g = g_f
                 blended = base.last[j] + g * (blended - base.last[j])
             state.current[1, h, j] = blended
     wi.step(

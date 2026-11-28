@@ -206,6 +206,12 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
         "fus_obs_mean",
         "fus_eq_err",
         "fus_eq_mad",
+        "fus_shadow_xhat",
+        "fus_shadow_anchor",
+        "fus_shadow_age",
+        "fus_shadow_err",
+        "fus_shadow_frz",
+        "fus_shadow_count",
         "cpl_pending_buffer",
         "cpl_pending_count",
         "ens_period",
@@ -348,7 +354,17 @@ def test_fusion_numpy_numba_parity_adaptive_and_asymmetric() -> None:
 
     for dt in (0.0, 40.0, 240.0):
         assert m_py.predict(dt) == pytest.approx(m_nb.predict(dt), abs=1e-11)
-    for arr_name in ("xhat", "step_speed", "obs_mean", "eq_err", "eq_mad"):
+    for arr_name in (
+        "xhat",
+        "step_speed",
+        "obs_mean",
+        "eq_err",
+        "eq_mad",
+        "shadow_xhat",
+        "shadow_anchor",
+        "shadow_err",
+        "shadow_frz",
+    ):
         np.testing.assert_allclose(
             getattr(m_py.fusion, arr_name),
             getattr(m_nb.fusion, arr_name),
@@ -356,3 +372,33 @@ def test_fusion_numpy_numba_parity_adaptive_and_asymmetric() -> None:
             atol=1e-11,
             equal_nan=True,
         )
+
+
+def test_fusion_predictability_gate_shrinks_uncoupled_channel_toward_persistence() -> None:
+    """When a channel is driven by an unobserved independent process, online
+    shadow-blackout validation shrinks silent drift toward Frozen persistence."""
+    m = CoupledForecaster(6)
+    for name in ("indep", "peer1", "peer2"):
+        m.register(name, "real")
+    rng = np.random.default_rng(42)
+    x0, x1, x2 = 50.0, 20.0, 80.0
+    for t in range(900):
+        x0 += float(rng.normal(0.0, 0.15))
+        x1 += 0.25 * float(np.sin(t / 18.0)) + float(rng.normal(0.0, 0.1))
+        x2 -= 0.20 * float(np.cos(t / 25.0)) + float(rng.normal(0.0, 0.1))
+        m.observe(t, {"indep": round(x0, 3), "peer1": round(x1, 3), "peer2": round(x2, 3)})
+
+    j0 = m.registry["indep"]
+    assert int(m.fusion.shadow_count[j0]) >= 60
+    anchor = float(m.fusion.xhat[j0])
+    max_drift = 0.0
+    for t in range(900, 1100):
+        # Peers swing wildly during outage of indep
+        x1 += 1.0 * float(np.sin(t / 8.0))
+        x2 -= 1.0 * float(np.cos(t / 9.0))
+        m.observe(t, {"peer1": round(x1, 3), "peer2": round(x2, 3)})
+        pred = m.predict(0.0)["indep"]
+        assert pred is not None
+        max_drift = max(max_drift, abs(pred - anchor))
+    # Should stay tightly anchored near persistence instead of wandering with peers
+    assert max_drift < 0.25

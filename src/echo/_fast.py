@@ -1185,6 +1185,12 @@ if njit is not None:  # all kernels below compile lazily on first call
             obs_mean,
             eq_err,
             eq_mad,
+            shadow_xhat,
+            shadow_anchor,
+            shadow_age,
+            shadow_err,
+            shadow_frz,
+            shadow_count,
         ) = fus_tuple
         d = safe.shape[0]
         nf_r = 2 * d + 2
@@ -1207,6 +1213,11 @@ if njit is not None:  # all kernels below compile lazily on first call
         pos_hi_tight = 0.78
         pos_blend_span = 0.18
         min_bound_mult = 0.02
+        shadow_horizon = 30
+        shadow_min_age = 5
+        shadow_warm = 60
+        shadow_alpha = 0.005
+        shadow_full_skill = 0.20
 
         live = np.empty(d, dtype=np.float64)
         fresh_real = np.zeros(d, dtype=np.bool_)
@@ -1355,7 +1366,128 @@ if njit is not None:  # all kernels below compile lazily on first call
                 phi_acc[j, k] += phi_r[k]
             dt_acc[j] += 1
 
+            lo_mult = 1.0
+            hi_mult = 1.0
+            if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
+                pos = (obs_mean[j] - low[j]) / rng_j
+                if pos < 0.0:
+                    pos = 0.0
+                elif pos > 1.0:
+                    pos = 1.0
+                lo_mult = (pos - pos_lo_tight) / pos_blend_span
+                if lo_mult < min_bound_mult:
+                    lo_mult = min_bound_mult
+                elif lo_mult > 1.0:
+                    lo_mult = 1.0
+                hi_mult = (pos_hi_tight - pos) / pos_blend_span
+                if hi_mult < min_bound_mult:
+                    hi_mult = min_bound_mult
+                elif hi_mult > 1.0:
+                    hi_mult = 1.0
+            lo_b = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
+            hi_b = high[j] + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+
+            eq_pull = 0.0
+            if has_eq:
+                if z_eq < lo_b:
+                    z_eq = lo_b
+                elif z_eq > hi_b:
+                    z_eq = hi_b
+                eq_skill = 0.0
+                if eq_mad[j] > 1e-6:
+                    eq_skill = 1.0 - eq_err[j] / eq_mad[j]
+                    if eq_skill < 0.0:
+                        eq_skill = 0.0
+                    elif eq_skill > 1.0:
+                        eq_skill = 1.0
+                elif eq_labels[j] < 15:
+                    eq_skill = 0.5
+                step_frac = (step_speed[j] * sc_j) / span_j
+                speed_ratio = step_frac / ref_step_frac
+                if speed_ratio < 1.0:
+                    speed_ratio = 1.0
+                cadence_pull = base_eq_pull * speed_ratio * eq_skill
+                n_other_real = n_live_real - 1
+                fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
+                high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
+                if high_skill < 0.0:
+                    high_skill = 0.0
+                skill_pull = (
+                    base_eq_pull * eq_skill
+                    + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
+                )
+                eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
+                if eq_pull > eq_pull_max:
+                    eq_pull = eq_pull_max
+
             if np.isfinite(v):
+                if rate_labels[j] >= 60:
+                    sh_j = shadow_xhat[j]
+                    sh_a = shadow_anchor[j]
+                    sh_age = shadow_age[j]
+                    if not np.isfinite(sh_j) or not np.isfinite(sh_a) or sh_age <= 0:
+                        shadow_xhat[j] = v
+                        shadow_anchor[j] = v
+                        shadow_age[j] = 1
+                    else:
+                        sh_acc = 0.0
+                        for k in range(nf_r):
+                            wk = rate_weights[j, k]
+                            if k == own_pos:
+                                if wk > -min_damp:
+                                    wk = -min_damp
+                                sh_acc += wk * (np.arcsinh((sh_j - fi_j) / sc_j) / 3.0)
+                            elif 1 <= k <= d:
+                                ck = k - 1
+                                if (
+                                    ck != j
+                                    and not binary[ck]
+                                    and np.isfinite(live[ck])
+                                    and np.isfinite(first[ck])
+                                    and scale[ck] > 0.0
+                                    and abs(first[ck] - fi_j) <= 10.0 * sc_j
+                                    and scale[ck] <= 5.0 * sc_j
+                                    and sc_j <= 5.0 * scale[ck]
+                                ):
+                                    sh_acc += wk * (np.arcsinh((live[ck] - sh_j) / sc_j) / 3.0)
+                                else:
+                                    sh_acc += wk * phi_r[k]
+                            else:
+                                sh_acc += wk * phi_r[k]
+                        sh_rate = sh_acc * sc_j
+                        cap = rate_cap_n * sc_j
+                        if sh_rate > cap:
+                            sh_rate = cap
+                        elif sh_rate < -cap:
+                            sh_rate = -cap
+                        sh_nx = sh_j + sh_rate
+                        if has_eq and eq_pull > 0.0:
+                            sh_nx += eq_pull * (z_eq - sh_nx)
+                        if sh_nx < lo_b:
+                            sh_nx = lo_b
+                        elif sh_nx > hi_b:
+                            sh_nx = hi_b
+                        if sh_age >= shadow_min_age:
+                            err_s = abs(sh_nx - v)
+                            frz_s = abs(sh_a - v)
+                            if shadow_count[j] == 0:
+                                shadow_err[j] = err_s
+                                shadow_frz[j] = frz_s
+                            else:
+                                shadow_err[j] = (1.0 - shadow_alpha) * shadow_err[
+                                    j
+                                ] + shadow_alpha * err_s
+                                shadow_frz[j] = (1.0 - shadow_alpha) * shadow_frz[
+                                    j
+                                ] + shadow_alpha * frz_s
+                            shadow_count[j] += 1
+                        if sh_age >= shadow_horizon:
+                            shadow_xhat[j] = v
+                            shadow_anchor[j] = v
+                            shadow_age[j] = 1
+                        else:
+                            shadow_xhat[j] = sh_nx
+                            shadow_age[j] = sh_age + 1
                 if np.isfinite(obs_mean[j]):
                     obs_mean[j] = (1.0 - mean_alpha) * obs_mean[j] + mean_alpha * v
                 else:
@@ -1424,62 +1556,33 @@ if njit is not None:  # all kernels below compile lazily on first call
                     phi_acc[j, k] = 0.0
                 dt_acc[j] = 0
             else:
-                lo_mult = 1.0
-                hi_mult = 1.0
-                if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
-                    pos = (obs_mean[j] - low[j]) / rng_j
-                    if pos < 0.0:
-                        pos = 0.0
-                    elif pos > 1.0:
-                        pos = 1.0
-                    lo_mult = (pos - pos_lo_tight) / pos_blend_span
-                    if lo_mult < min_bound_mult:
-                        lo_mult = min_bound_mult
-                    elif lo_mult > 1.0:
-                        lo_mult = 1.0
-                    hi_mult = (pos_hi_tight - pos) / pos_blend_span
-                    if hi_mult < min_bound_mult:
-                        hi_mult = min_bound_mult
-                    elif hi_mult > 1.0:
-                        hi_mult = 1.0
-                lo_b = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
-                hi_b = high[j] + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
-
-                nx = xh_j + rate
-                if has_eq:
-                    if z_eq < lo_b:
-                        z_eq = lo_b
-                    elif z_eq > hi_b:
-                        z_eq = hi_b
-                    eq_skill = 0.0
-                    if eq_mad[j] > 1e-6:
-                        eq_skill = 1.0 - eq_err[j] / eq_mad[j]
-                        if eq_skill < 0.0:
-                            eq_skill = 0.0
-                        elif eq_skill > 1.0:
-                            eq_skill = 1.0
-                    step_frac = (step_speed[j] * sc_j) / span_j
-                    speed_ratio = step_frac / ref_step_frac
-                    if speed_ratio < 1.0:
-                        speed_ratio = 1.0
-                    cadence_pull = base_eq_pull * speed_ratio * (0.25 + 0.75 * eq_skill)
-                    n_other_real = n_live_real - 1
-                    fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
-                    high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
-                    if high_skill < 0.0:
-                        high_skill = 0.0
-                    skill_pull = (
-                        base_eq_pull + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
-                    )
-                    eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
-                    if eq_pull > eq_pull_max:
-                        eq_pull = eq_pull_max
-                    nx += eq_pull * (z_eq - nx)
+                trust = 1.0
+                if shadow_count[j] >= shadow_warm:
+                    sh_frz = shadow_frz[j]
+                    sh_trust = 0.0
+                    if sh_frz > 1e-9:
+                        sh_skill = 1.0 - shadow_err[j] / sh_frz
+                        if sh_skill > 0.0:
+                            sh_trust = (
+                                1.0
+                                if sh_skill >= shadow_full_skill
+                                else (sh_skill / shadow_full_skill)
+                            )
+                    eq_trust = 0.0
+                    if has_eq and eq_mad[j] > 1e-6:
+                        eq_sk_now = 1.0 - eq_err[j] / eq_mad[j]
+                        if eq_sk_now > 0.58:
+                            eq_trust = 1.0 if eq_sk_now >= 0.70 else ((eq_sk_now - 0.58) / 0.12)
+                    trust = sh_trust if sh_trust > eq_trust else eq_trust
+                nx = xh_j + trust * rate
+                if has_eq and eq_pull > 0.0 and trust > 0.0:
+                    nx += (trust * eq_pull) * (z_eq - nx)
                 if nx < lo_b:
                     nx = lo_b
                 elif nx > hi_b:
                     nx = hi_b
                 xhat[j] = nx
+                shadow_age[j] = 0
                 if dt_acc[j] > 60:
                     for k in range(nf_r):
                         phi_acc[j, k] = 0.0

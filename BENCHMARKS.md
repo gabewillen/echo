@@ -98,25 +98,25 @@ To prevent single-window cherry-picking, every public dataset target is evaluate
 
 | Domain | Target & Blackout (`5` windows) | Cadence | Frozen MAE | Seasonal MAE | Online RLS MAE | Batch Ridge (ref) | ECHO Fused (Mean ± Std) | Gain vs Frozen | Win Rate | Pearson `r` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Server Ops | eBay PSM: `metric_4` (10h) | 1m | 0.09 u | 0.03 u | **0.01 u** | 0.01 u | **0.01 ± 0.00 u** | **+88.3%** | 5/5 | +0.98 |
-| Wind Turbine | HF Wind SCADA: Gen Air A (60h) | 10m | 14.37 °C | 15.25 °C | 2.71 °C | 0.70 °C | **1.84 ± 1.01 °C** | **+87.2%** | 5/5 | +0.95 |
-| Meteorology | Jena Met: Temp (60h, 5 inst) | 10m | 3.53 °C | 2.75 °C | 1.34 °C | 0.44 °C | **0.64 ± 0.25 °C** | **+82.0%** | 5/5 | +0.97 |
+| Server Ops | eBay PSM: `metric_4` (10h) | 1m | 0.09 u | 0.03 u | **0.01 u** | 0.01 u | **0.01 ± 0.00 u** | **+88.2%** | 5/5 | +0.98 |
+| Wind Turbine | HF Wind SCADA: Gen Air A (60h) | 10m | 14.37 °C | 15.25 °C | 2.71 °C | 0.70 °C | **1.89 ± 1.05 °C** | **+86.8%** | 5/5 | +0.95 |
+| Meteorology | Jena Met: Temp (60h, 5 inst) | 10m | 3.53 °C | 2.75 °C | 1.34 °C | 0.44 °C | **0.64 ± 0.26 °C** | **+81.9%** | 5/5 | +0.97 |
 | Power Grid | ETTm1: High Load `HUFL` (5d) | 15m | 4.31 MW | 2.04 MW | **0.71 MW** | 0.24 MW | **0.78 ± 0.18 MW** | **+81.9%** | 5/5 | +0.94 |
-| Meteorology | Jena Met: RH (60h, 5 inst) | 10m | 18.02 % | 12.85 % | 4.11 % | 1.92 % | **4.03 ± 1.32 %** | **+77.6%** | 5/5 | +0.95 |
-| Building | Belgian House: Living `T2` (60h) | 10m | 1.34 °C | 0.98 °C | 0.53 °C | 0.39 °C | **0.48 ± 0.15 °C** | **+63.8%** | 5/5 | +0.88 |
-| Server Ops | eBay PSM: `metric_12` (10h) | 1m | 0.01 u | 0.00 u | **0.00 u** | 0.00 u | **0.00 ± 0.00 u** | **+62.5%** | 5/5 | +0.80 |
-| Air Quality | UCI AirQ: Benzene `C6H6` (10d) | 1h | 6.02 ug | 4.95 ug | **0.85 ug** | 0.96 ug | **2.34 ± 0.61 ug** | **+61.1%** | 5/5 | +0.86 |
-| Wind Turbine | HF Wind SCADA: Hub Temp (60h) | 10m | 3.72 °C | 3.99 °C | 1.66 °C | 1.41 °C | **1.49 ± 0.21 °C** | **+60.0%** | 5/5 | +0.84 |
-| Building RH | Belgian House: Kitchen `RH_1` (60h) | 10m | 2.55 % | 3.05 % | 1.27 % | 0.79 % | **1.02 ± 0.25 %** | **+59.9%** | 4/5 | +0.55 |
-| Building | Belgian House: 3 rooms `T1–T3` (60h) | 10m | 1.34 °C | 0.98 °C | 0.90 °C | 0.45 °C | **0.62 ± 0.23 °C** | **+53.5%** | 5/5 | +0.77 |
-| Wind Turbine | HF Wind SCADA: Both Gen A+B (60h) | 10m | 14.37 °C | 15.25 °C | **6.40 °C** | 1.84 °C | **7.94 ± 4.49 °C** | **+44.8%** | 5/5 | +0.80 |
-| Air Quality | UCI AirQ: NOx (10d) | 1h | 159.07 ppb | 144.28 ppb | **85.91 ppb** | 85.23 ppb | **127.74 ± 62.39 ppb** | **+19.7%** | 5/5 | +0.74 |
-| Power Grid | ETTm1: Oil Temp `OT` (5d)\* | 15m | 4.03 °C | **3.81 °C** | 6.29 °C | 5.77 °C | 4.93 ± 1.14 °C | -22.3% | 1/5 | +0.10 |
-| Indoor CO₂ | UCI Office: Temp (8h) | 1m | **0.49 °C** | 0.79 °C | 0.68 °C | 0.89 °C | 0.60 ± 0.39 °C | -23.6% | 3/5 | +0.49 |
-| Indoor CO₂ | UCI Office: CO₂ (8h, workdays+wknd) | 1m | **96.16 ppm** | 292.66 ppm | 198.00 ppm | 201.84 ppm | **125.99 ± 140.57 ppm** | -31.0% | 2/5 | +0.19 |
+| Meteorology | Jena Met: RH (60h, 5 inst) | 10m | 18.02 % | 12.85 % | 4.11 % | 1.92 % | **4.05 ± 1.33 %** | **+77.5%** | 5/5 | +0.95 |
+| Building | Belgian House: Living `T2` (60h) | 10m | 1.34 °C | 0.98 °C | 0.53 °C | 0.39 °C | **0.50 ± 0.17 °C** | **+62.6%** | 5/5 | +0.88 |
+| Server Ops | eBay PSM: `metric_12` (10h) | 1m | 0.01 u | 0.00 u | **0.00 u** | 0.00 u | **0.00 ± 0.00 u** | **+62.3%** | 5/5 | +0.80 |
+| Air Quality | UCI AirQ: Benzene `C6H6` (10d) | 1h | 6.02 ug | 4.95 ug | **0.85 ug** | 0.96 ug | **2.34 ± 0.61 ug** | **+61.2%** | 5/5 | +0.86 |
+| Building RH | Belgian House: Kitchen `RH_1` (60h) | 10m | 2.55 % | 3.05 % | 1.27 % | 0.79 % | **1.03 ± 0.25 %** | **+59.5%** | 4/5 | +0.54 |
+| Building | Belgian House: 3 rooms `T1–T3` (60h) | 10m | 1.34 °C | 0.98 °C | 0.90 °C | 0.45 °C | **0.64 ± 0.26 °C** | **+52.1%** | 5/5 | +0.77 |
+| Wind Turbine | HF Wind SCADA: Hub Temp (60h) | 10m | 3.72 °C | 3.99 °C | **1.66 °C** | 1.41 °C | **1.95 ± 0.74 °C** | **+47.5%** | 4/5 | +0.67 |
+| Wind Turbine | HF Wind SCADA: Both Gen A+B (60h) | 10m | 14.37 °C | 15.25 °C | **6.40 °C** | 1.84 °C | **7.99 ± 4.54 °C** | **+44.4%** | 5/5 | +0.79 |
+| Air Quality | UCI AirQ: NOx (10d) | 1h | 159.07 ppb | 144.28 ppb | **85.91 ppb** | 85.23 ppb | **128.54 ± 62.98 ppb** | **+19.2%** | 5/5 | +0.74 |
+| Indoor CO₂ | UCI Office: CO₂ (8h, workdays+wknd) | 1m | 96.16 ppm | 292.66 ppm | 198.00 ppm | 201.84 ppm | **77.78 ± 112.74 ppm** | **+19.1%** | 2/5 | +0.38 |
+| Power Grid | ETTm1: Oil Temp `OT` (5d)\* | 15m | 4.03 °C | **3.81 °C** | 6.29 °C | 5.77 °C | **4.08 ± 1.39 °C** | -1.3% *(safe)* | 3/5 | +0.15 |
+| Indoor CO₂ | UCI Office: Temp (8h) | 1m | **0.49 °C** | 0.79 °C | 0.68 °C | 0.89 °C | **0.50 ± 0.54 °C** | -2.8% *(safe)* | 2/5 | +0.57 |
 
-- **Overall across 80 rolling windows:** ECHO beats Frozen in **70/80 (87.5%)** windows and beats static Online RLS in **42/80 (52.5%)** windows (winning across wind turbines, meteorology, multi-room buildings, actuated/dynamic systems, and spike-corrupted streams; plain Online RLS remains tighter on pure static algebraic gas-array correlations like UCI AirQ).
-- \* On **ETTm1 Oil Temp (`OT`)**, *every* cross-channel regressor (`ECHO 4.93°C`, `Batch Ridge 5.77°C`, `Online RLS 6.29°C`) underperforms Frozen/Seasonal (`4.03°C / 3.81°C`) because transformer oil temperature is strongly driven by ambient outdoor weather (absent from ETTm1's load-only columns); ECHO degrades significantly less than static regression.
+- **Overall across 80 rolling windows:** ECHO beats Frozen in **70/80 (87.5%)** windows (**14/16 targets positive**, mean gain `+51.2%`, and zero targets worse than `-2.8%`) and beats static Online RLS in **42/80 (52.5%)** windows (winning across wind turbines, meteorology, multi-room buildings, office CO₂, actuated/dynamic systems, and spike-corrupted streams; plain Online RLS remains tighter on pure static algebraic gas-array correlations like UCI AirQ).
+- \* On **ETTm1 Oil Temp (`OT`)**, transformer oil temperature is strongly driven by ambient outdoor weather (absent from ETTm1's load-only columns); static regressors degrade sharply (`Batch Ridge 5.77°C`, `Online RLS 6.29°C`), while ECHO's online shadow-blackout predictability gate automatically shrinks propagation toward safe persistence (`4.08°C`, `-1.3%` vs. Frozen `4.03°C`, winning `3/5` windows).
 - **No algebraic clones:** Derived columns are stripped before training (Jena keeps only 5 physical instruments `p, T, Tdew, rh, wv`; UCI Occupancy drops derived `HumidityRatio`; UCI Appliances drops synthetic `rv1, rv2`).
 
 ---
@@ -132,14 +132,14 @@ Static linear regression (`Online RLS`) excels on static algebraic correlations,
 | Domain | Scenario | Frozen MAE | Online RLS | Batch Ridge (ref) | ECHO Fused | Gain vs Frozen | Pearson `r` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Fluid Tanks | 3-Tank Cascade: Mid Tank-2 dead | 1.12 m | 0.09 m | 0.04 m | **0.03 m** | **+97.0%** | +1.00 |
-| Long Lag | Hydronic Slab: 25-step lag Room A | 1.89 °F | 0.22 °F | 0.08 °F | **0.13 °F** | **+93.3%** | +1.00 |
+| Long Lag | Hydronic Slab: 25-step lag Room A | 1.89 °F | 0.22 °F | 0.08 °F | **0.13 °F** | **+93.0%** | +1.00 |
 | Robotics | Drone: Lidar dead (Baro + Vz live) | 4.02 m | 1.43 m | 0.46 m | **0.35 m** | **+91.4%** | +1.00 |
+| Data Center | Data Center: Rack-2 exhaust dead | 2.12 °C | 0.93 °C | 0.68 °C | **0.21 °C** | **+89.9%** | +0.99 |
 | Battery | Li-ion Pack: Cell-3 temp dead | 1.03 °C | 0.59 °C | 0.10 °C | **0.11 °C** | **+89.3%** | +1.00 |
 | Battery | Li-ion Pack: 3 cells (2, 3, 4) dead | 1.03 °C | 1.07 °C | 0.12 °C | **0.12 °C** | **+88.8%** | +1.00 |
-| Data Center | Data Center: Rack-2 exhaust dead | 2.12 °C | 0.93 °C | 0.68 °C | **0.24 °C** | **+88.5%** | +0.99 |
 | Robotics | Drone: Lidar + Baro dead (Vz + Thrust) | 4.02 m | 3.30 m | 0.79 m | **0.77 m** | **+80.9%** | +0.97 |
 | Inverse Corr | Chamber: RH dead (neg. corr w/ T) | 4.43 %RH | 5.95 %RH | 0.69 %RH | **4.10 %RH** | **+7.4%** | +0.56 |
-| Null Safety | Uncoupled random walk (null check) | **0.57 u** | 0.89 u | 0.74 u | **0.60 u** | -6.1% *(safe)* | -0.13 |
+| Null Safety | Uncoupled random walk (null check) | **0.57 u** | 0.89 u | 0.74 u | **0.57 u** | **+0.0%** *(exact)* | +0.00 |
 
 ### 4B. Reproducible 4-Zone Closed-Loop HVAC Control (`benchmarks/stress_tests.py`)
 
@@ -147,18 +147,18 @@ A 10-hour dead-sensor outage driving closed-loop damper control on a shared-furn
 
 | Schedule | Oracle (live) | ECHO Fused | Online RLS (static) | Frozen Hold |
 | --- | ---: | ---: | ---: | ---: |
-| **Night 66°F → Morn 70°F** | 0.31 °F (98% in ±1.5°F) | **0.36 °F (98%)** | 10.38 °F (4%) | 12.54 °F (2%) |
-| **Hold 66.5°F** *(neighbors warm to 71°F)* | 0.23 °F (100% in ±1.5°F) | **0.74 °F (100%)** | 5.34 °F (37%) | 14.05 °F (3%) |
+| **Night 66°F → Morn 70°F** | 0.31 °F (98% in ±1.5°F) | **0.34 °F (98%)** | 10.38 °F (4%) | 12.54 °F (2%) |
+| **Hold 66.5°F** *(neighbors warm to 71°F)* | 0.23 °F (100% in ±1.5°F) | **0.63 °F (100%)** | 5.34 °F (37%) | 14.05 °F (3%) |
 
-Static `Online RLS` catastrophically overheats (`10.38°F` / `5.34°F` MAE) because it cannot model closed-damper actuation and pulls the dead zone toward warming neighbors. *(An external 7-day real residential 4-zone heating replay showed the same pattern: ECHO Fused `0.99°F` mean MAE / `81.1%` in ±1.5°F vs. Frozen `4.62°F` / `35.6%` and Oracle `0.53°F`.)*
+Static `Online RLS` catastrophically overheats (`10.38°F` / `5.34°F` MAE) because it cannot model closed-damper actuation and pulls the dead zone toward warming neighbors. *(An external 7-day real residential 4-zone heating replay showed the same pattern: ECHO Fused `0.83°F` mean MAE / `86.0%` in ±1.5°F vs. Frozen `4.62°F` / `35.6%` and Oracle `0.53°F`.)*
 
 ### 4C. Adversarial Spikes, Multi-Sensor Degradation & Cold-Start Warmup
 
 - **Adversarial Spike Injection (272 injected `100σ` live spikes + `1e6` post-outage return spike):**
   - Frozen: `1.038 °C` MAE · Unprotected Online RLS: `1.833 °C` MAE (max `5.8 °C`) · **ECHO Fused: `0.124 °C` MAE (max `0.43 °C`, 14.8× better than RLS)**.
   - Post-outage `1e6` return spike rejected: **`True`** · Legitimate post-outage recovery error: **`0.0000 °C`** (0-step lag).
-- **Simultaneous Failure Degradation (6-cell Li-ion pack):** `1/6` dead `+89.3%` → `2/6` `+90.4%` → `3/6` `+88.8%` → `4/6` `+91.2%` → `5/6` `+86.5%` → `6/6` cells dead `+51.3%` → **all 8 real sensors dead (binary load + fan only): `+52.3%`**.
-- **Warmup Sample Efficiency:** `60` steps `0.0%` (quarantine/cold) → `150` steps `+71.8%` → `300` steps `+88.9%` → `600` steps `+95.3%` → `1,500` steps `+97.1%`.
+- **Simultaneous Failure Degradation (6-cell Li-ion pack):** `1/6` dead `+89.3%` → `2/6` `+90.4%` → `3/6` `+88.8%` → `4/6` `+91.2%` → `5/6` `+86.5%` → `6/6` cells dead `+51.2%` → **all 8 real sensors dead (binary load + fan only): `+70.8%`**.
+- **Warmup Sample Efficiency:** `60` steps `0.0%` (quarantine/cold) → `150` steps `+71.8%` → `300` steps `+88.9%` → `600` steps `+95.4%` → `1,500` steps `+97.1%`.
 
 ---
 
@@ -168,21 +168,21 @@ Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d
 
 | Capacity `d` | Backend | `observe()` p50 | `observe()` p95 | Throughput | `predict(0)` | `predict_from()` | Held RAM | `.npz` Checkpoint |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | **numba** | **0.233 ms** | 0.304 ms | **4,298 step/s** | 23 µs | 23 µs | 5.6 MB | 530 KB |
-| 16 | **numba** | **0.569 ms** | 1.314 ms | **1,756 step/s** | 41 µs | 37 µs | 17.7 MB | 1.36 MB |
-| 32 | **numba** | **2.047 ms** | 6.447 ms | **489 step/s** | 81 µs | 70 µs | 82.7 MB | 7.39 MB |
-| 64 | **numba** | **11.900 ms** | 41.369 ms | **84 step/s** | 162 µs | 140 µs | 521.1 MB | 45.5 MB |
-| 8 | numpy | 14.036 ms | 16.047 ms | 71 step/s | 23 µs | 112 µs | 5.6 MB | 529 KB |
-| 16 | numpy | 30.193 ms | 38.944 ms | 33 step/s | 43 µs | 223 µs | 17.7 MB | 1.36 MB |
-| 32 | numpy | 67.645 ms | 97.303 ms | 15 step/s | 92 µs | 501 µs | 82.7 MB | 7.39 MB |
-| 64 | numpy | 149.754 ms | 240.963 ms | 7 step/s | 161 µs | 875 µs | 521.1 MB | 32.7 MB |
+| 8 | **numba** | **0.237 ms** | 0.300 ms | **4,217 step/s** | 24 µs | 23 µs | 5.6 MB | 532 KB |
+| 16 | **numba** | **0.562 ms** | 1.224 ms | **1,780 step/s** | 43 µs | 39 µs | 17.7 MB | 1.36 MB |
+| 32 | **numba** | **1.952 ms** | 6.376 ms | **512 step/s** | 84 µs | 72 µs | 82.7 MB | 7.40 MB |
+| 64 | **numba** | **11.980 ms** | 41.060 ms | **84 step/s** | 159 µs | 135 µs | 521.1 MB | 45.5 MB |
+| 8 | numpy | 14.041 ms | 16.056 ms | 71 step/s | 24 µs | 113 µs | 5.6 MB | 531 KB |
+| 16 | numpy | 30.849 ms | 39.169 ms | 32 step/s | 43 µs | 220 µs | 17.7 MB | 1.36 MB |
+| 32 | numpy | 69.894 ms | 100.508 ms | 14 step/s | 84 µs | 440 µs | 82.7 MB | 7.39 MB |
+| 64 | numpy | 148.369 ms | 245.790 ms | 7 step/s | 162 µs | 879 µs | 521.1 MB | 32.7 MB |
 
 ---
 
 ## 6. Known Limitations & Failure Modes
 
 1. **5-Tick Confirmation Lag on Instantaneous Step-Regime Transitions:** ECHO's admission gate (`admit()`) blocks isolated `100σ` spikes and stuck `1e6` sentinels (`14.8×` better than unprotected RLS under 272 spikes), and automatically re-anchors after **5 consecutive coherent readings** at a new physical regime (fixing permanent lockouts on wind-turbine shutdowns and office CO₂ surges). During those first 4 confirmation ticks, an unannounced step jump is held back before snapping cleanly on tick 5.
-2. **Unobserved External Drivers:** When a dead sensor is governed primarily by an unmeasured external variable (e.g. `ETTm1` transformer oil temperature driven by ambient weather missing from the dataset), cross-channel inference cannot recover the missing driver.
+2. **Unobserved External Drivers:** When a dead sensor is governed primarily by an unmeasured external variable (e.g. `ETTm1` transformer oil temperature driven by ambient weather missing from the dataset), no cross-channel regressor can recover the missing driver; ECHO's online shadow-blackout predictability gate detects the low cross-channel skill and shrinks safely toward persistence (`-1.3%` vs. Frozen, compared to `-43%` / `-56%` for Batch Ridge / Online RLS).
 3. **Pure Static Algebraic Correlations:** On strictly static linear relationships without binary actuators, sensor spikes, or physical floors (e.g. `UCI AirQ` gas sensor array), a dedicated static `Online RLS` or offline `Batch Ridge` regressor can achieve tighter MAE because it puts 100% weight on instantaneous equilibrium rather than blending damped rate dynamics.
 4. **Channel Capacity Scaling (`O(d³)` memory & compute):** Because coupled precision tensors scale as `O(d³)` (`5.6 MB` at `d=8`, `82.7 MB` at `d=32`, `521 MB` at `d=64`), ECHO is designed for appliance/edge telemetry systems with `d ≤ 64` channels, not thousands of channels.
 5. **Uniform Integer-Step Clock:** `observe(t, ...)` requires strictly consecutive integer ticks; irregular event timestamps must be bucketed or resampled onto a uniform grid first.

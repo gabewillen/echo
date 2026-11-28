@@ -68,6 +68,11 @@ _WARM_LABELS = 60  # minimum observations before propagating a silent channel
 _FRESH_AGE = 90  # max age (min) for another real channel to count as fresh
 _MAX_TRAIN_DT = 60  # max gap (min) used to train the rate head
 _EQ_STRIDE = 5  # train equilibrium head every 5 minutes on fresh reports
+_SHADOW_HORIZON = 30  # live shadow-blackout episode length for online predictability gating
+_SHADOW_MIN_AGE = 5  # minimum shadow age before scoring against Frozen hold
+_SHADOW_WARM = 60  # minimum scored shadow ticks before activating predictability shrinkage
+_SHADOW_ALPHA = 0.005  # EWMA rate for online shadow blackout vs Frozen MAE
+_SHADOW_FULL_SKILL = 0.20  # shadow gain vs Frozen above which full propagation trust applies
 
 STATE_FIELDS = (
     "xhat",
@@ -87,10 +92,29 @@ STATE_FIELDS = (
     "obs_mean",
     "eq_err",
     "eq_mad",
+    "shadow_xhat",
+    "shadow_anchor",
+    "shadow_age",
+    "shadow_err",
+    "shadow_frz",
+    "shadow_count",
 )
 """Canonical field order used for checkpointing and Numba tuple packing."""
 
-OPTIONAL_V3_FIELDS: frozenset[str] = frozenset(("step_speed", "obs_mean", "eq_err", "eq_mad"))
+OPTIONAL_V3_FIELDS: frozenset[str] = frozenset(
+    (
+        "step_speed",
+        "obs_mean",
+        "eq_err",
+        "eq_mad",
+        "shadow_xhat",
+        "shadow_anchor",
+        "shadow_age",
+        "shadow_err",
+        "shadow_frz",
+        "shadow_count",
+    )
+)
 """Fields added after initial v3 release; default-filled when loading earlier v3 checkpoints."""
 
 CHECKPOINT_KEYS: dict[str, str] = {
@@ -140,6 +164,12 @@ class FusionState:
     obs_mean: FloatArray  # (d,) slow EWMA of live values for asymmetric boundary detection
     eq_err: FloatArray  # (d,) EWMA of out-of-sample equilibrium prediction |error|
     eq_mad: FloatArray  # (d,) EWMA of target |deviation from obs_mean| in eq space
+    shadow_xhat: FloatArray  # (d,) live open-loop shadow blackout state
+    shadow_anchor: FloatArray  # (d,) frozen anchor at start of current shadow episode
+    shadow_age: IntArray  # (d,) int64 steps elapsed in current shadow episode
+    shadow_err: FloatArray  # (d,) EWMA of shadow blackout |error|
+    shadow_frz: FloatArray  # (d,) EWMA of shadow Frozen |error|
+    shadow_count: IntArray  # (d,) int64 scored shadow ticks
 
 
 def allocate_state(d: int) -> FusionState:
@@ -169,6 +199,12 @@ def allocate_state(d: int) -> FusionState:
         obs_mean=np.full(d, np.nan, dtype=np.float64),
         eq_err=np.zeros(d, dtype=np.float64),
         eq_mad=np.zeros(d, dtype=np.float64),
+        shadow_xhat=np.full(d, np.nan, dtype=np.float64),
+        shadow_anchor=np.full(d, np.nan, dtype=np.float64),
+        shadow_age=np.zeros(d, dtype=np.int64),
+        shadow_err=np.zeros(d, dtype=np.float64),
+        shadow_frz=np.zeros(d, dtype=np.float64),
+        shadow_count=np.zeros(d, dtype=np.int64),
     )
 
 
@@ -216,6 +252,12 @@ def retire_slot(state: FusionState, j: int) -> None:
     state.obs_mean[j] = np.nan
     state.eq_err[j] = 0.0
     state.eq_mad[j] = 0.0
+    state.shadow_xhat[j] = np.nan
+    state.shadow_anchor[j] = np.nan
+    state.shadow_age[j] = 0
+    state.shadow_err[j] = 0.0
+    state.shadow_frz[j] = 0.0
+    state.shadow_count[j] = 0
     # Clear retired slot's predictor columns in all other targets
     for col in (1 + j, 1 + d + j):
         if col < nf_r:
@@ -409,8 +451,140 @@ def step(
         s.phi_acc[j] += phi_r
         s.dt_acc[j] += 1
 
+        # Compute asymmetric physical boundary headroom and skill-adaptive eq_pull
+        # once per channel so both the live shadow-blackout validator and silent
+        # propagation evaluate the exact same dynamics.
+        lo_mult = 1.0
+        hi_mult = 1.0
+        if (
+            has_lohi
+            and rng_j > 0.0
+            and int(s.rate_labels[j]) >= _WARM_LABELS
+            and np.isfinite(s.obs_mean[j])
+        ):
+            pos = (float(s.obs_mean[j]) - float(low[j])) / rng_j
+            if pos < 0.0:
+                pos = 0.0
+            elif pos > 1.0:
+                pos = 1.0
+            lo_mult = (pos - _POS_LO_TIGHT) / _POS_BLEND_SPAN
+            if lo_mult < _MIN_BOUND_MULT:
+                lo_mult = _MIN_BOUND_MULT
+            elif lo_mult > 1.0:
+                lo_mult = 1.0
+            hi_mult = (_POS_HI_TIGHT - pos) / _POS_BLEND_SPAN
+            if hi_mult < _MIN_BOUND_MULT:
+                hi_mult = _MIN_BOUND_MULT
+            elif hi_mult > 1.0:
+                hi_mult = 1.0
+        lo_b = float(low[j]) - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
+        hi_b = float(high[j]) + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+
+        eq_pull = 0.0
+        if has_eq:
+            if z_eq < lo_b:
+                z_eq = lo_b
+            elif z_eq > hi_b:
+                z_eq = hi_b
+            eq_skill = 0.0
+            if float(s.eq_mad[j]) > 1e-6:
+                eq_skill = 1.0 - float(s.eq_err[j]) / float(s.eq_mad[j])
+                if eq_skill < 0.0:
+                    eq_skill = 0.0
+                elif eq_skill > 1.0:
+                    eq_skill = 1.0
+            elif int(s.eq_labels[j]) < 15:
+                eq_skill = 0.5
+            step_frac = (float(s.step_speed[j]) * sc_j) / span_j
+            speed_ratio = step_frac / _REF_STEP_FRAC
+            if speed_ratio < 1.0:
+                speed_ratio = 1.0
+            # Zero floor when eq_skill == 0 prevents pulling uncoupled channels toward noise
+            cadence_pull = _EQ_PULL * speed_ratio * eq_skill
+            n_other_real = n_live_real - 1
+            fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
+            high_skill = (eq_skill - _SKILL_BOOST_LO) / (1.0 - _SKILL_BOOST_LO)
+            if high_skill < 0.0:
+                high_skill = 0.0
+            skill_pull = (
+                _EQ_PULL * eq_skill + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
+            )
+            eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
+            if eq_pull > _EQ_PULL_MAX:
+                eq_pull = _EQ_PULL_MAX
+
         if np.isfinite(v):
             vf = float(v)
+            # Honest live shadow-blackout validation: advance shadow_xhat using only
+            # cross-channel predictors and its own prior shadow state (zero leakage of vf),
+            # then score against Frozen hold before updating RLS weights on vf.
+            if int(s.rate_labels[j]) >= _WARM_LABELS:
+                sh_j = float(s.shadow_xhat[j])
+                sh_a = float(s.shadow_anchor[j])
+                sh_age = int(s.shadow_age[j])
+                if not np.isfinite(sh_j) or not np.isfinite(sh_a) or sh_age <= 0:
+                    s.shadow_xhat[j] = vf
+                    s.shadow_anchor[j] = vf
+                    s.shadow_age[j] = 1
+                else:
+                    sh_acc = 0.0
+                    for k in range(nf_r):
+                        wk = float(s.rate_weights[j, k])
+                        if k == own_pos:
+                            if wk > -_MIN_DAMP:
+                                wk = -_MIN_DAMP
+                            sh_acc += wk * (math.asinh((sh_j - fi_j) / sc_j) / 3.0)
+                        elif 1 <= k <= d:
+                            ck = k - 1
+                            if (
+                                ck != j
+                                and not binary[ck]
+                                and np.isfinite(live[ck])
+                                and np.isfinite(first[ck])
+                                and scale[ck] > 0.0
+                                and abs(float(first[ck]) - fi_j) <= 10.0 * sc_j
+                                and float(scale[ck]) <= 5.0 * sc_j
+                                and sc_j <= 5.0 * float(scale[ck])
+                            ):
+                                sh_acc += wk * (math.asinh((float(live[ck]) - sh_j) / sc_j) / 3.0)
+                            else:
+                                sh_acc += wk * float(phi_r[k])
+                        else:
+                            sh_acc += wk * float(phi_r[k])
+                    sh_rate = sh_acc * sc_j
+                    cap = rate_cap_n * sc_j
+                    if sh_rate > cap:
+                        sh_rate = cap
+                    elif sh_rate < -cap:
+                        sh_rate = -cap
+                    sh_nx = sh_j + sh_rate
+                    if has_eq and eq_pull > 0.0:
+                        sh_nx += eq_pull * (z_eq - sh_nx)
+                    if sh_nx < lo_b:
+                        sh_nx = lo_b
+                    elif sh_nx > hi_b:
+                        sh_nx = hi_b
+                    if sh_age >= _SHADOW_MIN_AGE:
+                        err_s = abs(sh_nx - vf)
+                        frz_s = abs(sh_a - vf)
+                        if int(s.shadow_count[j]) == 0:
+                            s.shadow_err[j] = err_s
+                            s.shadow_frz[j] = frz_s
+                        else:
+                            s.shadow_err[j] = (1.0 - _SHADOW_ALPHA) * float(
+                                s.shadow_err[j]
+                            ) + _SHADOW_ALPHA * err_s
+                            s.shadow_frz[j] = (1.0 - _SHADOW_ALPHA) * float(
+                                s.shadow_frz[j]
+                            ) + _SHADOW_ALPHA * frz_s
+                        s.shadow_count[j] += 1
+                    if sh_age >= _SHADOW_HORIZON:
+                        s.shadow_xhat[j] = vf
+                        s.shadow_anchor[j] = vf
+                        s.shadow_age[j] = 1
+                    else:
+                        s.shadow_xhat[j] = sh_nx
+                        s.shadow_age[j] = sh_age + 1
             if np.isfinite(s.obs_mean[j]):
                 s.obs_mean[j] = (1.0 - _MEAN_ALPHA) * float(s.obs_mean[j]) + _MEAN_ALPHA * vf
             else:
@@ -487,71 +661,36 @@ def step(
             s.phi_acc[j, :] = 0.0
             s.dt_acc[j] = 0
         else:
-            # Asymmetric physical boundary headroom based on observed distribution skew
-            lo_mult = 1.0
-            hi_mult = 1.0
-            if (
-                has_lohi
-                and rng_j > 0.0
-                and int(s.rate_labels[j]) >= _WARM_LABELS
-                and np.isfinite(s.obs_mean[j])
-            ):
-                pos = (float(s.obs_mean[j]) - float(low[j])) / rng_j
-                if pos < 0.0:
-                    pos = 0.0
-                elif pos > 1.0:
-                    pos = 1.0
-                lo_mult = (pos - _POS_LO_TIGHT) / _POS_BLEND_SPAN
-                if lo_mult < _MIN_BOUND_MULT:
-                    lo_mult = _MIN_BOUND_MULT
-                elif lo_mult > 1.0:
-                    lo_mult = 1.0
-                hi_mult = (_POS_HI_TIGHT - pos) / _POS_BLEND_SPAN
-                if hi_mult < _MIN_BOUND_MULT:
-                    hi_mult = _MIN_BOUND_MULT
-                elif hi_mult > 1.0:
-                    hi_mult = 1.0
-            lo_b = (
-                float(low[j]) - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
-            )
-            hi_b = (
-                float(high[j]) + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
-            )
-
-            nx = xh_j + rate
-            if has_eq:
-                if z_eq < lo_b:
-                    z_eq = lo_b
-                elif z_eq > hi_b:
-                    z_eq = hi_b
-                # Cadence- and skill-adaptive equilibrium pull
-                eq_skill = 0.0
-                if float(s.eq_mad[j]) > 1e-6:
-                    eq_skill = 1.0 - float(s.eq_err[j]) / float(s.eq_mad[j])
-                    if eq_skill < 0.0:
-                        eq_skill = 0.0
-                    elif eq_skill > 1.0:
-                        eq_skill = 1.0
-                step_frac = (float(s.step_speed[j]) * sc_j) / span_j
-                speed_ratio = step_frac / _REF_STEP_FRAC
-                if speed_ratio < 1.0:
-                    speed_ratio = 1.0
-                cadence_pull = _EQ_PULL * speed_ratio * (0.25 + 0.75 * eq_skill)
-                n_other_real = n_live_real - 1
-                fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
-                high_skill = (eq_skill - _SKILL_BOOST_LO) / (1.0 - _SKILL_BOOST_LO)
-                if high_skill < 0.0:
-                    high_skill = 0.0
-                skill_pull = _EQ_PULL + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
-                eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
-                if eq_pull > _EQ_PULL_MAX:
-                    eq_pull = _EQ_PULL_MAX
-                nx += eq_pull * (z_eq - nx)
+            # Online predictability gate: smoothly shrink propagation toward persistence
+            # when neither live shadow blackouts nor cross-channel equilibrium prove
+            # predictive skill (e.g. unobserved external drivers or uncoupled walks).
+            trust = 1.0
+            if int(s.shadow_count[j]) >= _SHADOW_WARM:
+                sh_frz = float(s.shadow_frz[j])
+                sh_trust = 0.0
+                if sh_frz > 1e-9:
+                    sh_skill = 1.0 - float(s.shadow_err[j]) / sh_frz
+                    if sh_skill > 0.0:
+                        sh_trust = (
+                            1.0
+                            if sh_skill >= _SHADOW_FULL_SKILL
+                            else (sh_skill / _SHADOW_FULL_SKILL)
+                        )
+                eq_trust = 0.0
+                if has_eq and float(s.eq_mad[j]) > 1e-6:
+                    eq_sk_now = 1.0 - float(s.eq_err[j]) / float(s.eq_mad[j])
+                    if eq_sk_now > 0.58:
+                        eq_trust = 1.0 if eq_sk_now >= 0.70 else ((eq_sk_now - 0.58) / 0.12)
+                trust = sh_trust if sh_trust > eq_trust else eq_trust
+            nx = xh_j + trust * rate
+            if has_eq and eq_pull > 0.0 and trust > 0.0:
+                nx += (trust * eq_pull) * (z_eq - nx)
             if nx < lo_b:
                 nx = lo_b
             elif nx > hi_b:
                 nx = hi_b
             s.xhat[j] = nx
+            s.shadow_age[j] = 0
             if int(s.dt_acc[j]) > _MAX_TRAIN_DT:
                 s.phi_acc[j, :] = 0.0
 

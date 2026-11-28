@@ -34,7 +34,7 @@ Development (uv):
 
 ```bash
 uv sync --group dev --extra numba   # everything incl. the fast path
-uv run pytest                       # 45 tests, hermetic + deterministic
+uv run pytest                       # 47 tests, hermetic + deterministic
 uv run basedpyright src tests       # strict (0 errors)
 ```
 
@@ -60,7 +60,7 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # steps or inf
 
 Out-of-the-box evaluation (zero pretraining, zero domain hints, zero per-dataset tuning) across **live multi-horizon forecasting (`h = 10..480`) vs. LightGBM, DLinear, scikit-learn RidgeCV, Nixtla StatsForecast, and River**, **online history-length sweeps (`500 → 11,500` steps)**, **80 rolling-origin real-world sensor blackouts**, **reproducible closed-loop 4-zone HVAC control**, **adversarial spike & multi-sensor failure stress tests**, and **Numba vs. NumPy scaling (`d = 8..64`)**.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for all full tables, honest failure-mode analysis (including `admit()` `>20×` step-regime lockouts and `O(d³)` scaling), and exact reproduction commands.
+See [BENCHMARKS.md](BENCHMARKS.md) for all full tables, honest failure-mode analysis (unobserved external drivers, static algebraic correlations, and `O(d³)` scaling), and exact reproduction commands.
 
 ### Live Forecasting: ECHO vs. Existing Libraries & Algorithms (`h = 10..480`)
 

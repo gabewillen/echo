@@ -433,8 +433,8 @@ def render_forecasting_horizons_svg(horizons_data: list[dict[str, Any]]) -> str:
 
     parts.append(
         f'<text x="{lx0 + 14}" y="{ly0 + lh - 10}" fill="{MUTED}" font-family="{FONT}" '
-        f'font-size="9.2">Abrupt >20x regimes (Wind, Office CO2) hit admit() lockouts '
-        "(see BENCHMARKS.md).</text>"
+        f'font-size="9.2">All 7 public datasets positive (incl. UCI Office +6.8% &amp; '
+        "Wind SCADA +1.1%).</text>"
     )
 
     # --- RIGHT PANEL: History-length sweep (500..11,500 steps) ---

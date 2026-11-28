@@ -94,6 +94,8 @@ STATE_FIELDS = (
     "gate_count",
     "gate_clock",
     "blended_ring",
+    "pending_buffer",
+    "pending_count",
 )
 """Canonical field order used for checkpointing."""
 
@@ -111,6 +113,7 @@ LEGACY_CHECKPOINT_KEYS: dict[str, str] = {
     "counts": "count",
 }
 _V2_ONLY_COUPLED_FIELDS = frozenset({"gate_mae", "gate_count", "gate_clock", "blended_ring"})
+_OPTIONAL_COUPLED_FIELDS = frozenset({"pending_buffer", "pending_count"})
 # Checkpoint keys for the response head (as written by the lab writer).
 RESP_LEGACY_KEYS: dict[str, str] = dict(zip(wi.STATE_FIELDS, wi.LEGACY_KEYS, strict=True))
 
@@ -142,6 +145,8 @@ _CHANNEL_AXIS: dict[str, int] = {
     "gate_count": 1,
     "gate_clock": 1,
     "blended_ring": 2,
+    "pending_buffer": 0,
+    "pending_count": 0,
 }
 
 
@@ -181,6 +186,8 @@ class CoupledState:
     gate_count: IntArray  # (H, d) int64 matured gate labels
     gate_clock: FloatArray  # (H, d) minute of the last matured gate label
     blended_ring: FloatArray  # (B, H, d) pre-gate blended predictions
+    pending_buffer: FloatArray  # (d, 5) consecutive coherent out-of-envelope readings
+    pending_count: IntArray  # (d,) int64 streak length in pending_buffer
 
 
 def allocate_state(d: int, H: int, B: int) -> CoupledState:
@@ -220,6 +227,8 @@ def allocate_state(d: int, H: int, B: int) -> CoupledState:
         gate_count=np.zeros((H, d), dtype=np.int64),
         gate_clock=np.zeros((H, d)),
         blended_ring=np.full((B, H, d), np.nan),
+        pending_buffer=np.full((d, 5), np.nan),
+        pending_count=np.zeros(d, dtype=np.int64),
     )
 
 
@@ -339,14 +348,55 @@ def admit(
             dist = abs(v - loc)
             if xhat is not None and np.isfinite(xhat[j]):
                 dist = min(dist, abs(v - float(xhat[j])))
-            if dist > radius + gap_allow:
+            rejected = dist > radius + gap_allow
+        else:
+            rejected = abs(v - loc) > radius
+        if rejected:
+            absurd_cap = max(1000.0 * ref_scale, 50.0 * max(abs(loc), 10.0))
+            if abs(v - loc) > absurd_cap:
+                state.pending_count[j] = 0
                 state.rejected_extreme[j] += 1
                 state.clipped[j] += 1
                 continue
-        elif abs(v - loc) > radius:
-            state.rejected_extreme[j] += 1
-            state.clipped[j] += 1
+            pc = int(state.pending_count[j])
+            if pc > 0:
+                p0 = float(state.pending_buffer[j, 0])
+                prev_p = float(state.pending_buffer[j, pc - 1])
+                same_side = (v - loc) * (p0 - loc) > 0.0
+                step_ok = abs(v - prev_p) <= max(0.75 * abs(v - loc), 4.0 * ref_scale)
+                if not (same_side and step_ok):
+                    pc = 0
+            state.pending_buffer[j, pc] = v
+            pc += 1
+            if pc < 5:
+                state.pending_count[j] = pc
+                state.rejected_extreme[j] += 1
+                state.clipped[j] += 1
+                continue
+            p_med = float(np.median(state.pending_buffer[j]))
+            p_mad = float(np.median(np.abs(state.pending_buffer[j] - p_med)))
+            jump = abs(p_med - loc)
+            if p_mad > max(0.5 * jump, 4.0 * ref_scale):
+                for q in range(4):
+                    state.pending_buffer[j, q] = state.pending_buffer[j, q + 1]
+                state.pending_count[j] = 4
+                state.rejected_extreme[j] += 1
+                state.clipped[j] += 1
+                continue
+            # Confirmed sustained regime transition: re-anchor gate and scale.
+            for q in range(5):
+                state.trusted_buffer[j, q] = state.pending_buffer[j, q]
+            state.trusted_count[j] = 5
+            state.buffer[j, :] = v
+            state.reference_scale[j] = max(ref_scale, 0.05 * abs(p_med), 0.1 * jump)
+            state.pending_count[j] = 0
+            out[j] = v
             continue
+        state.pending_count[j] = 0
+        new_ref = max(ref_scale, 0.05 * abs(v), 1.5 * mad63)
+        if new_ref > ref_scale:
+            ref_scale = new_ref
+            state.reference_scale[j] = ref_scale
         slot = int(state.trusted_count[j]) % 7
         state.buffer[j, slot] = v
         med = float(np.median(state.buffer[j]))
@@ -1205,7 +1255,9 @@ def _rebuild_coupled_group(
     for name in STATE_FIELDS:
         ref = references[name]
         key = f"{prefix}{keys[name]}"
-        if legacy and name in _V2_ONLY_COUPLED_FIELDS and key not in z.files:
+        if (
+            (legacy and name in _V2_ONLY_COUPLED_FIELDS) or name in _OPTIONAL_COUPLED_FIELDS
+        ) and key not in z.files:
             rebuilt[name] = ref.copy()
             continue
         a = np.asarray(z[key]).copy()

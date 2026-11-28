@@ -201,7 +201,14 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
     p_full = tmp_path / "v3_full.npz"
     m.save(p_full)
 
-    optional_keys = {"fus_step_speed", "fus_obs_mean", "fus_eq_err", "fus_eq_mad"}
+    optional_keys = {
+        "fus_step_speed",
+        "fus_obs_mean",
+        "fus_eq_err",
+        "fus_eq_mad",
+        "cpl_pending_buffer",
+        "cpl_pending_count",
+    }
     with np.load(p_full, allow_pickle=False) as z:
         assert optional_keys.issubset(set(z.files))
         early_v3: dict[str, Any] = {k: z[k] for k in z.files if k not in optional_keys}

@@ -79,6 +79,59 @@ def test_admit_does_not_lag_quantized_sensor_step() -> None:
     assert int(state.clipped[0]) == before_clips
 
 
+def test_admit_self_heals_sustained_regime_shift_while_blocking_sentinels() -> None:
+    """5 consecutive coherent readings at a new physical regime re-anchor admit(),
+    while isolated spikes and stuck extreme sentinels (1e6) stay rejected."""
+    state = allocate_state(1, 3, 64)
+    binary = np.array([False])
+    for _ in range(30):
+        admit(np.array([420.0]), binary, state)
+
+    # Stuck absurd sentinel (1e6) must stay rejected even for 10 consecutive ticks
+    for _ in range(10):
+        out_absurd = admit(np.array([1e6]), binary, state)
+        assert np.isnan(out_absurd[0])
+    assert int(state.pending_count[0]) == 0
+
+    # Isolated/alternating spikes must be rejected without re-anchoring
+    for spike in (1200.0, 50.0, 1300.0, 420.0):
+        out_s = admit(np.array([spike]), binary, state)
+        if spike == 420.0:
+            assert out_s[0] == pytest.approx(420.0)
+        else:
+            assert np.isnan(out_s[0])
+
+    # Genuine sustained regime shift (e.g. office CO2 surge 420 -> 1500 ppm)
+    # holds back 4 ticks cautiously, then self-heals on tick 5
+    for k in range(4):
+        out_k = admit(np.array([1500.0 + k]), binary, state)
+        assert np.isnan(out_k[0])
+    out_5 = admit(np.array([1504.0]), binary, state)
+    assert out_5[0] == pytest.approx(1504.0)
+    # Subsequent readings in the new regime are admitted immediately
+    out_6 = admit(np.array([1510.0]), binary, state)
+    assert out_6[0] == pytest.approx(1510.0)
+
+
+def test_admit_regime_shift_backend_parity() -> None:
+    """NumPy and Numba backends match bit-for-bit across a sustained step-regime shift."""
+    models = {bk: CoupledForecaster(4, backend=bk) for bk in ("numpy", "numba")}
+    for m in models.values():
+        m.register("x", "real")
+        m.register("y", "real")
+    for t in range(120):
+        # Step regime drop at t=60 (55 -> 14, mimicking wind turbine shutdown)
+        x_val = 55.0 if t < 60 else 14.0 + 0.05 * (t - 60)
+        y_val = 20.0 + 0.01 * t
+        for m in models.values():
+            m.observe(t, {"x": x_val, "y": y_val})
+    assert models["numpy"].predict(0)["x"] == pytest.approx(14.0 + 0.05 * 59, abs=1e-6)
+    for dt in (0, 10, 40):
+        assert models["numpy"].predict(dt)["x"] == pytest.approx(
+            models["numba"].predict(dt)["x"], rel=1e-6, abs=1e-9
+        )
+
+
 def test_pool_context_follows_capacity() -> None:
     m = CoupledForecaster(5)
     assert m.extra.contexts.shape[1] == n_context(5)

@@ -944,6 +944,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             gate_count,
             gate_clock,
             blended_ring,
+            pending_buffer,
+            pending_count,
         ) = cpl_tuple
         out = np.full(raw.shape[0], np.nan)
         for j in range(raw.shape[0]):
@@ -989,14 +991,57 @@ if njit is not None:  # all kernels below compile lazily on first call
                     d_x = abs(v - xhat[j])
                     if d_x < dist:
                         dist = d_x
-                if dist > radius + gap_allow:
+                rejected = dist > radius + gap_allow
+            else:
+                rejected = abs(v - loc) > radius
+            if rejected:
+                absurd_cap = max(1000.0 * ref_scale, 50.0 * max(abs(loc), 10.0))
+                if abs(v - loc) > absurd_cap:
+                    pending_count[j] = 0
                     rejected_extreme[j] += 1
                     clipped[j] += 1
                     continue
-            elif abs(v - loc) > radius:
-                rejected_extreme[j] += 1
-                clipped[j] += 1
+                pc = pending_count[j]
+                if pc > 0:
+                    p0 = pending_buffer[j, 0]
+                    prev_p = pending_buffer[j, pc - 1]
+                    same_side = (v - loc) * (p0 - loc) > 0.0
+                    step_ok = abs(v - prev_p) <= max(0.75 * abs(v - loc), 4.0 * ref_scale)
+                    if not (same_side and step_ok):
+                        pc = 0
+                pending_buffer[j, pc] = v
+                pc += 1
+                if pc < 5:
+                    pending_count[j] = pc
+                    rejected_extreme[j] += 1
+                    clipped[j] += 1
+                    continue
+                p_win = pending_buffer[j, :5].copy()
+                p_med = np.median(p_win)
+                p_mad = np.median(np.abs(p_win - p_med))
+                jump = abs(p_med - loc)
+                if p_mad > max(0.5 * jump, 4.0 * ref_scale):
+                    for q in range(4):
+                        pending_buffer[j, q] = pending_buffer[j, q + 1]
+                    pending_count[j] = 4
+                    rejected_extreme[j] += 1
+                    clipped[j] += 1
+                    continue
+                for q in range(5):
+                    trusted_buffer[j, q] = pending_buffer[j, q]
+                trusted_count[j] = 5
+                for q in range(7):
+                    buffer_[j, q] = v
+                new_scale = max(ref_scale, 0.05 * abs(p_med), 0.1 * jump)
+                reference_scale[j] = new_scale
+                pending_count[j] = 0
+                out[j] = v
                 continue
+            pending_count[j] = 0
+            new_ref = max(ref_scale, 0.05 * abs(v), 1.5 * mad63)
+            if new_ref > ref_scale:
+                ref_scale = new_ref
+                reference_scale[j] = ref_scale
             buffer_[j, trusted_count[j] % 7] = v
             med = np.median(buffer_[j])
             mad = np.median(np.abs(buffer_[j] - med))
@@ -1524,6 +1569,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             gate_count,
             gate_clock,
             blended_ring,
+            pending_buffer,
+            pending_count,
         ) = cpl_tuple
         safe = _admit(cpl_tuple, raw, binary, t, fus_tuple[12], fus_tuple[0], use_fusion)
         adj = np.zeros((hs.shape[0], raw.shape[0]))

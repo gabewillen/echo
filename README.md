@@ -5,7 +5,7 @@
 [![python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](pyproject.toml)
 [![types](https://img.shields.io/badge/types-strict%20basedpyright-blue.svg)](#design-notes)
 
-A coupled online forecasting library for minute-resolution telemetry.
+A coupled online forecasting and cross-channel sensor fusion library for uniform-step telemetry (default seasonal/horizon scale is 1-minute; online learners and state fusion adapt automatically across 1-min, 10-min, 15-min, and 1-hour cadences).
 
 Four ingredients under one API:
 
@@ -13,15 +13,15 @@ Four ingredients under one API:
   yesterday, 7-day median, analog-day, and four online learners — blended by a
   risk-weighted softmin that favours the arms that have been right lately.
 - **Coupled**: a correction layer that looks at all channels together: pooled
-  cross-channel context conditions online ridge heads, online cross-channel
-  state fusion keeps silent real channels grounded in live real and binary
-  channels, all behind an age-aware robust admission gate with explicit startup
-  quarantine.
-- **History-based**: driven by what the house did over the last 7 days; state
-  is a bounded ring plus fixed-width learner tensors (finite memory, moderate
-  and configurable capacity).
-- **Online**: learns minute by minute as data arrives — no pretraining, no
-  replay epochs, no train/serve split.
+  cross-channel context conditions online ridge heads, and cadence-/skill-adaptive
+  cross-channel state fusion (`echo.fusion`) keeps silent real channels grounded
+  in live real and binary channels with asymmetric physical floor/ceiling bounds —
+  all behind an age-aware robust admission gate with explicit startup quarantine.
+- **History-based**: driven by bounded recent history (7 days of 1-minute seasonal
+  baselines by default); state is a bounded ring plus fixed-width learner tensors
+  (finite memory, moderate and configurable capacity).
+- **Online**: learns step by step as data arrives — no pretraining, no replay
+  epochs, no train/serve split.
 
 ## Installation
 
@@ -34,7 +34,7 @@ Development (uv):
 
 ```bash
 uv sync --group dev --extra numba   # everything incl. the fast path
-uv run pytest                       # 41 tests, hermetic + deterministic
+uv run pytest                       # 45 tests, hermetic + deterministic
 uv run basedpyright src tests       # strict (0 errors)
 ```
 
@@ -47,12 +47,13 @@ model = CoupledForecaster()
 model.register("zone_a", "real")
 model.register("damper_a", "binary")
 
-for minute, report in pluck_minutes():  # integer minutes, consecutive
-    model.observe(minute, report)
+for step, report in pluck_steps():  # consecutive integer steps (e.g. minutes, 10m, 15m, 1h)
+    model.observe(step, report)
 
-model.predict(120)  # {name: value | None}
+model.predict(0)    # live reading or fused estimate when a channel is silent
+model.predict(120)  # {name: value | None} 120 steps ahead
 path = model.predict_from({"damper_a": 1})["zone_a"]  # pure what-if path
-eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # minutes or inf
+eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # steps or inf
 ```
 
 ## Modules
@@ -61,13 +62,15 @@ eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # minutes or inf
 | --- | --- |
 | `echo.ensemble` | per-channel ensemble (`EnsembleForecaster`, `ARMS`, `HORIZONS`) |
 | `echo.coupled` | coupled correction, admission gate, `CoupledForecaster`, checkpoints |
-| `echo.fusion` | cross-channel state fusion for silent real channels (`FusionState`) |
+| `echo.fusion` | cadence-/skill-adaptive cross-channel state fusion (`FusionState`) |
 | `echo.whatif` | held-input step-response head (what-if), `LAGS`, `first_passage` |
 
 ## Contracts in one line each
 
-- Integer-minute events only, strictly consecutive; unknown channel names
-  raise `KeyError`; malformed values raise `ValueError`.
+- Consecutive integer step timestamps only (default horizons and 1,440-step
+  diurnal baselines target 1-minute resolution; online state fusion adapts
+  automatically to coarser cadences); unknown channel names raise `KeyError`;
+  malformed values raise `ValueError`.
 - Registering a channel never changes existing channels' predictions.
 - Cold real channels answer `None` (20 reports stay in explicit quarantine);
   `time_to` answers `inf` rather than inventing a crossing.

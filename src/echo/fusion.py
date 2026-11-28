@@ -7,18 +7,20 @@ all live channels even when one or more sensors stop reporting.
 For every real channel ``j``:
 - When an accepted observation arrives, ``xhat[j]`` snaps to the measurement
   and two compact ``O(d)`` RLS heads update from the observed transition:
-  1. A damped per-minute dynamics head predicting the normalized rate of change
+  1. A damped per-step dynamics head predicting the normalized rate of change
      ``(dx_j / dt) / scale_j`` from all other live channels (other binary
      actuator states, scale-matched real gradients ``(u_k - xhat_j) / scale_j``,
-     general real levels, 10-minute real velocities, and channel ``j``'s own
-     damping term constrained ``<= -MIN_DAMP`` for BIBO stability).
-  2. A cross-channel equilibrium head predicting channel ``j``'s normalized
-     level strictly from all other live real channels.
-- When channel ``j`` is silent, ``xhat[j]`` propagates forward every minute by
-  combining the bounded rate step with a gentle restoring pull toward the
-  cross-channel equilibrium (only when at least one other real channel is
-  fresh), clamped within a disclosed safety envelope around the channel's
-  observed range.
+     general real levels, 10-step real velocities, and channel ``j``'s own
+     damping term constrained ``<= -MIN_DAMP`` for BIBO stability), with an
+     adaptive rate cap scaled to observed per-step speed across cadences.
+  2. A linear cross-channel equilibrium head predicting channel ``j``'s
+     normalized level strictly from all other live real channels, alongside
+     online out-of-sample skill tracking.
+- When channel ``j`` is silent, ``xhat[j]`` propagates forward every step by
+  combining the bounded rate step with a cadence- and skill-adaptive restoring
+  pull toward the clamped cross-channel equilibrium (only when at least one
+  other real channel is fresh), bounded inside an asymmetric safety envelope
+  that tightens automatically when a channel hugs a physical floor or ceiling.
 
 Everything is schema-agnostic (no hardcoded sensor names, units, or physics
 constants), strictly bounded in memory (``O(d^3)`` precision tensors over fixed

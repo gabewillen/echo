@@ -132,6 +132,76 @@ def test_admit_regime_shift_backend_parity() -> None:
         )
 
 
+def test_admit_adaptive_startup_fast_on_clean_and_cautious_on_boot_spike() -> None:
+    """Clean low-spread startup graduates in 7 reports; corrupted boot packets
+    hold quarantine until the full 21-report robust seed completes."""
+    clean_model = CoupledForecaster(4)
+    clean_model.register("x", "real")
+    for t in range(6):
+        clean_model.observe(t, {"x": 70.0 + 0.01 * t})
+        assert clean_model.predict(10)["x"] is None
+    clean_model.observe(6, {"x": 70.06})
+    assert clean_model.predict(10)["x"] is not None  # graduated on 7th clean report
+
+    noisy_model = CoupledForecaster(4)
+    noisy_model.register("x", "real")
+    noisy_model.observe(0, {"x": 1e6})  # corrupted boot packet!
+    for t in range(1, 20):
+        noisy_model.observe(t, {"x": 70.0 + 0.01 * t})
+        assert noisy_model.predict(10)["x"] is None  # stays quarantined through tick 19
+    noisy_model.observe(20, {"x": 70.20})
+    pred = noisy_model.predict(0)["x"]
+    assert pred is not None and 69.5 < pred < 70.5  # boot spike excluded cleanly
+
+
+def test_admit_cross_channel_corroboration_and_simultaneous_spike_immunity() -> None:
+    """Corroborated peer/binary shifts confirm in 2 ticks (1 tick when clean-peer
+    equilibrium predicts the jump), while simultaneous 1-tick spikes stay rejected
+    and NumPy/Numba maintain parity."""
+    models = {bk: CoupledForecaster(4, backend=bk) for bk in ("numpy", "numba")}
+    for m in models.values():
+        m.register("a", "real")
+        m.register("b", "real")
+        m.register("u", "binary")
+
+    # Warm up coupled channels: a and b track together around 50
+    for t in range(120):
+        val = 50.0 + 0.05 * np.sin(t / 15.0)
+        for m in models.values():
+            m.observe(t, {"a": val, "b": val, "u": 0})
+
+    # Simultaneous 1-tick adversarial spike on BOTH channels while binary u flips!
+    # Must STILL be 100% rejected (req_streak >= 2 for peer/binary corroboration).
+    for m in models.values():
+        m.observe(120, {"a": 150.0, "b": 150.0, "u": 1})
+    for m in models.values():
+        pa = m.predict(0)["a"]
+        pb = m.predict(0)["b"]
+        assert pa is not None and abs(pa - 50.0) < 2.0
+        assert pb is not None and abs(pb - 50.0) < 2.0
+
+    # Return to normal -> pending streaks reset cleanly
+    for t in range(121, 130):
+        for m in models.values():
+            m.observe(t, {"a": 50.0, "b": 50.0, "u": 0})
+
+    # Genuine corroborated 2-channel step shift (both drop 50 -> 15 at t=130):
+    # holds back 1 tick cautiously, then confirms on tick 2 (t=131) instead of tick 5!
+    for m in models.values():
+        m.observe(130, {"a": 15.0, "b": 15.0, "u": 1})
+    assert abs(point(models["numpy"].predict(0), "a") - 50.0) < 5.0
+    for m in models.values():
+        m.observe(131, {"a": 15.1, "b": 15.1, "u": 1})
+    assert point(models["numpy"].predict(0), "a") == pytest.approx(15.1, abs=1e-6)
+    assert point(models["numba"].predict(0), "a") == pytest.approx(15.1, abs=1e-6)
+
+    # Parity across horizons
+    for dt in (0, 10, 40):
+        assert models["numpy"].predict(dt)["a"] == pytest.approx(
+            models["numba"].predict(dt)["a"], rel=1e-6, abs=1e-9
+        )
+
+
 def test_pool_context_follows_capacity() -> None:
     m = CoupledForecaster(5)
     assert m.extra.contexts.shape[1] == n_context(5)

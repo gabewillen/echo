@@ -295,21 +295,94 @@ def admit(
     t: int = -1,
     last_time: IntArray | None = None,
     xhat: FloatArray | None = None,
+    base: EnsembleState | None = None,
+    fusion: fs.FusionState | None = None,
 ) -> FloatArray:
-    """Robust admission gate with age-aware outage recovery.
+    """Robust admission gate with adaptive startup, dynamic envelope, and
+    cross-channel corroborated regime confirmation.
 
     Binary channels must report 0 or 1 (otherwise the packet counts as
-    clipped); real channels spend their first 20 reports in an explicit
-    startup quarantine (unsupported, never imputed), then form a trusted
-    reference ring whose robust radius rejects extreme packets and softly
-    clips moderate spikes without lagging quiet or quantized sensors. After a
-    sustained gap (``age > 15`` minutes), the plausibility envelope widens
+    clipped). Real channels begin in an explicit startup quarantine (minimum 7
+    coherent low-spread samples, extending up to 21 samples whenever boot
+    packets are noisy or corrupted), then maintain a trusted reference ring
+    whose volatility-adaptive radius rejects extreme packets and softly clips
+    uncorroborated moderate spikes without lagging quiet, quantized, or
+    fast-ramping sensors.
+
+    Out-of-envelope readings above the absurd-sentinel ceiling are rejected
+    indefinitely. Below that ceiling, sustained physical regime shifts confirm
+    dynamically: 1 tick when clean peers' learned cross-channel equilibrium
+    accurately predicts the jump, 2 consecutive coherent ticks when peers
+    simultaneously shift or a binary actuator switches (blocking any isolated
+    or simultaneous 1-tick glitch), and 5 consecutive coherent ticks when
+    uncorroborated. After an outage gap (``age >= 5``), the envelope widens
     smoothly with ``sqrt(age)`` and also accepts readings consistent with the
-    cross-channel fused estimate ``xhat`` so legitimate post-outage returns
-    are admitted immediately while extreme spikes remain rejected.
-    Returns the admitted vector (nan where unsupported)."""
-    out = np.full(len(raw), np.nan)
-    for j in range(len(raw)):
+    fused estimate ``xhat``. Returns the admitted vector (nan where unsupported)."""
+    d = len(raw)
+    out = np.full(d, np.nan)
+    lt = fusion.last_time if (last_time is None and fusion is not None) else last_time
+    xh = fusion.xhat if (xhat is None and fusion is not None) else xhat
+    use_fus = fusion is not None and base is not None
+
+    # Pre-pass: per-channel trusted summaries & peer transition flags so every
+    # channel can check clean-peer equilibrium agreement and simultaneous shifts.
+    locs = np.full(d, np.nan)
+    mads = np.zeros(d)
+    radii = np.zeros(d)
+    absurds = np.zeros(d)
+    spds = np.zeros(d)
+    clean_in = np.zeros(d, dtype=bool)
+    peer_shift = np.zeros(d, dtype=bool)
+    bin_switched = np.zeros(d, dtype=bool)
+
+    for j in range(d):
+        v = raw[j]
+        if binary[j]:
+            if np.isfinite(v) and (v == 0.0 or v == 1.0) and fusion is not None and t >= 0:
+                for lag in (1, 2):
+                    at = t - lag
+                    if at >= 0:
+                        sl = at % 16
+                        if (
+                            fusion.ring_stamps[sl] == at
+                            and np.isfinite(fusion.ring[sl, j])
+                            and fusion.ring[sl, j] != v
+                        ):
+                            bin_switched[j] = True
+                            break
+            continue
+        if state.seed_count[j] >= 21 and state.trusted_count[j] > 0:
+            n = min(63, int(state.trusted_count[j]))
+            window = state.trusted_buffer[j, :n]
+            loc = float(np.median(window))
+            mad63 = float(np.median(np.abs(window - loc)))
+            ref_scale = float(state.reference_scale[j])
+            spd_phys = (
+                float(fusion.step_speed[j] * base.scale[j])
+                if (
+                    fusion is not None
+                    and base is not None
+                    and fusion.step_speed[j] > 0.0
+                    and base.scale[j] > 0.0
+                )
+                else 0.0
+            )
+            radius = max(12.0 * mad63, 4.0 * ref_scale, 8.0 * spd_phys, 1e-9)
+            absurd_cap = max(1000.0 * ref_scale, 50.0 * max(abs(loc), 10.0))
+            locs[j] = loc
+            mads[j] = mad63
+            radii[j] = radius
+            absurds[j] = absurd_cap
+            spds[j] = spd_phys
+            if np.isfinite(v):
+                dv = abs(v - loc)
+                if dv <= radius:
+                    clean_in[j] = True
+                if dv <= absurd_cap and dv > max(4.0 * mad63, 0.5 * ref_scale, 3.0 * spd_phys):
+                    peer_shift[j] = True
+
+    eq_lin_cap = 200.0 / 3.0
+    for j in range(d):
         v = raw[j]
         if not np.isfinite(v):
             continue
@@ -321,49 +394,120 @@ def admit(
             continue
         state.raw_count[j] += 1
         if state.seed_count[j] < 21:
-            state.seed_buffer[j, int(state.seed_count[j])] = v
-            state.seed_count[j] += 1
-            if state.seed_count[j] < 21:
+            sc = int(state.seed_count[j])
+            state.seed_buffer[j, sc] = v
+            sc += 1
+            state.seed_count[j] = sc
+            if sc < 7:
                 state.quarantined[j] += 1
                 continue
-            med = float(np.median(state.seed_buffer[j]))
-            mad = float(np.median(np.abs(state.seed_buffer[j] - med)))
-            state.reference_scale[j] = max(0.05 * abs(med), 0.1)
-            radius = max(6.0 * mad, 1e-6 * max(1.0, abs(med)))
-            for k in range(21):
-                if abs(state.seed_buffer[j, k] - med) <= radius:
+            sub = state.seed_buffer[j, :sc]
+            med = float(np.median(sub))
+            mad = float(np.median(np.abs(sub - med)))
+            scale0 = max(0.05 * abs(med), 0.1)
+            tol = max(6.0 * mad, 1e-6 * max(1.0, abs(med)))
+            early_ok = False
+            if sc < 21:
+                n_in = 0
+                for k in range(sc):
+                    if abs(sub[k] - med) <= tol:
+                        n_in += 1
+                early_ok = (
+                    n_in == sc
+                    and mad <= 0.25 * scale0
+                    and abs(v - med) <= max(6.0 * mad, 0.25 * scale0)
+                )
+                if not early_ok:
+                    state.quarantined[j] += 1
+                    continue
+            state.reference_scale[j] = max(scale0, 1.5 * mad)
+            for k in range(sc):
+                if abs(sub[k] - med) <= tol:
                     slot = int(state.trusted_count[j]) % 63
-                    state.trusted_buffer[j, slot] = state.seed_buffer[j, k]
+                    state.trusted_buffer[j, slot] = sub[k]
                     state.trusted_count[j] += 1
-            state.buffer[j, :] = med
-            out[j] = med
+            state.seed_count[j] = 21
+            init_val = v if early_ok else med
+            state.buffer[j, :] = init_val
+            out[j] = init_val
             continue
-        n = min(63, int(state.trusted_count[j]))
-        window = state.trusted_buffer[j, :n]
-        loc = float(np.median(window))
-        mad63 = float(np.median(np.abs(window - loc)))
+
+        loc = float(locs[j])
+        mad63 = float(mads[j])
         ref_scale = float(state.reference_scale[j])
-        radius = max(12.0 * mad63, 4.0 * ref_scale, 1e-9)
-        age = (
-            t - int(last_time[j])
-            if (t >= 0 and last_time is not None and int(last_time[j]) >= 0)
-            else 0
-        )
-        if age > 15:
-            gap_allow = min(6.0, 0.5 * float(np.sqrt(age / 15.0))) * ref_scale
+        radius = float(radii[j])
+        absurd_cap = float(absurds[j])
+        spd_phys = float(spds[j])
+        age = t - int(lt[j]) if (t >= 0 and lt is not None and int(lt[j]) >= 0) else 0
+        if age >= 5:
+            gap_allow = min(6.0, 0.5 * float(np.sqrt(age / 15.0))) * max(ref_scale, 2.0 * spd_phys)
             dist = abs(v - loc)
-            if xhat is not None and np.isfinite(xhat[j]):
-                dist = min(dist, abs(v - float(xhat[j])))
+            if xh is not None and np.isfinite(xh[j]):
+                dist = min(dist, abs(v - float(xh[j])))
             rejected = dist > radius + gap_allow
         else:
             rejected = abs(v - loc) > radius
+
+        # Evaluate cross-channel equilibrium corroboration from CLEAN peers only
+        eq_strong = False
+        eq_mod = False
+        if (
+            use_fus
+            and fusion is not None
+            and base is not None
+            and (rejected or abs(v - loc) > max(3.0 * mad63, 0.15 * ref_scale))
+            and abs(v - loc) <= absurd_cap
+            and int(fusion.eq_labels[j]) >= 60
+            and float(fusion.eq_mad[j]) > 1e-6
+            and np.isfinite(base.first[j])
+            and float(base.scale[j]) > 0.0
+        ):
+            eq_skill = 1.0 - float(fusion.eq_err[j]) / float(fusion.eq_mad[j])
+            if eq_skill >= 0.45:
+                phi_e = np.zeros(d + 1)
+                phi_e[0] = 1.0
+                n_clean = 0
+                for k in range(d):
+                    if k == j or binary[k]:
+                        continue
+                    if not (np.isfinite(base.first[k]) and float(base.scale[k]) > 0.0):
+                        continue
+                    lv = float(raw[k]) if clean_in[k] else float(fusion.xhat[k])
+                    if clean_in[k]:
+                        n_clean += 1
+                    if np.isfinite(lv):
+                        ze = ((lv - float(base.first[k])) / float(base.scale[k])) / 3.0
+                        phi_e[1 + k] = max(-eq_lin_cap, min(eq_lin_cap, ze))
+                if n_clean >= 1:
+                    se = max(-eq_lin_cap, min(eq_lin_cap, dot(fusion.eq_weights[j], phi_e)))
+                    z_eq = float(base.first[j]) + float(base.scale[j]) * (se * 3.0)
+                    eq_mae_phys = 3.0 * float(base.scale[j]) * float(fusion.eq_err[j])
+                    jump_v = abs(v - loc)
+                    err_eq = abs(v - z_eq)
+                    eq_move = abs(z_eq - loc)
+                    if (
+                        eq_skill >= 0.65
+                        and err_eq <= max(0.5 * radius, 4.0 * eq_mae_phys)
+                        and eq_move >= 0.5 * jump_v
+                    ):
+                        eq_strong = True
+                    if err_eq <= max(radius, 5.0 * eq_mae_phys, 0.35 * jump_v) and (
+                        eq_move >= 0.30 * jump_v
+                    ):
+                        eq_mod = True
+
         if rejected:
-            absurd_cap = max(1000.0 * ref_scale, 50.0 * max(abs(loc), 10.0))
             if abs(v - loc) > absurd_cap:
                 state.pending_count[j] = 0
                 state.rejected_extreme[j] += 1
                 state.clipped[j] += 1
                 continue
+            corroborated = False
+            for k in range(d):
+                if k != j and (bin_switched[k] or peer_shift[k]):
+                    corroborated = True
+                    break
+            req_streak = 1 if eq_strong else (2 if (eq_mod or corroborated) else 5)
             pc = int(state.pending_count[j])
             if pc > 0:
                 p0 = float(state.pending_buffer[j, 0])
@@ -374,30 +518,32 @@ def admit(
                     pc = 0
             state.pending_buffer[j, pc] = v
             pc += 1
-            if pc < 5:
+            if pc < req_streak:
                 state.pending_count[j] = pc
                 state.rejected_extreme[j] += 1
                 state.clipped[j] += 1
                 continue
-            p_med = float(np.median(state.pending_buffer[j]))
-            p_mad = float(np.median(np.abs(state.pending_buffer[j] - p_med)))
+            p_win = state.pending_buffer[j, :pc]
+            p_med = float(np.median(p_win))
+            p_mad = float(np.median(np.abs(p_win - p_med)))
             jump = abs(p_med - loc)
-            if p_mad > max(0.5 * jump, 4.0 * ref_scale):
-                for q in range(4):
+            if pc >= 2 and p_mad > max(0.5 * jump, 4.0 * ref_scale):
+                for q in range(pc - 1):
                     state.pending_buffer[j, q] = state.pending_buffer[j, q + 1]
-                state.pending_count[j] = 4
+                state.pending_count[j] = pc - 1
                 state.rejected_extreme[j] += 1
                 state.clipped[j] += 1
                 continue
-            # Confirmed sustained regime transition: re-anchor gate and scale.
-            for q in range(5):
+            # Confirmed sustained or corroborated regime transition: re-anchor gate and scale.
+            for q in range(pc):
                 state.trusted_buffer[j, q] = state.pending_buffer[j, q]
-            state.trusted_count[j] = 5
+            state.trusted_count[j] = pc
             state.buffer[j, :] = v
             state.reference_scale[j] = max(ref_scale, 0.05 * abs(p_med), 0.1 * jump)
             state.pending_count[j] = 0
             out[j] = v
             continue
+
         state.pending_count[j] = 0
         new_ref = max(ref_scale, 0.05 * abs(v), 1.5 * mad63)
         if new_ref > ref_scale:
@@ -407,10 +553,10 @@ def admit(
         state.buffer[j, slot] = v
         med = float(np.median(state.buffer[j]))
         mad = float(np.median(np.abs(state.buffer[j] - med)))
-        r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale)
-        if age >= 30 and abs(v - med) > r_clip:
-            # Post-outage recovery: re-anchor short ring instead of clipping back
-            # toward a stale pre-outage median.
+        r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale, 4.0 * spd_phys)
+        if (age >= 7 or eq_strong) and abs(v - med) > r_clip:
+            # Post-outage recovery or strongly peer-corroborated ramp: re-anchor short ring
+            # instead of clipping back toward a stale median.
             state.buffer[j, :] = v
             clipped_value = v
         else:
@@ -659,6 +805,8 @@ def step(
         t=t,
         last_time=fusion.last_time if fusion is not None else None,
         xhat=fusion.xhat if fusion is not None else None,
+        base=base,
+        fusion=fusion,
     )
     adj = np.zeros((len(hs), len(raw)))
     if adjust_labels:

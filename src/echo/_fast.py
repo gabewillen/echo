@@ -1020,7 +1020,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         return gn / gd
 
     @njit(cache=True)
-    def _admit(cpl_tuple, raw, binary, t, last_time, xhat, use_fusion):
+    def _admit(cpl_tuple, raw, binary, t, base_tuple, fus_tuple, use_fusion):
         (
             buffer_,
             raw_count,
@@ -1053,8 +1053,73 @@ if njit is not None:  # all kernels below compile lazily on first call
             pending_buffer,
             pending_count,
         ) = cpl_tuple
-        out = np.full(raw.shape[0], np.nan)
-        for j in range(raw.shape[0]):
+        first = base_tuple[5]
+        scale = base_tuple[6]
+        xhat = fus_tuple[0]
+        eq_weights = fus_tuple[3]
+        eq_labels = fus_tuple[6]
+        fus_ring = fus_tuple[7]
+        fus_ring_stamps = fus_tuple[8]
+        last_time = fus_tuple[12]
+        step_speed = fus_tuple[13]
+        eq_err = fus_tuple[15]
+        eq_mad = fus_tuple[16]
+
+        d = raw.shape[0]
+        out = np.full(d, np.nan)
+        locs = np.full(d, np.nan)
+        mads = np.zeros(d)
+        radii = np.zeros(d)
+        absurds = np.zeros(d)
+        spds = np.zeros(d)
+        clean_in = np.zeros(d, np.bool_)
+        peer_shift = np.zeros(d, np.bool_)
+        bin_switched = np.zeros(d, np.bool_)
+
+        for j in range(d):
+            v = raw[j]
+            if binary[j]:
+                if np.isfinite(v) and (v == 0.0 or v == 1.0) and use_fusion and t >= 0:
+                    for lag in (1, 2):
+                        at = t - lag
+                        if at >= 0:
+                            sl = at % 16
+                            if (
+                                fus_ring_stamps[sl] == at
+                                and np.isfinite(fus_ring[sl, j])
+                                and fus_ring[sl, j] != v
+                            ):
+                                bin_switched[j] = True
+                                break
+                continue
+            if seed_count[j] >= 21 and trusted_count[j] > 0:
+                n = min(63, trusted_count[j])
+                window = trusted_buffer[j, :n].copy()
+                loc = np.median(window)
+                mad63 = np.median(np.abs(window - loc))
+                ref_scale = reference_scale[j]
+                spd_phys = (
+                    step_speed[j] * scale[j]
+                    if (use_fusion and step_speed[j] > 0.0 and scale[j] > 0.0)
+                    else 0.0
+                )
+                radius = max(12.0 * mad63, 4.0 * ref_scale, 8.0 * spd_phys, 1e-9)
+                absurd_cap = max(1000.0 * ref_scale, 50.0 * max(abs(loc), 10.0))
+                locs[j] = loc
+                mads[j] = mad63
+                radii[j] = radius
+                absurds[j] = absurd_cap
+                spds[j] = spd_phys
+                if np.isfinite(v):
+                    dv = abs(v - loc)
+                    if dv <= radius:
+                        clean_in[j] = True
+                    if dv <= absurd_cap and dv > max(4.0 * mad63, 0.5 * ref_scale, 3.0 * spd_phys):
+                        peer_shift[j] = True
+
+        eq_lin_cap = 200.0 / 3.0
+        phi_e = np.zeros(d + 1)
+        for j in range(d):
             v = raw[j]
             if not np.isfinite(v):
                 continue
@@ -1066,32 +1131,54 @@ if njit is not None:  # all kernels below compile lazily on first call
                 continue
             raw_count[j] += 1
             if seed_count[j] < 21:
-                seed_buffer[j, seed_count[j]] = v
-                seed_count[j] += 1
-                if seed_count[j] < 21:
+                sc = seed_count[j]
+                seed_buffer[j, sc] = v
+                sc += 1
+                seed_count[j] = sc
+                if sc < 7:
                     quarantined[j] += 1
                     continue
-                med = np.median(seed_buffer[j])
-                mad = np.median(np.abs(seed_buffer[j] - med))
-                reference_scale[j] = max(0.05 * abs(med), 0.1)
-                radius = max(6.0 * mad, 1e-6 * max(1.0, abs(med)))
-                for k in range(21):
-                    if abs(seed_buffer[j, k] - med) <= radius:
-                        trusted_buffer[j, trusted_count[j] % 63] = seed_buffer[j, k]
+                sub = seed_buffer[j, :sc].copy()
+                med = np.median(sub)
+                mad = np.median(np.abs(sub - med))
+                scale0 = max(0.05 * abs(med), 0.1)
+                tol = max(6.0 * mad, 1e-6 * max(1.0, abs(med)))
+                early_ok = False
+                if sc < 21:
+                    n_in = 0
+                    for k in range(sc):
+                        if abs(sub[k] - med) <= tol:
+                            n_in += 1
+                    early_ok = (
+                        n_in == sc
+                        and mad <= 0.25 * scale0
+                        and abs(v - med) <= max(6.0 * mad, 0.25 * scale0)
+                    )
+                    if not early_ok:
+                        quarantined[j] += 1
+                        continue
+                reference_scale[j] = max(scale0, 1.5 * mad)
+                for k in range(sc):
+                    if abs(sub[k] - med) <= tol:
+                        trusted_buffer[j, trusted_count[j] % 63] = sub[k]
                         trusted_count[j] += 1
+                seed_count[j] = 21
+                init_val = v if early_ok else med
                 for q in range(7):
-                    buffer_[j, q] = med
-                out[j] = med
+                    buffer_[j, q] = init_val
+                out[j] = init_val
                 continue
-            n = min(63, trusted_count[j])
-            window = trusted_buffer[j, :n].copy()
-            loc = np.median(window)
-            mad63 = np.median(np.abs(window - loc))
+
+            loc = locs[j]
+            mad63 = mads[j]
             ref_scale = reference_scale[j]
-            radius = max(12.0 * mad63, 4.0 * ref_scale, 1e-9)
+            radius = radii[j]
+            absurd_cap = absurds[j]
+            spd_phys = spds[j]
             age = t - last_time[j] if (use_fusion and t >= 0 and last_time[j] >= 0) else 0
-            if age > 15:
-                gap_allow = min(6.0, 0.5 * np.sqrt(age / 15.0)) * ref_scale
+            if age >= 5:
+                gap_base = ref_scale if ref_scale > 2.0 * spd_phys else 2.0 * spd_phys
+                gap_allow = min(6.0, 0.5 * np.sqrt(age / 15.0)) * gap_base
                 dist = abs(v - loc)
                 if np.isfinite(xhat[j]):
                     d_x = abs(v - xhat[j])
@@ -1100,13 +1187,72 @@ if njit is not None:  # all kernels below compile lazily on first call
                 rejected = dist > radius + gap_allow
             else:
                 rejected = abs(v - loc) > radius
+
+            eq_strong = False
+            eq_mod = False
+            if (
+                use_fusion
+                and (rejected or abs(v - loc) > max(3.0 * mad63, 0.15 * ref_scale))
+                and abs(v - loc) <= absurd_cap
+                and eq_labels[j] >= 60
+                and eq_mad[j] > 1e-6
+                and np.isfinite(first[j])
+                and scale[j] > 0.0
+            ):
+                eq_skill = 1.0 - eq_err[j] / eq_mad[j]
+                if eq_skill >= 0.45:
+                    phi_e[0] = 1.0
+                    n_clean = 0
+                    for k in range(d):
+                        phi_e[1 + k] = 0.0
+                        if k == j or binary[k]:
+                            continue
+                        if not (np.isfinite(first[k]) and scale[k] > 0.0):
+                            continue
+                        lv = raw[k] if clean_in[k] else xhat[k]
+                        if clean_in[k]:
+                            n_clean += 1
+                        if np.isfinite(lv):
+                            ze = ((lv - first[k]) / scale[k]) / 3.0
+                            if ze > eq_lin_cap:
+                                ze = eq_lin_cap
+                            elif ze < -eq_lin_cap:
+                                ze = -eq_lin_cap
+                            phi_e[1 + k] = ze
+                    if n_clean >= 1:
+                        se = _dot(eq_weights[j], phi_e)
+                        if se > eq_lin_cap:
+                            se = eq_lin_cap
+                        elif se < -eq_lin_cap:
+                            se = -eq_lin_cap
+                        z_eq = first[j] + scale[j] * (se * 3.0)
+                        eq_mae_phys = 3.0 * scale[j] * eq_err[j]
+                        jump_v = abs(v - loc)
+                        err_eq = abs(v - z_eq)
+                        eq_move = abs(z_eq - loc)
+                        if (
+                            eq_skill >= 0.65
+                            and err_eq <= max(0.5 * radius, 4.0 * eq_mae_phys)
+                            and eq_move >= 0.5 * jump_v
+                        ):
+                            eq_strong = True
+                        if err_eq <= max(radius, 5.0 * eq_mae_phys, 0.35 * jump_v) and (
+                            eq_move >= 0.30 * jump_v
+                        ):
+                            eq_mod = True
+
             if rejected:
-                absurd_cap = max(1000.0 * ref_scale, 50.0 * max(abs(loc), 10.0))
                 if abs(v - loc) > absurd_cap:
                     pending_count[j] = 0
                     rejected_extreme[j] += 1
                     clipped[j] += 1
                     continue
+                corroborated = False
+                for k in range(d):
+                    if k != j and (bin_switched[k] or peer_shift[k]):
+                        corroborated = True
+                        break
+                req_streak = 1 if eq_strong else (2 if (eq_mod or corroborated) else 5)
                 pc = pending_count[j]
                 if pc > 0:
                     p0 = pending_buffer[j, 0]
@@ -1117,25 +1263,25 @@ if njit is not None:  # all kernels below compile lazily on first call
                         pc = 0
                 pending_buffer[j, pc] = v
                 pc += 1
-                if pc < 5:
+                if pc < req_streak:
                     pending_count[j] = pc
                     rejected_extreme[j] += 1
                     clipped[j] += 1
                     continue
-                p_win = pending_buffer[j, :5].copy()
+                p_win = pending_buffer[j, :pc].copy()
                 p_med = np.median(p_win)
                 p_mad = np.median(np.abs(p_win - p_med))
                 jump = abs(p_med - loc)
-                if p_mad > max(0.5 * jump, 4.0 * ref_scale):
-                    for q in range(4):
+                if pc >= 2 and p_mad > max(0.5 * jump, 4.0 * ref_scale):
+                    for q in range(pc - 1):
                         pending_buffer[j, q] = pending_buffer[j, q + 1]
-                    pending_count[j] = 4
+                    pending_count[j] = pc - 1
                     rejected_extreme[j] += 1
                     clipped[j] += 1
                     continue
-                for q in range(5):
+                for q in range(pc):
                     trusted_buffer[j, q] = pending_buffer[j, q]
-                trusted_count[j] = 5
+                trusted_count[j] = pc
                 for q in range(7):
                     buffer_[j, q] = v
                 new_scale = max(ref_scale, 0.05 * abs(p_med), 0.1 * jump)
@@ -1143,6 +1289,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 pending_count[j] = 0
                 out[j] = v
                 continue
+
             pending_count[j] = 0
             new_ref = max(ref_scale, 0.05 * abs(v), 1.5 * mad63)
             if new_ref > ref_scale:
@@ -1151,8 +1298,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             buffer_[j, trusted_count[j] % 7] = v
             med = np.median(buffer_[j])
             mad = np.median(np.abs(buffer_[j] - med))
-            r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale)
-            if age >= 30 and abs(v - med) > r_clip:
+            r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale, 4.0 * spd_phys)
+            if (age >= 7 or eq_strong) and abs(v - med) > r_clip:
                 for q in range(7):
                     buffer_[j, q] = v
                 admitted = v
@@ -1815,7 +1962,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             pending_buffer,
             pending_count,
         ) = cpl_tuple
-        safe = _admit(cpl_tuple, raw, binary, t, fus_tuple[12], fus_tuple[0], use_fusion)
+        safe = _admit(cpl_tuple, raw, binary, t, base_tuple, fus_tuple, use_fusion)
         adj = np.zeros((hs.shape[0], raw.shape[0]))
         if adjust_labels:
             _rp_adjust(

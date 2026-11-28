@@ -56,6 +56,26 @@ path = model.predict_from({"damper_a": 1})["zone_a"]  # pure what-if path
 eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # steps or inf
 ```
 
+## Benchmarks
+
+Out-of-the-box cross-channel sensor fusion (`predict(0.0, arm="coupled")` vs. frozen last-value hold) with zero domain hints and zero per-dataset tuning across **7 public multi-sensor datasets (16 blackouts)** spanning 1-min to 1-hour cadences and **9 synthetic multi-domain stress tests**. See [BENCHMARKS.md](BENCHMARKS.md) for full tables, closed-loop HVAC results, and reproduction commands.
+
+![Real-World Public Multi-Sensor Blackout Gains](docs/charts/public_datasets_gains.svg)
+
+![Real-World Public Multi-Sensor Blackout Trajectories](docs/charts/public_blackout_traces.svg)
+
+<details>
+<summary>Multi-domain synthetic generalization &amp; null safety chart (9 benchmarks)</summary>
+
+![Multi-Domain Synthetic Generalization Suite](docs/charts/synthetic_domains.svg)
+
+</details>
+
+```bash
+uv run python benchmarks/synthetic_domains.py                 # 9 synthetic domains (~15s)
+uv run python benchmarks/public_datasets.py --download        # 7 public datasets, 16 blackouts
+```
+
 ## Modules
 
 | module | role |

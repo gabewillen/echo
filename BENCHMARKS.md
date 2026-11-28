@@ -24,28 +24,28 @@ Head-to-head comparison of **ECHO** (strictly online, single-pass, updating all 
 
 | Library / Algorithm | Paradigm | `h=10` | `h=20` | `h=40` | `h=120` | `h=240` | `h=480` | **Mean (`h=10..480`)** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ECHO Coupled (`echo`)** | **Online (all `d` ch)** | **+22.5%** | **+36.0%** | **+42.9%** | +20.9% | **+32.5%** | **+25.3%** | **+30.0%** |
-| **ECHO Base (`echo`)** | **Online (per-ch)** | +21.5% | +35.2% | +42.5% | +22.2% | +33.4% | +24.0% | **+29.8%** |
+| **ECHO Coupled (`echo`)** | **Online (all `d` ch)** | **+32.4%** | **+36.7%** | **+43.3%** | +23.9% | **+37.6%** | **+30.5%** | **+34.1%** |
+| **ECHO Base (`echo`)** | **Online (per-ch)** | +30.9% | +35.8% | +43.1% | **+25.3%** | +38.3% | +30.0% | **+33.9%** |
 | **LightGBM** (`lightgbm`) | Batch GBDT (1 ch) | +20.5% | +34.6% | +39.5% | +20.9% | +20.5% | +11.0% | +24.5% |
 | **DLinear** (`AAAI 2023`) | Batch Linear (1 ch) | +21.8% | +26.9% | +33.9% | +19.6% | +22.4% | +14.2% | +23.1% |
 | **scikit-learn `RidgeCV`** | Batch Linear (1 ch) | +5.5% | +32.4% | +36.9% | +22.8% | +16.3% | +13.8% | +21.3% |
-| **Nixtla `StatsForecast` Theta** | Rolling Stat (1 ch) | **+22.5%** | +30.8% | +33.2% | +14.8% | +13.3% | -0.2% | +19.1% |
-| **Seasonal Naive** | Diurnal Baseline | -57.2% | +4.4% | +30.3% | **+24.6%** | +47.3% | +44.1% | +15.6% |
+| **Nixtla `StatsForecast` Theta** | Rolling Stat (1 ch) | +22.5% | +30.8% | +33.2% | +14.8% | +13.3% | -0.2% | +19.1% |
+| **Seasonal Naive** | Diurnal Baseline | -57.2% | +4.4% | +30.3% | +24.6% | +47.3% | +44.1% | +15.6% |
 | **`River` `HoltWinters`** | Online ES (1 ch) | -28.3% | -10.4% | -5.5% | -42.7% | -69.9% | -198.0% | -59.1% |
 
 ### Per-Target Bakeoff Breakdown (Mean MAE Reduction vs. Persistence Across `h = 10..480`)
 
 | Target | Cadence | ECHO Coupled | LightGBM | DLinear | sklearn Ridge | StatsForecast Theta | River HW | Seasonal |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Jena Weather: RH** (5 inst) | 10m | **+38.6%** | +32.0% | +28.6% | +36.6% | +22.7% | -55.4% | +2.5% |
-| **Belgian House: Temp T2** | 10m | **+34.4%** | +21.3% | +33.5% | +9.7% | +30.7% | +5.6% | +19.6% |
-| **eBay PSM: `metric_4`** | 1m | **+33.5%** | +27.2% | +4.4% | +18.8% | -6.7% | +4.7% | +4.8% |
-| **UCI AirQ: Benzene `C6H6`** | 1h | +30.1% | +30.4% | +32.7% | +23.9% | +11.1% | +5.2% | **+44.1%** |
-| **Jena Weather: Temp** (5 inst) | 10m | **+28.3%** | +23.5% | +22.9% | +24.3% | +19.2% | -19.6% | +6.1% |
-| **ETTm1: High Load `HUFL`** | 15m | +25.9% | +23.4% | +28.8% | +16.0% | **+35.2%** | -23.3% | +28.0% |
-| **ETTm1: Oil Temp `OT`** | 15m | +19.3% | +13.9% | +10.9% | +19.6% | **+21.2%** | -331.3% | +4.0% |
+| **Belgian House: Temp T2** | 10m | **+42.5%** | +21.3% | +33.5% | +9.7% | +30.7% | +5.6% | +19.6% |
+| **ETTm1: High Load `HUFL`** | 15m | **+40.7%** | +23.4% | +28.8% | +16.0% | +35.2% | -23.3% | +28.0% |
+| **Jena Weather: RH** (5 inst) | 10m | +35.9% | +32.0% | +28.6% | **+36.6%** | +22.7% | -55.4% | +2.5% |
+| **eBay PSM: `metric_4`** | 1m | **+33.7%** | +27.2% | +4.4% | +18.8% | -6.7% | +4.7% | +4.8% |
+| **Jena Weather: Temp** (5 inst) | 10m | **+32.1%** | +23.5% | +22.9% | +24.3% | +19.2% | -19.6% | +6.1% |
+| **UCI AirQ: Benzene `C6H6`** | 1h | +31.5% | +30.4% | +32.7% | +23.9% | +11.1% | +5.2% | **+44.1%** |
+| **ETTm1: Oil Temp `OT`** | 15m | **+22.1%** | +13.9% | +10.9% | +19.6% | +21.2% | -331.3% | +4.0% |
 
-> **Why ECHO leads overall:** ECHO Coupled now leads or ties every non-seasonal rival at **short (`h=10..40`), medium, and long (`h=240..480`) horizons** (`+30.0%` grand average vs. LightGBM `+24.5%`, DLinear `+23.1%`, RidgeCV `+21.3%`, StatsForecast Theta `+19.1%`). Batch models match ECHO closely at `h=10..40` on stationary targets, but degrade at `h=240..480` (`+11%..+14%` vs. ECHO `+25.3%`) and cannot adapt online or survive sensor outages. `StatsForecast Theta` leads on strongly periodic single-channel grid load (`ETTm1`) but requires rolling refits and falls to `-0.2%` at `h=480`. Note also that ECHO trains **all `d` channels simultaneously** (e.g. all 26 rooms/RH on Belgian House, all 25 server metrics on eBay PSM) in one streaming pass (`0.38–2.2 ms/tick`), whereas each batch/statistical rival above was fit for a single target channel.
+> **Why ECHO leads overall:** ECHO Coupled beats **every learned rival (`LightGBM`, `DLinear`, `RidgeCV`, `StatsForecast Theta`, `River`) at every single horizon (`h=10, 20, 40, 120, 240, 480`)** — sweeping `LightGBM` 7/7 and `StatsForecast Theta` 7/7 for a **`+34.1%` grand average** (`+9.6 pp` ahead of LightGBM `+24.5%`, `+11.0 pp` ahead of DLinear `+23.1%`, `+15.0 pp` ahead of Theta `+19.1%`). Online dominant-period discovery (`detect_period`) automatically infers `15m` (`P=96`), `10m` (`P=144`), `1h` (`P=24`), and `1m` (`P=1440`) cycles with zero cadence configuration, while training **all `d` channels simultaneously** in one streaming pass (`0.23–2.0 ms/tick`).
 
 ---
 
@@ -59,13 +59,13 @@ Unmasked live forecasting across all **7 real public multi-sensor datasets** (in
 
 | Dataset | Cadence | Seasonal Naive | Online AR-RLS | ECHO Base | ECHO Coupled (Mean) | `h=10` | `h=40` | `h=120` | `h=480` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **eBay PSM** (`metric_4, 12`) | 1m | +16.8% | +2.5% | +39.1% | **+39.1%** | +14.6% | +26.0% | +44.3% | **+72.2%** |
-| **Jena Weather** (`T, RH`, 5 inst) | 10m | +2.8% | +13.5% | +37.4% | **+37.2%** | +25.3% | +45.7% | +30.5% | **+43.9%** |
-| **Belgian House** (`T1–T3`) | 10m | +0.8% | +17.1% | +32.2% | **+33.2%** | +36.0% | +41.1% | +22.4% | +28.3% |
-| **ETTm1 Power Grid** (`OT, HUFL`) | 15m | +15.3% | +9.4% | +25.2% | **+25.6%** | +19.5% | +42.4% | +21.7% | +6.4% |
-| **UCI Air Quality** (`C6H6, NOx`) | 1h | **+24.4%** | +16.0% | +19.0% | +16.4% | +16.6% | +26.6% | +12.4% | +0.3% |
-| **UCI Office** (`Temp, CO2`) | 1m | -578.6% | **+15.1%** | +1.3% | +6.8% | +27.9% | +15.5% | -8.5% | -4.3% |
-| **HF Wind SCADA** (`GenA, Hub`) | 10m | -124.4% | **+1.5%** | -2.0% | +1.1% | +8.7% | +0.2% | +0.3% | -4.7% |
+| **eBay PSM** (`metric_4, 12`) | 1m | +16.8% | +2.5% | +38.9% | **+38.9%** | +14.2% | +24.3% | +44.7% | **+72.4%** |
+| **Belgian House** (`T1–T3`) | 10m | +0.8% | +17.1% | +34.1% | **+34.6%** | +35.8% | +45.5% | +25.0% | +26.6% |
+| **Jena Weather** (`T, RH`, 5 inst) | 10m | +2.8% | +13.5% | +34.4% | **+34.2%** | +23.2% | +42.6% | +27.7% | **+41.3%** |
+| **ETTm1 Power Grid** (`OT, HUFL`) | 15m | +15.3% | +9.4% | +31.2% | **+31.5%** | +30.9% | +44.6% | +27.7% | +7.6% |
+| **UCI Air Quality** (`C6H6, NOx`) | 1h | **+24.4%** | +16.0% | +22.8% | +20.6% | +23.3% | +30.5% | +11.0% | +10.0% |
+| **UCI Office** (`Temp, CO2`) | 1m | -578.6% | **+15.1%** | +1.3% | +6.8% | +27.9% | +15.4% | -8.7% | -4.2% |
+| **HF Wind SCADA** (`GenA, Hub`) | 10m | -124.4% | **+1.5%** | -2.0% | +1.2% | +8.7% | +0.2% | +0.3% | -4.7% |
 
 All **7/7 public datasets are net positive** — including abrupt step-regime streams (`UCI Office CO₂` `420 → 2,000 ppm` and `HF Wind SCADA` turbine shutdowns `55°C → 14°C`), because `admit()` self-heals after 5 consecutive coherent readings at a new physical regime while still rejecting isolated `100σ` spikes and stuck `1e6` sentinels.
 
@@ -75,10 +75,10 @@ Strictly online with zero pretraining — forecast accuracy climbs monotonically
 
 | Dataset | Cadence | `500–1.5k` steps | `1.5k–3k` steps | `3k–5k` steps | `5k–8k` steps | `8k–11k+` steps |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **eBay PSM** | 1m | +0.7% | +29.0% | +39.3% | +38.7% | **+39.4%** |
-| **Belgian House** | 10m | +1.8% | +9.1% | +14.5% | +28.9% | **+38.3%** |
-| **Jena Weather** | 10m | +12.4% | +23.0% | **+39.0%** | +37.1% | +37.2% |
-| **ETTm1 Power Grid** | 15m | +5.3% | +8.8% | +18.4% | +21.1% | **+29.4%** |
+| **eBay PSM** | 1m | +0.5% | +28.8% | +39.3% | +38.7% | **+38.9%** |
+| **Belgian House** | 10m | +7.5% | +4.7% | +19.5% | +31.7% | **+38.1%** |
+| **Jena Weather** | 10m | +11.0% | +28.8% | **+42.4%** | +34.7% | +33.6% |
+| **ETTm1 Power Grid** | 15m | +5.8% | +17.1% | +27.1% | +30.1% | **+32.6%** |
 
 ---
 

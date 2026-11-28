@@ -208,6 +208,8 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
         "fus_eq_mad",
         "cpl_pending_buffer",
         "cpl_pending_count",
+        "ens_period",
+        "ens_period_score",
     }
     with np.load(p_full, allow_pickle=False) as z:
         assert optional_keys.issubset(set(z.files))

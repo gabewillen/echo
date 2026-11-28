@@ -41,7 +41,13 @@ from echo import _fast as _acceleration
 from echo import fusion as fs
 from echo import whatif as wi
 from echo._numeric import dot, rls_step
-from echo.ensemble import HORIZONS, EnsembleForecaster, EnsembleState, rebuild_ensemble_state
+from echo.ensemble import (
+    HORIZONS,
+    EnsembleForecaster,
+    EnsembleState,
+    rebuild_ensemble_state,
+    refresh_periods,
+)
 from echo.ensemble import checkpoint_key as base_checkpoint_key
 from echo.ensemble import state_arrays as base_state_arrays
 from echo.ensemble import step as ensemble_step
@@ -490,7 +496,7 @@ def pool(t: int, base: EnsembleState, binary: BoolArray) -> FloatArray:
             lhi = max(lhi, level)
             llo = min(llo, level)
             lsum += level
-            at = t - 1440
+            at = t - int(base.period[j])
             ring = at % span
             v = last[j]
             if at >= 0 and stamps[ring] == at and np.isfinite(history[ring, j]):
@@ -590,6 +596,7 @@ def issue_from(
                     x,
                     j,
                     phi,
+                    period=int(base.period[j]),
                 )
                 out[j, lag] = last[j] + scale[j] * max(-30.0, min(30.0, dot(W[j, lag], phi)))
             continue
@@ -667,6 +674,7 @@ def step(
             safe,
             resp,
             adj,
+            periods=base.period,
         )
     span = len(base.stamps)
     g_decay = (72.0 / gate_alpha) if gate_alpha > 0.0 else 720.0
@@ -807,6 +815,7 @@ def step(
         wi.LAGS,
         resp,
         resp_forget,
+        periods=base.period,
     )
     if fusion is not None:
         fs.step(safe, t, binary, base.first, base.scale, base.low, base.high, fusion)
@@ -909,6 +918,21 @@ class CoupledForecaster:
                 raise ValueError("invalid observation")
             raw[j] = v
         c = b.config
+        changed = refresh_periods(
+            b.count,
+            b.state,
+            b.binary,
+            c["width"],
+            c["ridge"],
+            share_consensus=True,
+        )
+        if np.any(changed):
+            for j in range(len(changed)):
+                if changed[j]:
+                    self.extra.risk[:, j, :] = 0.0
+                    self.extra.counts[:, j] = 0
+                    self.extra.gate_mae[:, j, :] = 0.0
+                    self.extra.gate_count[:, j] = 0
         step_impl = _acceleration.coupled_step if self.backend == "numba" else step
         step_impl(
             raw,

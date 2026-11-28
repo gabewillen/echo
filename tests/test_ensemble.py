@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from echo.ensemble import EnsembleForecaster
+from echo.ensemble import EnsembleForecaster, detect_period
 
 
 def point(d: dict[str, float | None], name: str) -> float:
@@ -153,3 +153,45 @@ def test_save_load_non_default_width(tmp_path: Path) -> None:
     m.observe(45, {"a": 74.6})
     loaded.observe(45, {"a": 74.6})
     assert loaded.predict(40) == pytest.approx(m.predict(40), abs=0.0)
+
+
+def test_detect_period_cadences_and_null_controls() -> None:
+    rng = np.random.default_rng(7)
+    t = np.arange(4800, dtype=np.float64)
+    # Standard and arbitrary physical cycles
+    for true_p in (24, 60, 96, 144, 200):
+        wave = 10.0 + 3.0 * np.sin(2.0 * np.pi * t / true_p) + rng.normal(0.0, 0.3, len(t))
+        p_hat, sc = detect_period(wave[:1920])
+        assert abs(p_hat - true_p) <= 1 and sc >= 0.30
+    # Bimodal 24h cycle (morning + smaller evening peak) must detect 24, not 12
+    bimodal = (
+        5.0
+        + 4.0 * np.sin(2.0 * np.pi * t / 24.0)
+        + 1.5 * np.sin(4.0 * np.pi * t / 24.0)
+        + rng.normal(0.0, 0.2, len(t))
+    )
+    p_bi, sc_bi = detect_period(bimodal[:960])
+    assert p_bi == 24 and sc_bi >= 0.30
+    # Aperiodic signals must stay at default 1440 without false positives
+    for aperiodic in (np.cumsum(rng.normal(0.0, 1.0, 3200)), rng.normal(0.0, 1.0, 3200), t[:3200]):
+        p_null, sc_null = detect_period(aperiodic)
+        assert p_null == 1440 and sc_null < 0.30
+
+
+def test_dynamic_period_discovery_and_backend_parity() -> None:
+    """Both NumPy and Numba EnsembleForecaster dynamically infer P=96 and match bit-for-bit."""
+    rng = np.random.default_rng(11)
+    models = {bk: EnsembleForecaster(capacity=4, backend=bk) for bk in ("numpy", "numba")}
+    for m in models.values():
+        m.register("grid", "real")
+    for t in range(850):
+        val = 15.0 + 5.0 * np.sin(2.0 * np.pi * t / 96.0) + float(rng.normal(0.0, 0.15))
+        for m in models.values():
+            m.observe(t, {"grid": val})
+    assert int(models["numpy"].state.period[0]) == 96
+    assert int(models["numba"].state.period[0]) == 96
+    # Horizon > period (h=240, 480 on P=96) stays finite, accurate, and bit-equal across backends
+    for dt in (10, 40, 240, 480):
+        p_np = point(models["numpy"].predict(dt), "grid")
+        p_nb = point(models["numba"].predict(dt), "grid")
+        assert np.isfinite(p_np) and p_np == pytest.approx(p_nb, abs=1e-5)

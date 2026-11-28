@@ -5,21 +5,22 @@
 [![python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](pyproject.toml)
 [![types](https://img.shields.io/badge/types-strict%20basedpyright-blue.svg)](#design-notes)
 
-A coupled online forecasting and cross-channel sensor fusion library for uniform-step telemetry (default seasonal/horizon scale is 1-minute; online learners and state fusion adapt automatically across 1-min, 10-min, 15-min, and 1-hour cadences).
+A coupled online forecasting and cross-channel sensor fusion library for uniform-step telemetry (online diurnal period discovery, learners, and state fusion adapt automatically across 1-min, 10-min, 15-min, 1-hour, and arbitrary cadences).
 
 Four ingredients under one API:
 
 - **Ensemble**: several simple forecasts ("arms") per reading — persistence,
-  yesterday, 7-day median, analog-day, and four online learners — blended by a
-  risk-weighted softmin that favours the arms that have been right lately.
+  previous cycle, 7-cycle median, analog-cycle, and four online learners —
+  with online dominant-period inference (`detect_period`) and a risk-weighted
+  softmin that favours the arms that have been right lately.
 - **Coupled**: a correction layer that looks at all channels together: pooled
   cross-channel context conditions online ridge heads, and cadence-/skill-adaptive
   cross-channel state fusion (`echo.fusion`) keeps silent real channels grounded
   in live real and binary channels with asymmetric physical floor/ceiling bounds —
-  all behind an age-aware robust admission gate with explicit startup quarantine.
-- **History-based**: driven by bounded recent history (7 days of 1-minute seasonal
-  baselines by default); state is a bounded ring plus fixed-width learner tensors
-  (finite memory, moderate and configurable capacity).
+  all behind a self-healing, age-aware robust admission gate with explicit startup quarantine.
+- **History-based**: driven by bounded recent history (a fixed ring buffer plus
+  fixed-width learner tensors whose stride, seasonal lookbacks, and decay time
+  constants adapt dynamically to the inferred cycle).
 - **Online**: learns step by step as data arrives — no pretraining, no replay
   epochs, no train/serve split.
 
@@ -34,7 +35,7 @@ Development (uv):
 
 ```bash
 uv sync --group dev --extra numba   # everything incl. the fast path
-uv run pytest                       # 47 tests, hermetic + deterministic
+uv run pytest                       # 49 tests, hermetic + deterministic
 uv run basedpyright src tests       # strict (0 errors)
 ```
 

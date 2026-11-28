@@ -130,13 +130,17 @@ def _med7_change(
     j: int,
     lag_k: int,
     scale_j: float,
+    period: int = 1440,
 ) -> float:
-    """Causal 7-day median lag-``lag_k`` change in scaled units."""
+    """Causal 7-cycle median lag-``lag_k`` change in scaled units."""
+    rem = lag_k % period
+    if rem == 0:
+        return 0.0
     vals = np.empty(7)
     n = 0
     for days in range(1, 8):
-        u = history_at(history, stamps, t - days * 1440, j)
-        v = history_at(history, stamps, t - days * 1440 + lag_k, j)
+        u = history_at(history, stamps, t - days * period, j)
+        v = history_at(history, stamps, t - days * period + rem, j)
         if np.isfinite(u) and np.isfinite(v):
             vals[n] = (v - u) / scale_j
             n += 1
@@ -157,6 +161,7 @@ def features(
     x: FloatArray,
     j: int,
     phi: FloatArray,
+    period: int = 1440,
 ) -> None:
     """Fill ``phi`` for target ``j`` at lag ``lag_k`` given held deviations
     ``x`` (one per input slot), reading the pre-state at minute ``t``."""
@@ -173,13 +178,17 @@ def features(
     pos = 1 + NS
 
     # Causal diurnal baseline and target relative level (zero extra state)
-    yb_d = history_at(history, stamps, t - 1440, j)
-    yv_d = history_at(history, stamps, t - 1440 + lag_k, j)
-    if np.isfinite(yb_d) and np.isfinite(yv_d):
-        phi[pos] = max(-30.0, min(30.0, (yv_d - yb_d) / scale[j]))
+    rem = lag_k % period
+    if rem > 0:
+        yb_d = history_at(history, stamps, t - period, j)
+        yv_d = history_at(history, stamps, t - period + rem, j)
+        if np.isfinite(yb_d) and np.isfinite(yv_d):
+            phi[pos] = max(-30.0, min(30.0, (yv_d - yb_d) / scale[j]))
+        else:
+            phi[pos] = 0.0
     else:
         phi[pos] = 0.0
-    phi[pos + 1] = _med7_change(history, stamps, t, j, lag_k, float(scale[j]))
+    phi[pos + 1] = _med7_change(history, stamps, t, j, lag_k, float(scale[j]), period=period)
     phi[pos + 2] = float(np.arcsinh((y0 - first[j]) / scale[j]) / 3.0) if np.isfinite(y0) else 0.0
 
     # Global pre-switch state: active binary fraction and real channel extremes
@@ -226,6 +235,7 @@ def step(
     lags: IntArray,
     state: WhatIfState,
     forget: float,
+    periods: IntArray | None = None,
 ) -> None:
     """Call once per minute after the ensemble wrote minute ``t``'s history row.
 
@@ -284,7 +294,10 @@ def step(
             y1 = last[j]
             if not (np.isfinite(y0) and np.isfinite(y1)):
                 continue
-            features(history, stamps, first, scale, binary, switch_minute - 1, k, x, j, phi)
+            pj = int(periods[j]) if periods is not None else 1440
+            features(
+                history, stamps, first, scale, binary, switch_minute - 1, k, x, j, phi, period=pj
+            )
             rls_step(
                 state.weights[j, lag],
                 state.precision[j, lag],
@@ -367,10 +380,11 @@ def effect(
     j: int,
     weights: FloatArray,
     phi: FloatArray,
+    period: int = 1440,
 ) -> float:
     """Input-dependent part of the fitted change of target ``j`` (in target
     units) for held deviations ``x``, with the pre-state read at minute ``t0``."""
-    features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi)
+    features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi, period=period)
     value = 0.0
     for q in range(INPUT_OFFSET, len(phi)):
         value += weights[q] * phi[q]
@@ -425,6 +439,7 @@ def adjust(
     cur: FloatArray,
     state: WhatIfState,
     adj: FloatArray,
+    periods: IntArray | None = None,
 ) -> None:
     """Realised input effect removed from arm labels.
 
@@ -449,6 +464,7 @@ def adjust(
         for j in range(d):
             if binary[j] or counts[j, lag_idx] < _LABEL_TRUST:
                 continue
+            pj = int(periods[j]) if periods is not None else 1440
             adj[h, j] = effect(
                 history,
                 stamps,
@@ -461,4 +477,5 @@ def adjust(
                 j,
                 weights[j, lag_idx],
                 phi,
+                period=pj,
             )

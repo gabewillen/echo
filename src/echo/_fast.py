@@ -174,16 +174,43 @@ if njit is not None:  # all kernels below compile lazily on first call
         return v
 
     @njit(cache=True)
-    def _day_weights(history, stamps, scale, binary, t):
+    def _eff_stride(period, width, base_stride):
+        if period == 1440:
+            return base_stride
+        s = (period + width // 2) // width
+        return s if s >= 1 else 1
+
+    @njit(cache=True)
+    def _scale_decay(period, base_val, floor_val):
+        if period == 1440:
+            return base_val
+        v = base_val * (period / 1440.0)
+        return v if v >= floor_val else floor_val
+
+    @njit(cache=True)
+    def _day_weights(history, stamps, scale, binary, t, period):
         has_real = False
         for c in range(scale.shape[0]):
             if not binary[c]:
                 has_real = True
                 break
+        l0 = period // 24
+        if l0 < 1:
+            l0 = 1
+        l1 = period // 12
+        if l1 < 2:
+            l1 = 2
+        l2 = period // 6
+        if l2 < 4:
+            l2 = 4
+        l3 = period // 3
+        if l3 < 8:
+            l3 = 8
+        shape_lags = (l0, l1, l2, l3)
         dist = np.full(6, np.nan)
         span = stamps.shape[0]
         for k in range(6):
-            b = t - (k + 1) * 1440
+            b = t - (k + 1) * period
             if b < 0 or stamps[b % span] != b:
                 continue
             total = 0.0
@@ -200,7 +227,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     d = 4.0
                 total += d
                 n += 1
-                for lag in (60, 120, 240, 480):
+                for lag in shape_lags:
                     pn = _hv(history, stamps, t - lag, c, xn)
                     pb = _hv(history, stamps, b - lag, c, xb)
                     d2 = abs((xn - pn) - (xb - pb)) / scale[c]
@@ -219,7 +246,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         d = 4.0
                     total += d
                     n += 1
-                    for lag in (60, 120, 240, 480):
+                    for lag in shape_lags:
                         pn = _hv(history, stamps, t - lag, c, xn)
                         pb = _hv(history, stamps, b - lag, c, xb)
                         d2 = abs((xn - pn) - (xb - pb)) / scale[c]
@@ -259,7 +286,10 @@ if njit is not None:  # all kernels below compile lazily on first call
         return weights, conf
 
     @njit(cache=True)
-    def _analog(history, stamps, t, j, horizon, anchor, weights):
+    def _analog(history, stamps, t, j, horizon, anchor, weights, period):
+        rem = horizon % period
+        if rem == 0:
+            return 0.0, 0.0
         num = 0.0
         den = 0.0
         best_v = 0.0
@@ -268,9 +298,9 @@ if njit is not None:  # all kernels below compile lazily on first call
             w = weights[k]
             if w <= 0.0:
                 continue
-            b = t - (k + 1) * 1440
+            b = t - (k + 1) * period
             u = _hv(history, stamps, b, j, np.nan)
-            v = _hv(history, stamps, b + horizon, j, np.nan)
+            v = _hv(history, stamps, b + rem, j, np.nan)
             if not (np.isfinite(u) and np.isfinite(v)):
                 continue
             num += w * (v - u)
@@ -283,21 +313,23 @@ if njit is not None:  # all kernels below compile lazily on first call
         return num / den, best_v
 
     @njit(cache=True)
-    def _seasons(history, stamps, t, j, horizon, anchor):
+    def _seasons(history, stamps, t, j, horizon, anchor, period):
+        rem = horizon % period
         vals = np.empty(7)
         bases = np.empty(7)
         n = 0
         for days in range(1, 8):
-            k = t + horizon - days * 1440
-            b = t - days * 1440
+            b = t - days * period
+            k = (t + rem - days * period) if rem > 0 else b
             v = _hv(history, stamps, k, j, np.nan)
             u = _hv(history, stamps, b, j, np.nan)
             if np.isfinite(v) and np.isfinite(u):
                 vals[n] = v
                 bases[n] = u
                 n += 1
-        day = _hv(history, stamps, t + horizon - 1440, j, anchor)
-        base = _hv(history, stamps, t - 1440, j, anchor)
+        day_idx = (t + rem - period) if rem > 0 else (t - period)
+        day = _hv(history, stamps, day_idx, j, anchor)
+        base = _hv(history, stamps, t - period, j, anchor)
         median = anchor
         mbase = anchor
         if n > 0:
@@ -321,7 +353,20 @@ if njit is not None:  # all kernels below compile lazily on first call
 
     @njit(cache=True)
     def _context(
-        history, ages, stamps, t, j, width, stride, first, scale, horizon, fourier, day_w, day_conf
+        history,
+        ages,
+        stamps,
+        t,
+        j,
+        width,
+        stride,
+        first,
+        scale,
+        horizon,
+        fourier,
+        day_w,
+        day_conf,
+        period,
     ):
         anchor = _hv(history, stamps, t, j, np.nan)
         ax = np.zeros(9)
@@ -331,9 +376,10 @@ if njit is not None:  # all kernels below compile lazily on first call
         if not np.isfinite(anchor):
             return ax, dx, ex, sx, 0.0, 0.0, False
         ax = _ar_features(history, stamps, t, j, scale, anchor)
+        eff_stride = _eff_stride(period, width, stride)
         win = np.empty(width)
         for q in range(width):
-            past = _hv(history, stamps, t - (width - 1 - q) * stride, j, anchor)
+            past = _hv(history, stamps, t - (width - 1 - q) * eff_stride, j, anchor)
             win[q] = (past - first) / scale
         for q in range(width):  # bounded encoding, a disclosed numerical guard
             if win[q] > 30.0:
@@ -368,9 +414,11 @@ if njit is not None:  # all kernels below compile lazily on first call
             dev = win[q] - mean
             for a in range(24):
                 ex[a] += dev * fourier[a, q]
-        day, med, dc, mc, _base, mbase, _support = _seasons(history, stamps, t, j, horizon, anchor)
+        day, med, dc, mc, _base, mbase, _support = _seasons(
+            history, stamps, t, j, horizon, anchor, period
+        )
         sx[0] = 1.0
-        lags = (10, 40, 120, 480, 1440)
+        lags = (10, 40, 120, 480, period)
         for q in range(5):
             sx[1 + q] = (anchor - _hv(history, stamps, t - lags[q], j, anchor)) / scale
         sx[6] = (day - anchor) / scale
@@ -382,7 +430,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         sx[11] = min(1.0, max(0.0, age) / 480.0)
         if not np.isfinite(age):
             sx[11] = 1.0
-        analog_change, analog_best = _analog(history, stamps, t, j, horizon, anchor, day_w)
+        analog_change, analog_best = _analog(history, stamps, t, j, horizon, anchor, day_w, period)
         sx[12] = analog_change / scale
         sx[13] = analog_best / scale
         sx[14] = day_conf
@@ -444,6 +492,8 @@ if njit is not None:  # all kernels below compile lazily on first call
             risk_time,
             current,
             labels,
+            period,
+            period_score,
         ) = s_tuple
         d = last.shape[0]
         h_count = hs.shape[0]
@@ -468,13 +518,13 @@ if njit is not None:  # all kernels below compile lazily on first call
             if not np.isfinite(last[j]):
                 first[j] = v
                 scale[j] = max(0.05 * abs(v), 0.1)
-        forget_ar = np.exp(-np.log(2.0) / _AR_HALF_LIFE)
-        forget_half = np.exp(-np.log(2.0) / half_life)
         for h in range(h_count):
             origin = t - hs[h]
             if origin < 0:
                 continue
-            dwo, cfo = _day_weights(history, stamps, scale, binary, origin)
+            dw_p_o = -1
+            dwo = np.zeros(6)
+            cfo = 0.0
             max_stale = max(float(hs[h]), 180.0)
             for j in range(d):
                 if not accepted[j]:
@@ -482,6 +532,10 @@ if njit is not None:  # all kernels below compile lazily on first call
                 orig_age = ages[origin % span, j]
                 if not np.isfinite(orig_age) or orig_age > max_stale:
                     continue
+                pj = period[j]
+                if pj != dw_p_o:
+                    dwo, cfo = _day_weights(history, stamps, scale, binary, origin, pj)
+                    dw_p_o = pj
                 ax, dx, ex, sx, anchor, mean, valid = _context(
                     history,
                     ages,
@@ -496,12 +550,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                     fourier,
                     dwo,
                     cfo,
+                    pj,
                 )
                 if not valid:
                     continue
                 actual = raw[j] - adj[h, j]
                 reference = risk_time[h, j]
-                decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
+                base_decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
+                decay = _scale_decay(pj, base_decay, 24.0)
                 dt_risk = max(1.0, t - reference)
                 max_dt = 0.1 * decay
                 if dt_risk > max_dt:
@@ -519,12 +575,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                         risk[h, j, k] += (loss - risk[h, j, k]) * alpha
                 risk_count[h, j] += 1
                 risk_time[h, j] = t
+                forget_ar_j = np.exp(-np.log(2.0) / _scale_decay(pj, _AR_HALF_LIFE, 96.0))
+                forget_half_j = np.exp(-np.log(2.0) / _scale_decay(pj, half_life, 480.0))
                 _rls_k(
                     n_weights[h, j],
                     n_inverse[h, j],
                     ax,
                     (actual - anchor) / scale[j],
-                    forget_ar,
+                    forget_ar_j,
                     20.0,
                 )
                 _nlms(d_weights[h, j], dx, (actual - first[j]) / scale[j], lr)
@@ -536,7 +594,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     a_inverse[h, j],
                     sx,
                     (actual - anchor) / scale[j],
-                    forget_half,
+                    forget_half_j,
                     20.0,
                 )
                 _rls_k(
@@ -569,10 +627,16 @@ if njit is not None:  # all kernels below compile lazily on first call
             for h in range(current.shape[1]):
                 for j in range(current.shape[2]):
                     current[row, h, j] = np.nan
-        dwt, cft = _day_weights(history, stamps, scale, binary, t)
+        dw_p_t = -1
+        dwt = np.zeros(6)
+        cft = 0.0
         for j in range(d):
             if not np.isfinite(last[j]):
                 continue
+            pj = period[j]
+            if pj != dw_p_t:
+                dwt, cft = _day_weights(history, stamps, scale, binary, t, pj)
+                dw_p_t = pj
             anchor = last[j]
             span_lim = high[j] - low[j]
             if scale[j] > span_lim:
@@ -592,8 +656,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                     fourier,
                     dwt,
                     cft,
+                    pj,
                 )
-                day, med, dc, mc, _b, _mb, _sp = _seasons(history, stamps, t, j, hs[h], anchor)
+                day, med, dc, mc, _b, _mb, _sp = _seasons(history, stamps, t, j, hs[h], anchor, pj)
                 pred = np.empty(11)
                 pred[0] = anchor
                 pred[1] = day
@@ -690,12 +755,15 @@ if njit is not None:  # all kernels below compile lazily on first call
     # ---- response head (mirror of echo.whatif) --------------------------
 
     @njit(cache=True)
-    def _rp_med7_change(history, stamps, t, j, lag_k, scale_j):
+    def _rp_med7_change(history, stamps, t, j, lag_k, scale_j, period):
+        rem = lag_k % period
+        if rem == 0:
+            return 0.0
         vals = np.empty(7)
         n = 0
         for days in range(1, 8):
-            u = _hv(history, stamps, t - days * 1440, j, np.nan)
-            v = _hv(history, stamps, t - days * 1440 + lag_k, j, np.nan)
+            u = _hv(history, stamps, t - days * period, j, np.nan)
+            v = _hv(history, stamps, t - days * period + rem, j, np.nan)
             if np.isfinite(u) and np.isfinite(v):
                 vals[n] = (v - u) / scale_j
                 n += 1
@@ -709,7 +777,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         return m
 
     @njit(cache=True)
-    def _rp_features(history, stamps, first, scale, binary, t, lag_k, x, j, phi):
+    def _rp_features(history, stamps, first, scale, binary, t, lag_k, x, j, phi, period):
         d = scale.shape[0]
         y0 = _hv(history, stamps, t, j, np.nan)
         slopes = np.zeros(3)
@@ -728,17 +796,19 @@ if njit is not None:  # all kernels below compile lazily on first call
             phi[1 + m] = slopes[m]
 
         # Causal diurnal baseline and target relative level
-        yb_d = _hv(history, stamps, t - 1440, j, np.nan)
-        yv_d = _hv(history, stamps, t - 1440 + lag_k, j, np.nan)
+        rem = lag_k % period
         dc = 0.0
-        if np.isfinite(yb_d) and np.isfinite(yv_d):
-            dc = (yv_d - yb_d) / scale[j]
-            if dc > 30.0:
-                dc = 30.0
-            elif dc < -30.0:
-                dc = -30.0
+        if rem > 0:
+            yb_d = _hv(history, stamps, t - period, j, np.nan)
+            yv_d = _hv(history, stamps, t - period + rem, j, np.nan)
+            if np.isfinite(yb_d) and np.isfinite(yv_d):
+                dc = (yv_d - yb_d) / scale[j]
+                if dc > 30.0:
+                    dc = 30.0
+                elif dc < -30.0:
+                    dc = -30.0
         phi[4] = dc
-        phi[5] = _rp_med7_change(history, stamps, t, j, lag_k, scale[j])
+        phi[5] = _rp_med7_change(history, stamps, t, j, lag_k, scale[j], period)
         phi[6] = np.arcsinh((y0 - first[j]) / scale[j]) / 3.0 if np.isfinite(y0) else 0.0
 
         # Global pre-switch state
@@ -773,7 +843,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                 phi[offset + (1 + m) * d + i] = xi * slopes[m]
 
     @njit(cache=True)
-    def _rp_step(resp_tuple, history, ages, stamps, last, first, scale, binary, t, lags, forget):
+    def _rp_step(
+        resp_tuple, history, ages, stamps, last, first, scale, binary, t, lags, forget, periods
+    ):
         weights, precision, counts, held_levels, switched, rstamp = resp_tuple
         d = last.shape[0]
         ring = rstamp.shape[0]
@@ -826,7 +898,19 @@ if njit is not None:  # all kernels below compile lazily on first call
                 y1 = last[j]
                 if not (np.isfinite(y0) and np.isfinite(y1)):
                     continue
-                _rp_features(history, stamps, first, scale, binary, switch_minute - 1, k, x, j, phi)
+                _rp_features(
+                    history,
+                    stamps,
+                    first,
+                    scale,
+                    binary,
+                    switch_minute - 1,
+                    k,
+                    x,
+                    j,
+                    phi,
+                    periods[j],
+                )
                 label = (y1 - y0) / scale[j]
                 if label > 30.0:
                     label = 30.0
@@ -860,8 +944,8 @@ if njit is not None:  # all kernels below compile lazily on first call
         return True
 
     @njit(cache=True)
-    def _rp_effect(history, stamps, first, scale, binary, t0, lag_k, x, j, w_row, phi):
-        _rp_features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi)
+    def _rp_effect(history, stamps, first, scale, binary, t0, lag_k, x, j, w_row, phi, period):
+        _rp_features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi, period)
         value = 0.0
         for q in range(_INPUT_OFFSET, phi.shape[0]):
             value += w_row[q] * phi[q]
@@ -873,7 +957,18 @@ if njit is not None:  # all kernels below compile lazily on first call
 
     @njit(cache=True)
     def _rp_adjust(
-        resp_tuple, history, stamps, first, scale, binary, horizons, horizon_lags, t, cur, adj
+        resp_tuple,
+        history,
+        stamps,
+        first,
+        scale,
+        binary,
+        horizons,
+        horizon_lags,
+        t,
+        cur,
+        adj,
+        periods,
     ):
         weights, precision, counts, held_levels, switched, rstamp = resp_tuple
         d = scale.shape[0]
@@ -893,7 +988,18 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if counts[j, lag] < _LABEL_TRUST:
                     continue
                 adj[h, j] = _rp_effect(
-                    history, stamps, first, scale, binary, t0, lag_k, x, j, weights[j, lag], phi
+                    history,
+                    stamps,
+                    first,
+                    scale,
+                    binary,
+                    t0,
+                    lag_k,
+                    x,
+                    j,
+                    weights[j, lag],
+                    phi,
+                    periods[j],
                 )
 
     # ---- coupled layer (mirror of echo.coupled kernels) --------------------
@@ -1390,6 +1496,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         last = base_tuple[3]
         first = base_tuple[5]
         scale = base_tuple[6]
+        period = base_tuple[27]
         d = last.shape[0]
         span = stamps.shape[0]
         lags = (10, 20, 40, 120, 240, 480)
@@ -1451,7 +1558,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if level < llo:
                     llo = level
                 lsum += level
-                at = t - 1440
+                at = t - period[j]
                 at_ring = at % span
                 v = last[j]
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
@@ -1587,6 +1694,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 t,
                 safe,
                 adj,
+                base_tuple[27],
             )
         base_ages = base_tuple[1]
         base_span = base_tuple[2].shape[0]
@@ -1754,6 +1862,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             t,
             _LAGS_CONST,
             resp_forget,
+            base_tuple[27],
         )
         if use_fusion:
             _fusion_step(
@@ -1777,6 +1886,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         last = base_tuple[3]
         first = base_tuple[5]
         scale = base_tuple[6]
+        period = base_tuple[27]
         moved = force_response
         for i in range(d):
             if binary[i] and np.isfinite(hold[i]) and np.isfinite(last[i]) and hold[i] != last[i]:
@@ -1800,6 +1910,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         x,
                         j,
                         phi,
+                        period[j],
                     )
                     vdot = _dot(weights[j, lag], phi)
                     if vdot > 30.0:

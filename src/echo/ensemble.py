@@ -100,8 +100,12 @@ STATE_FIELDS = (
     "risk_time",
     "current",
     "labels",
+    "period",
+    "period_score",
 )
 """Canonical field order used for checkpointing."""
+
+_OPTIONAL_ENSEMBLE_FIELDS = frozenset({"period", "period_score"})
 
 CHECKPOINT_KEYS: dict[str, str] = {
     "nlinear_weights": "n_weights",
@@ -149,6 +153,8 @@ _CHANNEL_AXIS: dict[str, int] = {
     "risk_time": 1,
     "current": 2,
     "labels": 1,
+    "period": 0,
+    "period_score": 0,
 }
 
 _ISSUED_ARMS = 11  # issued arms per horizon; index 11 of `current` is the blend
@@ -190,6 +196,8 @@ class EnsembleState:
     risk_time: FloatArray
     current: F32Array
     labels: IntArray
+    period: IntArray
+    period_score: FloatArray
 
 
 def fourier_basis(width: int) -> FloatArray:
@@ -274,7 +282,221 @@ def allocate_state(
         risk_time=np.zeros((h_count, d)),
         current=np.full((12, h_count, d), np.nan, dtype=np.float32),
         labels=np.zeros((h_count, d), dtype=np.int64),
+        period=np.full(d, 1440, dtype=np.int64),
+        period_score=np.zeros(d, dtype=np.float64),
     )
+
+
+def _effective_stride(period: int, width: int, base_stride: int) -> int:
+    """Context sampling stride scaled to the inferred cycle (bit-identical at 1440)."""
+    if period == 1440:
+        return base_stride
+    return max(1, (period + width // 2) // width)
+
+
+def _scale_decay(period: int, base_val: float, floor_val: float) -> float:
+    """Scale a 1-minute forgetting/risk time constant to the inferred cycle."""
+    if period == 1440:
+        return base_val
+    return max(floor_val, base_val * (period / 1440.0))
+
+
+def detect_period(
+    x: FloatArray,
+    min_p: int = 12,
+    max_p: int = 1440,
+) -> tuple[int, float]:
+    """Infer the dominant fundamental cycle period from a contiguous 1D slice.
+
+    Uses overlap-normalized FFT autocorrelation on both linearly detrended
+    levels and 5-step differences (cancelling multi-day trends), scored with a
+    harmonic-comb peak-vs-half-cycle-trough contrast (cancelling even harmonics
+    and random walks), a bimodal half-period guard, and fundamental divisor
+    reduction (cancelling odd harmonics). Returns ``(1440, score)`` when no
+    clear periodicity exists.
+    """
+    n = len(x)
+    fin = np.isfinite(x)
+    if int(np.sum(fin)) < max(4 * min_p, 240):
+        return 1440, 0.0
+    idx = np.arange(n, dtype=np.float64)
+    y = np.interp(idx, idx[fin], x[fin])
+    t_c = idx - float(np.mean(idx))
+    dt = float(np.dot(t_c, t_c))
+    slope = float(np.dot(t_c, y - float(np.mean(y)))) / dt if dt > 0.0 else 0.0
+    z = (y - float(np.mean(y))) - slope * t_c
+
+    def _acf(sig: FloatArray, lm: int) -> FloatArray:
+        m = len(sig)
+        nfft = 1 << int(np.ceil(np.log2(2 * m)))
+        f = np.fft.rfft(sig, n=nfft)
+        ac = np.fft.irfft(f * np.conj(f), n=nfft)[:m]
+        if ac[0] <= 1e-12:
+            return np.zeros(lm + 1, dtype=np.float64)
+        cs = np.concatenate((np.array([0.0]), np.cumsum(sig * sig)))
+        lags = np.arange(0, lm + 1)
+        return ac[lags] / np.sqrt(np.maximum(cs[m - lags] * (cs[m] - cs[lags]), 1e-24))
+
+    l_max = min(int(2.6 * max_p), n - max(16, n // 5))
+    p_hi = min(max_p, (2 * l_max) // 5)
+    if p_hi < min_p:
+        return 1440, 0.0
+
+    r_lvl = _acf(z, l_max)
+    w = 5
+    d5 = y[w:] - y[:-w]
+    d5 = d5 - float(np.mean(d5))
+    l_max_d = min(l_max, len(d5) - max(16, len(d5) // 5))
+    r_d5 = _acf(d5, l_max_d) if l_max_d >= 90 else np.zeros(l_max + 1, dtype=np.float64)
+
+    def _comb(r: FloatArray, lm: int, p_lo: int) -> FloatArray:
+        hi_p = min(p_hi, (2 * lm) // 5)
+        sc = np.zeros(p_hi + 1, dtype=np.float64)
+        for p in range(p_lo, hi_p + 1):
+            if r[p] < r[p - 1] or r[p] < r[p + 1]:
+                continue
+            half = p // 2
+            if r[p] <= 0.20 or r[2 * p] <= 0.08 or r[2 * p] > r[p] + 0.12:
+                continue
+            s_sum = 0.0
+            m_cnt = 0
+            for mult in range(1, 6):
+                pk = mult * p
+                hi = pk + half
+                if hi > lm:
+                    break
+                lo = pk - half
+                s_sum += float(r[pk]) - 0.5 * (float(r[lo]) + float(r[hi]))
+                m_cnt += 1
+            if m_cnt >= 2:
+                sc[p] = s_sum / m_cnt
+        return sc
+
+    sc_lvl = _comb(r_lvl, l_max, min_p)
+    sc_d5 = _comb(r_d5, l_max_d, max(min_p, 36)) if l_max_d >= 90 else np.zeros_like(sc_lvl)
+    scores = np.maximum(sc_lvl, sc_d5)
+
+    best_p = int(np.argmax(scores))
+    best_sc = float(scores[best_p])
+    if best_sc < 0.30:
+        return 1440, best_sc
+
+    chosen = best_p
+    for div in range(best_p // min_p, 1, -1):
+        cand = int(round(best_p / div))
+        if cand < min_p:
+            continue
+        lo_c = max(min_p, cand - 2)
+        hi_c = min(p_hi, cand + 2)
+        sub_p = lo_c + int(np.argmax(scores[lo_c : hi_c + 1]))
+        if scores[sub_p] >= max(0.30, 0.40 * best_sc):
+            chosen = sub_p
+            break
+    return chosen, float(scores[chosen])
+
+
+def refresh_periods(
+    t: int,
+    s: EnsembleState,
+    binary: BoolArray,
+    width: int,
+    ridge: float,
+    *,
+    share_consensus: bool = False,
+) -> BoolArray:
+    """Periodically re-estimate each active real channel's diurnal period from
+    its recent history ring. Returns a bool mask of channels whose cadence
+    shifted substantially (triggering clean seasonal-learner reset)."""
+    d = len(s.last)
+    changed = np.zeros(d, dtype=bool)
+    if t < 720 or not (t in (720, 1440, 2880, 4800) or (t > 4800 and t % 2880 == 0)):
+        return changed
+    span = len(s.stamps)
+    win_n = min(t, 4800, span)
+    start = t - win_n
+    idxs = (np.arange(start, t, dtype=np.int64)) % span
+    valid_rows = s.stamps[idxs] == np.arange(start, t, dtype=np.int64)
+
+    cand_p = np.full(d, 1440, dtype=np.int64)
+    cand_sc = np.zeros(d, dtype=np.float64)
+    active_real = 0
+    strong_hits: list[tuple[int, float]] = []
+    for j in range(d):
+        if binary[j] or not np.isfinite(s.last[j]):
+            continue
+        active_real += 1
+        series = np.where(valid_rows, s.history[idxs, j], np.nan)
+        p_hat, sc_hat = detect_period(series)
+        cand_p[j] = p_hat
+        cand_sc[j] = sc_hat
+        if sc_hat >= 0.40:
+            strong_hits.append((p_hat, sc_hat))
+
+    # Multi-channel consensus requires quorum (>= 2 agreeing channels when >= 3
+    # real channels are active) so a single noisy channel never hijacks the array.
+    if share_consensus and strong_hits:
+        quorum = 2 if active_real >= 3 else 1
+        best_cluster_p = 1440
+        best_cluster_sc = 0.0
+        best_cluster_sz = 0
+        for p_anchor, _ in strong_hits:
+            members = [(p, sc) for p, sc in strong_hits if abs(p - p_anchor) <= 3]
+            if len(members) >= quorum:
+                mean_sc = float(np.mean([sc for _, sc in members]))
+                if (len(members), mean_sc) > (best_cluster_sz, best_cluster_sc):
+                    best_cluster_sz = len(members)
+                    best_cluster_sc = mean_sc
+                    best_cluster_p = int(round(float(np.median([p for p, _ in members]))))
+        if best_cluster_sz >= quorum:
+            for j in range(d):
+                if binary[j] or not np.isfinite(s.last[j]):
+                    continue
+                if cand_sc[j] < 0.30:
+                    cand_p[j] = best_cluster_p
+                    cand_sc[j] = 0.8 * best_cluster_sc
+
+    h_count = s.risk.shape[0]
+    inv_r = 1.0 / ridge
+    for j in range(d):
+        if binary[j] or not np.isfinite(s.last[j]):
+            continue
+        if cand_sc[j] < 0.30:
+            continue
+        old_p = int(s.period[j])
+        old_sc = float(s.period_score[j])
+        new_p = int(cand_p[j])
+        new_sc = float(cand_sc[j])
+        if new_p == old_p:
+            if new_sc > old_sc:
+                s.period_score[j] = new_sc
+            continue
+        # Never jump upward from a locked fundamental period to an integer multiple
+        if old_p != 1440 and new_p > old_p:
+            mult = int(round(new_p / old_p))
+            if mult >= 2 and abs(new_p - mult * old_p) <= max(4, mult * 2):
+                continue
+        if old_p == 1440 or abs(new_p - old_p) <= 3 or new_sc > old_sc + 0.25:
+            s.period[j] = new_p
+            s.period_score[j] = new_sc
+            if abs(new_p - old_p) > 3:
+                changed[j] = True
+                # Reset stride- and period-dependent learners cleanly for channel j
+                s.dlinear_weights[:, j, :] = 0.0
+                s.dlinear_weights[:, j, : 2 * width] = 1.0 / width
+                s.elf_weights[:, j, :] = 0.0
+                s.elf_precision[:, j, :, :] = 0.0
+                s.analog_weights[:, j, :] = 0.0
+                s.analog_precision[:, j, :, :] = 0.0
+                s.cumulative_weights[:, j, :] = 0.0
+                s.cumulative_precision[:, j, :, :] = 0.0
+                for h in range(h_count):
+                    np.fill_diagonal(s.elf_precision[h, j], inv_r)
+                    np.fill_diagonal(s.analog_precision[h, j], inv_r)
+                    np.fill_diagonal(s.cumulative_precision[h, j], inv_r)
+                s.risk[:, j, :] = 0.0
+                s.risk_count[:, j] = 0
+                s.issued[:, :, j, :] = np.nan
+    return changed
 
 
 def state_arrays(state: EnsembleState) -> dict[str, FloatArray | F32Array | IntArray]:
@@ -304,16 +526,23 @@ def day_weights(
     scale: FloatArray,
     t: int,
     binary: BoolArray | None = None,
+    period: int = 1440,
 ) -> tuple[FloatArray, float]:
-    """Similarity of the state now to the state at ``t - (k+1)*1440``, k = 0..5,
+    """Similarity of the state now to the state at ``t - (k+1)*period``, k = 0..5,
     over finite real channels (falling back to all finite channels if none are
-    real): trajectory shape at lags (60, 120, 240, 480) plus current level.
+    real): trajectory shape at sub-cycle lags plus current level.
     Distances self-normalise (softmin with the median distance as scale).
     Returns (weights, day-match confidence)."""
     use_real_only = binary is not None and not bool(np.all(binary))
+    shape_lags = (
+        max(1, period // 24),
+        max(2, period // 12),
+        max(4, period // 6),
+        max(8, period // 3),
+    )
     dist = np.full(6, np.nan)
     for k in range(6):
-        b = t - (k + 1) * 1440
+        b = t - (k + 1) * period
         if b < 0 or stamps[b % len(stamps)] != b:
             continue
         total = 0.0
@@ -327,7 +556,7 @@ def day_weights(
                 continue
             total += min(4.0, abs(xn - xb) / scale[c])
             n += 1
-            for lag in (60, 120, 240, 480):
+            for lag in shape_lags:
                 pn = history_value(history, stamps, t - lag, c, xn)
                 pb = history_value(history, stamps, b - lag, c, xb)
                 total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
@@ -340,7 +569,7 @@ def day_weights(
                     continue
                 total += min(4.0, abs(xn - xb) / scale[c])
                 n += 1
-                for lag in (60, 120, 240, 480):
+                for lag in shape_lags:
                     pn = history_value(history, stamps, t - lag, c, xn)
                     pb = history_value(history, stamps, b - lag, c, xb)
                     total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
@@ -369,8 +598,12 @@ def analog(
     horizon: int,
     anchor: float,
     weights: FloatArray,
+    period: int = 1440,
 ) -> tuple[float, float]:
     """Weighted analog-day change and the best single analog change found."""
+    rem = horizon % period
+    if rem == 0:
+        return 0.0, 0.0
     num = 0.0
     den = 0.0
     best_v = 0.0
@@ -379,9 +612,9 @@ def analog(
         w = float(weights[k])
         if w <= 0.0:
             continue
-        b = t - (k + 1) * 1440
+        b = t - (k + 1) * period
         u = history_value(history, stamps, b, j, np.nan)
-        v = history_value(history, stamps, b + horizon, j, np.nan)
+        v = history_value(history, stamps, b + rem, j, np.nan)
         if not (np.isfinite(u) and np.isfinite(v)):
             continue
         num += w * (v - u)
@@ -401,25 +634,28 @@ def seasons(
     j: int,
     horizon: int,
     anchor: float,
+    period: int = 1440,
 ) -> tuple[float, float, float, float, float, float, float]:
-    """Seasonal baselines: yesterday, 7-day median, and change-of-baseline
-    forms built from the ringed history. Returns (day, median, day-change
-    versus yesterday, median-change versus median-base, base, median-base,
-    support)."""
+    """Seasonal baselines: previous cycle, 7-cycle median, and change-of-baseline
+    forms built from the ringed history (phase-safe for ``horizon >= period``).
+    Returns (day, median, day-change versus previous cycle, median-change
+    versus median-base, base, median-base, support)."""
+    rem = horizon % period
     vals = np.empty(7)
     bases = np.empty(7)
     n = 0
     for days in range(1, 8):
-        k = t + horizon - days * 1440
-        b = t - days * 1440
+        b = t - days * period
+        k = (t + rem - days * period) if rem > 0 else b
         v = history_value(history, stamps, k, j, np.nan)
         u = history_value(history, stamps, b, j, np.nan)
         if np.isfinite(v) and np.isfinite(u):
             vals[n] = v
             bases[n] = u
             n += 1
-    day = history_value(history, stamps, t + horizon - 1440, j, anchor)
-    base = history_value(history, stamps, t - 1440, j, anchor)
+    day_idx = (t + rem - period) if rem > 0 else (t - period)
+    day = history_value(history, stamps, day_idx, j, anchor)
+    base = history_value(history, stamps, t - period, j, anchor)
     median = anchor
     mbase = anchor
     if n:
@@ -459,6 +695,7 @@ def context(
     fourier: FloatArray,
     day_w: FloatArray,
     day_conf: float,
+    period: int = 1440,
 ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, float, float, bool]:
     """Deterministic, timestamp-checked context for the online learners.
 
@@ -473,9 +710,10 @@ def context(
     if not np.isfinite(anchor):
         return ax, dx, ex, sx, 0.0, 0.0, False
     ax = ar_features(history, stamps, t, j, scale, anchor)
+    eff_stride = _effective_stride(period, width, stride)
     win = np.empty(width)
     for q in range(width):
-        past = history_value(history, stamps, t - (width - 1 - q) * stride, j, anchor)
+        past = history_value(history, stamps, t - (width - 1 - q) * eff_stride, j, anchor)
         win[q] = (past - first) / scale
     # Bounded encoding is a disclosed common numerical guard, not a claim.
     win = np.clip(win, -30.0, 30.0)
@@ -509,9 +747,11 @@ def context(
     ex = np.zeros(24)
     for q in range(width):
         ex += (win[q] - mean) * fourier[:, q]
-    day, med, dc, mc, _base, mbase, _support = seasons(history, stamps, t, j, horizon, anchor)
+    day, med, dc, mc, _base, mbase, _support = seasons(
+        history, stamps, t, j, horizon, anchor, period=period
+    )
     sx[0] = 1.0
-    for q, lag in enumerate((10, 40, 120, 480, 1440)):
+    for q, lag in enumerate((10, 40, 120, 480, period)):
         sx[1 + q] = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
     sx[6] = (day - anchor) / scale
     sx[7] = (med - anchor) / scale
@@ -520,7 +760,9 @@ def context(
     sx[10] = (anchor - mbase) / scale
     age = ages[t % len(stamps), j]
     sx[11] = min(1.0, max(0.0, float(age)) / 480.0) if np.isfinite(age) else 1.0
-    analog_change, analog_best = analog(history, stamps, t, j, horizon, anchor, day_w)
+    analog_change, analog_best = analog(
+        history, stamps, t, j, horizon, anchor, day_w, period=period
+    )
     sx[12] = analog_change / scale
     sx[13] = analog_best / scale
     sx[14] = day_conf
@@ -607,15 +849,13 @@ def step(
         if not np.isfinite(s.last[j]):
             s.first[j] = v
             s.scale[j] = max(0.05 * abs(v), 0.1)
-    forget_ar = float(np.exp(-np.log(2.0) / _AR_HALF_LIFE))
-    forget_half = float(np.exp(-np.log(2.0) / half_life))
     # Mature labels update the old origin's deterministic, timestamp-checked
     # context. Held values are predictor inputs, never labels.
     for h in range(h_count):
         origin = t - int(hs[h])
         if origin < 0:
             continue
-        dwo, cfo = day_weights(s.history, s.stamps, s.scale, origin, binary)
+        dw_cache_o: dict[int, tuple[FloatArray, float]] = {}
         max_stale = max(float(hs[h]), 180.0)
         for j in range(d):
             if not accepted[j]:
@@ -623,6 +863,12 @@ def step(
             orig_age = s.ages[origin % span, j]
             if not np.isfinite(orig_age) or orig_age > max_stale:
                 continue
+            pj = int(s.period[j])
+            if pj not in dw_cache_o:
+                dw_cache_o[pj] = day_weights(
+                    s.history, s.stamps, s.scale, origin, binary, period=pj
+                )
+            dwo, cfo = dw_cache_o[pj]
             ax, dx, ex, sx, anchor, mean, valid = context(
                 s.history,
                 s.ages,
@@ -637,12 +883,14 @@ def step(
                 fourier,
                 dwo,
                 cfo,
+                period=pj,
             )
             if not valid:
                 continue
             actual = float(raw[j]) - adj[h, j]
             reference = s.risk_time[h, j]
-            decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
+            base_decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
+            decay = _scale_decay(pj, base_decay, 24.0)
             dt_risk = min(max(1.0, t - reference), 0.1 * decay)
             alpha = 1.0 - np.exp(-dt_risk / decay)
             issued_row = s.issued[origin % issued_span, h, j]
@@ -657,12 +905,14 @@ def step(
                     s.risk[h, j, k] += (loss - s.risk[h, j, k]) * alpha
             s.risk_count[h, j] += 1
             s.risk_time[h, j] = t
+            forget_ar_j = float(np.exp(-np.log(2.0) / _scale_decay(pj, _AR_HALF_LIFE, 96.0)))
+            forget_half_j = float(np.exp(-np.log(2.0) / _scale_decay(pj, half_life, 480.0)))
             rls(
                 s.nlinear_weights[h, j],
                 s.nlinear_precision[h, j],
                 ax,
                 (actual - anchor) / s.scale[j],
-                forget_ar,
+                forget_ar_j,
                 True,
             )
             nlms(s.dlinear_weights[h, j], dx, (actual - s.first[j]) / s.scale[j], lr)
@@ -679,7 +929,7 @@ def step(
                 s.analog_precision[h, j],
                 sx,
                 (actual - anchor) / s.scale[j],
-                forget_half,
+                forget_half_j,
                 True,
             )
             rls(
@@ -704,10 +954,14 @@ def step(
     for j in range(d):
         s.ages[slot, j] = t - s.last_time[j] if np.isfinite(s.last[j]) else np.nan
     s.current[:] = np.nan
-    dwt, cft = day_weights(s.history, s.stamps, s.scale, t, binary)
+    dw_cache_t: dict[int, tuple[FloatArray, float]] = {}
     for j in range(d):
         if not np.isfinite(s.last[j]):
             continue
+        pj = int(s.period[j])
+        if pj not in dw_cache_t:
+            dw_cache_t[pj] = day_weights(s.history, s.stamps, s.scale, t, binary, period=pj)
+        dwt, cft = dw_cache_t[pj]
         anchor = float(s.last[j])
         span_lim = max(s.high[j] - s.low[j], s.scale[j])
         for h in range(h_count):
@@ -725,8 +979,11 @@ def step(
                 fourier,
                 dwt,
                 cft,
+                period=pj,
             )
-            day, med, dc, mc, _b, _mb, _sp = seasons(s.history, s.stamps, t, j, int(hs[h]), anchor)
+            day, med, dc, mc, _b, _mb, _sp = seasons(
+                s.history, s.stamps, t, j, int(hs[h]), anchor, period=pj
+            )
             pred = np.empty(_ISSUED_ARMS)
             pred[0] = anchor
             pred[1] = day
@@ -953,6 +1210,14 @@ class EnsembleForecaster:
                 raise ValueError("invalid report")
             row[j] = v
         c = self._config
+        refresh_periods(
+            self._count,
+            self._state,
+            self._binary,
+            c["width"],
+            c["ridge"],
+            share_consensus=False,
+        )
         step_impl = _acceleration.ensemble_step if self._backend == "numba" else step
         step_impl(
             row,
@@ -1167,6 +1432,9 @@ def rebuild_ensemble_state(
     for name in STATE_FIELDS:
         ref = references[name]
         key = f"{prefix}{checkpoint_key(name)}"
+        if name in _OPTIONAL_ENSEMBLE_FIELDS and key not in z.files:
+            rebuilt[name] = ref.copy()
+            continue
         if legacy_v1 and name in ("nlinear_weights", "nlinear_precision"):
             # Legacy v1 carried a 49-feat NLMS arm; start the 9-feat AR-RLS fresh.
             rebuilt[name] = ref.copy()

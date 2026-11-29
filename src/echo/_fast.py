@@ -1801,6 +1801,346 @@ if njit is not None:  # all kernels below compile lazily on first call
         ring_stamps[slot] = t
 
     @njit(cache=True)
+    def _fusion_rollout(
+        fus_tuple,
+        t_now,
+        binary,
+        last,
+        first,
+        scale,
+        low,
+        high,
+        hold_mask,
+        hold_traj,
+        lags,
+        out,
+    ):
+        (
+            xhat,
+            rate_weights,
+            _rate_precision,
+            eq_weights,
+            _eq_precision,
+            rate_labels,
+            eq_labels,
+            ring,
+            ring_stamps,
+            _phi_acc,
+            _dt_acc,
+            _last_obs,
+            _last_time,
+            step_speed,
+            obs_mean,
+            eq_err,
+            eq_mad,
+            _shadow_xhat,
+            _shadow_anchor,
+            _shadow_age,
+            shadow_err,
+            shadow_frz,
+            shadow_count,
+        ) = fus_tuple
+        d = binary.shape[0]
+        nf_r = 2 * d + 2
+        own_pos = nf_r - 1
+        nf_e = d + 1
+        max_lag = lags[lags.shape[0] - 1]
+        min_damp = 0.002
+        base_eq_pull = 0.006
+        eq_pull_max = 0.35
+        static_pull_max = 0.92
+        bin_act_guard = 0.04
+        ref_step_frac = 0.006
+        skill_boost_lo = 0.78
+        max_rate_scale = 0.15
+        max_rate_cap = 50.0
+        eq_lin_cap = 200.0 / 3.0
+        pos_lo_tight = 0.22
+        pos_hi_tight = 0.78
+        pos_blend_span = 0.18
+        min_bound_mult = 0.02
+        shadow_warm = 60
+        shadow_full_skill = 0.20
+
+        sim_xhat = np.empty(d, dtype=np.float64)
+        for j in range(d):
+            sim_xhat[j] = xhat[j] if np.isfinite(xhat[j]) else last[j]
+        sim_ring = ring.copy()
+        sim_stamps = ring_stamps.copy()
+
+        for j in range(d):
+            for li in range(lags.shape[0]):
+                out[j, li] = np.nan
+
+        n_live_real = 0
+        for j in range(d):
+            if not binary[j] and (np.isfinite(sim_xhat[j]) or hold_mask[j]):
+                n_live_real += 1
+
+        lo_b = np.zeros(d, dtype=np.float64)
+        hi_b = np.zeros(d, dtype=np.float64)
+        rate_cap_n = np.full(d, max_rate_scale, dtype=np.float64)
+        eq_pull_arr = np.zeros(d, dtype=np.float64)
+        trust_arr = np.ones(d, dtype=np.float64)
+        has_rate_arr = np.zeros(d, dtype=np.bool_)
+        has_eq_arr = np.zeros(d, dtype=np.bool_)
+
+        for j in range(d):
+            if (
+                binary[j]
+                or not np.isfinite(sim_xhat[j])
+                or not np.isfinite(first[j])
+                or scale[j] <= 0.0
+            ):
+                continue
+            sc_j = scale[j]
+            xh_j = sim_xhat[j]
+            has_lohi = np.isfinite(low[j]) and np.isfinite(high[j])
+            rng_j = (high[j] - low[j]) if has_lohi else 0.0
+            span_j = rng_j if rng_j > sc_j else sc_j
+
+            rc = 3.5 * step_speed[j]
+            if rc < max_rate_scale:
+                rc = max_rate_scale
+            max_span_cap = 0.5 * (span_j / sc_j)
+            if max_span_cap < max_rate_scale:
+                max_span_cap = max_rate_scale
+            if rc > max_span_cap:
+                rc = max_span_cap
+            if rc > max_rate_cap:
+                rc = max_rate_cap
+            rate_cap_n[j] = rc
+
+            lo_mult = 1.0
+            hi_mult = 1.0
+            if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
+                pos = (obs_mean[j] - low[j]) / rng_j
+                if pos < 0.0:
+                    pos = 0.0
+                elif pos > 1.0:
+                    pos = 1.0
+                lo_mult = (pos - pos_lo_tight) / pos_blend_span
+                if lo_mult < min_bound_mult:
+                    lo_mult = min_bound_mult
+                elif lo_mult > 1.0:
+                    lo_mult = 1.0
+                hi_mult = (pos_hi_tight - pos) / pos_blend_span
+                if hi_mult < min_bound_mult:
+                    hi_mult = min_bound_mult
+                elif hi_mult > 1.0:
+                    hi_mult = 1.0
+            lo_b[j] = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
+            hi_b[j] = high[j] + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
+
+            has_rate_arr[j] = rate_labels[j] >= 60
+            has_eq_j = eq_labels[j] >= 60 and (n_live_real - 1) >= 1
+            has_eq_arr[j] = has_eq_j
+
+            if has_eq_j:
+                eq_skill = 0.0
+                if eq_mad[j] > 1e-6:
+                    eq_skill = 1.0 - eq_err[j] / eq_mad[j]
+                    if eq_skill < 0.0:
+                        eq_skill = 0.0
+                    elif eq_skill > 1.0:
+                        eq_skill = 1.0
+                elif eq_labels[j] < 15:
+                    eq_skill = 0.5
+                step_frac = (step_speed[j] * sc_j) / span_j
+                speed_ratio = step_frac / ref_step_frac
+                if speed_ratio < 1.0:
+                    speed_ratio = 1.0
+                cadence_pull = base_eq_pull * speed_ratio * eq_skill
+                high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
+                if high_skill < 0.0:
+                    high_skill = 0.0
+                skill_pull = base_eq_pull * eq_skill + 0.22 * high_skill * high_skill
+                eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
+                if eq_pull > eq_pull_max:
+                    eq_pull = eq_pull_max
+                bin_w = 0.0
+                real_w = 0.0
+                for k in range(d):
+                    if binary[k]:
+                        bin_w += abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
+                    elif k != j:
+                        real_w += abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
+                tot_w = bin_w + real_w
+                bin_frac = (bin_w / tot_w) if tot_w > 1e-9 else 0.0
+                unactuated = 1.0 - bin_frac / bin_act_guard
+                if unactuated > 0.0 and eq_skill > 0.55:
+                    if unactuated > 1.0:
+                        unactuated = 1.0
+                    eq_hi = (eq_skill - 0.55) / 0.35
+                    if eq_hi > 1.0:
+                        eq_hi = 1.0
+                    eq_adv = 0.0
+                    if shadow_count[j] >= shadow_warm and shadow_err[j] > 1e-9:
+                        eq_mae_phys = 3.0 * sc_j * eq_err[j]
+                        adv = 1.0 - eq_mae_phys / shadow_err[j]
+                        if adv > 0.0:
+                            eq_adv = 1.0 if adv > 1.0 else adv
+                    static_pull = unactuated * (0.90 * eq_hi * eq_hi + 0.35 * eq_adv * eq_skill)
+                    if static_pull > static_pull_max:
+                        static_pull = static_pull_max
+                    if static_pull > eq_pull:
+                        eq_pull = static_pull
+                eq_pull_arr[j] = eq_pull
+
+            trust = 1.0
+            if shadow_count[j] >= shadow_warm:
+                sh_frz = shadow_frz[j]
+                sh_trust = 0.0
+                if sh_frz > 1e-9:
+                    sh_skill = 1.0 - shadow_err[j] / sh_frz
+                    if sh_skill > 0.0:
+                        sh_trust = (
+                            1.0 if sh_skill >= shadow_full_skill else (sh_skill / shadow_full_skill)
+                        )
+                eq_trust = 0.0
+                if has_eq_j and eq_mad[j] > 1e-6:
+                    eq_sk_now = 1.0 - eq_err[j] / eq_mad[j]
+                    if eq_sk_now > 0.58:
+                        eq_trust = 1.0 if eq_sk_now >= 0.70 else ((eq_sk_now - 0.58) / 0.12)
+                trust = sh_trust if sh_trust > eq_trust else eq_trust
+            trust_arr[j] = trust
+
+        z_all = np.zeros(d, dtype=np.float64)
+        ze_all = np.zeros(d, dtype=np.float64)
+        dz_all = np.zeros(d, dtype=np.float64)
+        blag_all = np.zeros(d, dtype=np.float64)
+        phi_r = np.zeros(nf_r, dtype=np.float64)
+        phi_e = np.zeros(nf_e, dtype=np.float64)
+        next_xhat = np.empty(d, dtype=np.float64)
+
+        lag_ptr = 0
+        n_lags = lags.shape[0]
+        for step_i in range(1, max_lag + 1):
+            sim_t = t_now + step_i
+            for j in range(d):
+                if hold_mask[j]:
+                    sim_xhat[j] = hold_traj[step_i - 1, j]
+
+            prev_t = sim_t - 10
+            prev_slot = prev_t % 16
+            has_prev = prev_t >= 0 and sim_stamps[prev_slot] == prev_t
+            for j in range(d):
+                lv = sim_xhat[j]
+                z_all[j] = 0.0
+                ze_all[j] = 0.0
+                dz_all[j] = 0.0
+                blag_all[j] = 0.0
+                if binary[j]:
+                    bsum = 0.0
+                    bcnt = 0
+                    for lag_b in range(4, 13):
+                        at = sim_t - lag_b
+                        if at >= 0:
+                            sl = at % 16
+                            if sim_stamps[sl] == at and np.isfinite(sim_ring[sl, j]):
+                                bsum += sim_ring[sl, j]
+                                bcnt += 1
+                    blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
+                elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
+                    u_j = (lv - first[j]) / scale[j]
+                    z_all[j] = np.arcsinh(u_j) / 3.0
+                    ze = u_j / 3.0
+                    if ze > eq_lin_cap:
+                        ze = eq_lin_cap
+                    elif ze < -eq_lin_cap:
+                        ze = -eq_lin_cap
+                    ze_all[j] = ze
+                    if has_prev and np.isfinite(sim_ring[prev_slot, j]):
+                        dz_all[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / scale[j])
+
+            for j in range(d):
+                next_xhat[j] = sim_xhat[j]
+                if binary[j] or hold_mask[j] or not np.isfinite(sim_xhat[j]):
+                    continue
+                if not (has_rate_arr[j] or has_eq_arr[j]):
+                    continue
+                sc_j = scale[j]
+                fi_j = first[j]
+                xh_j = sim_xhat[j]
+                phi_r[0] = 1.0
+                phi_e[0] = 1.0
+                for k in range(d):
+                    if k == j or not np.isfinite(sim_xhat[k]):
+                        phi_r[1 + k] = 0.0
+                        phi_r[1 + d + k] = 0.0
+                        phi_e[1 + k] = 0.0
+                        continue
+                    lv = sim_xhat[k]
+                    if binary[k]:
+                        phi_r[1 + k] = lv
+                        phi_r[1 + d + k] = blag_all[k]
+                        phi_e[1 + k] = 0.0
+                    else:
+                        if np.isfinite(first[k]) and scale[k] > 0.0:
+                            sc_k = scale[k]
+                            fi_k = first[k]
+                            if (
+                                abs(fi_k - fi_j) <= 10.0 * sc_j
+                                and sc_k <= 5.0 * sc_j
+                                and sc_j <= 5.0 * sc_k
+                            ):
+                                phi_r[1 + k] = np.arcsinh((lv - xh_j) / sc_j) / 3.0
+                            else:
+                                phi_r[1 + k] = z_all[k]
+                        else:
+                            phi_r[1 + k] = 0.0
+                        phi_r[1 + d + k] = dz_all[k]
+                        phi_e[1 + k] = ze_all[k]
+                phi_r[own_pos] = np.arcsinh((xh_j - fi_j) / sc_j) / 3.0
+
+                rate = 0.0
+                if has_rate_arr[j]:
+                    acc = 0.0
+                    for k in range(nf_r):
+                        wk = rate_weights[j, k]
+                        if k == own_pos and wk > -min_damp:
+                            wk = -min_damp
+                        acc += wk * phi_r[k]
+                    rate = acc * sc_j
+                    cap = rate_cap_n[j] * sc_j
+                    if rate > cap:
+                        rate = cap
+                    elif rate < -cap:
+                        rate = -cap
+
+                nx = xh_j + trust_arr[j] * rate
+                if has_eq_arr[j] and eq_pull_arr[j] > 0.0 and trust_arr[j] > 0.0:
+                    se = _dot(eq_weights[j], phi_e)
+                    if se > eq_lin_cap:
+                        se = eq_lin_cap
+                    elif se < -eq_lin_cap:
+                        se = -eq_lin_cap
+                    z_eq = fi_j + sc_j * (se * 3.0)
+                    if z_eq < lo_b[j]:
+                        z_eq = lo_b[j]
+                    elif z_eq > hi_b[j]:
+                        z_eq = hi_b[j]
+                    nx += (trust_arr[j] * eq_pull_arr[j]) * (z_eq - nx)
+                if nx < lo_b[j]:
+                    nx = lo_b[j]
+                elif nx > hi_b[j]:
+                    nx = hi_b[j]
+                next_xhat[j] = nx
+
+            for j in range(d):
+                sim_xhat[j] = next_xhat[j]
+            sl_w = sim_t % 16
+            for j in range(d):
+                sim_ring[sl_w, j] = sim_xhat[j]
+            sim_stamps[sl_w] = sim_t
+
+            if lag_ptr < n_lags and step_i == lags[lag_ptr]:
+                for j in range(d):
+                    if not binary[j] and np.isfinite(sim_xhat[j]):
+                        out[j, lag_ptr] = sim_xhat[j]
+                lag_ptr += 1
+
+    @njit(cache=True)
     def _pool(t, base_tuple, binary, ewma_fast, ewma_slow):
         history = base_tuple[0]
         stamps = base_tuple[2]
@@ -2426,6 +2766,37 @@ if njit is not None:  # all kernels below compile lazily on first call
             force_response,
         )
 
+    def fusion_rollout(
+        fusion: FusionState,
+        t_now: int,
+        binary: npt.NDArray[np.bool_],
+        last: npt.NDArray[np.float64],
+        first: npt.NDArray[np.float64],
+        scale: npt.NDArray[np.float64],
+        low: npt.NDArray[np.float64],
+        high: npt.NDArray[np.float64],
+        hold_mask: npt.NDArray[np.bool_],
+        hold_traj: npt.NDArray[np.float64],
+        lags: npt.NDArray[np.int64],
+        out: npt.NDArray[np.float64],
+    ) -> None:
+        from echo import fusion as fs
+
+        _fusion_rollout(
+            tuple(fs.state_arrays(fusion).values()),
+            t_now,
+            binary,
+            last,
+            first,
+            scale,
+            low,
+            high,
+            hold_mask,
+            hold_traj,
+            lags,
+            out,
+        )
+
 else:  # pragma: no cover - exercised only when numba is absent
 
     def _unavailable(*args, **kwargs):  # pragma: no cover
@@ -2434,3 +2805,4 @@ else:  # pragma: no cover - exercised only when numba is absent
     ensemble_step = _unavailable  # type: ignore[assignment]
     coupled_step = _unavailable  # type: ignore[assignment]
     issue_from = _unavailable  # type: ignore[assignment]
+    fusion_rollout = _unavailable  # type: ignore[assignment]

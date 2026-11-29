@@ -246,3 +246,34 @@ def test_coupled_error_backend_parity() -> None:
                 assert e_np.residual == pytest.approx(e_nb.residual, rel=1e-6, abs=1e-9)
                 assert e_np.z_score is not None and e_nb.z_score is not None
                 assert e_np.z_score == pytest.approx(e_nb.z_score, rel=1e-5, abs=1e-8)
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_coupled_real_predict_from_backend_parity() -> None:
+    """Real, mixed, and trajectory predict_from() rollouts match across backends."""
+    models = {bk: CoupledForecaster(6, backend=bk) for bk in ("numpy", "numba")}
+    for m in models.values():
+        m.register("room", "real")
+        m.register("outdoor", "real")
+        m.register("heat", "binary")
+    rng = np.random.default_rng(31)
+    room = 70.0
+    for t in range(260):
+        outdoor = 42.0 + 12.0 * np.sin(2.0 * np.pi * t / 180.0)
+        heat = int((t // 20) % 2)
+        room += 0.06 * heat + 0.004 * (outdoor - room) + float(rng.normal(0.0, 0.005))
+        obs = {"room": round(room, 3), "outdoor": round(outdoor, 2), "heat": float(heat)}
+        for m in models.values():
+            m.observe(t, obs)
+
+    holds: list[dict[str, float | list[float]]] = [
+        {"outdoor": 20.0},
+        {"outdoor": [40.0 - 0.1 * k for k in range(120)], "heat": 0.0},
+    ]
+    for hold in holds:
+        p_np = models["numpy"].predict_from(hold)["room"]
+        p_nb = models["numba"].predict_from(hold)["room"]
+        assert p_np is not None and p_nb is not None
+        for (ta, va), (tb, vb) in zip(p_np, p_nb, strict=True):
+            assert ta == tb
+            assert va == pytest.approx(vb, rel=1e-6, abs=1e-9)

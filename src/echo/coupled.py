@@ -1391,30 +1391,99 @@ class CoupledForecaster:
 
     def predict_from(
         self,
-        hold: dict[str, int | float],
+        hold: Mapping[str, int | float | Sequence[int | float]],
         response: bool = False,  # noqa: A002 - upstream parameter name
     ) -> dict[str, list[tuple[int, float]] | None]:
-        """Pure counterfactual.
+        """Pure counterfactual for any held real and/or binary channels.
 
-        Paths for every real channel if the binary inputs in ``hold`` (name ->
-        0/1) are held at those values from the next minute on; other inputs
-        keep their current value. Returns ``{name: [(minutes, value), ...]}``
-        with the current fused anchor at minute 0. Nothing is learned or copied.
-        With an empty hold this is the model's own forecast (inputs held where
-        they are). ``response=True`` forces the switch-response path even when
-        the hold does not move an input."""
+        Paths for every real channel if the channels in ``hold`` are held at
+        constant values (scalar) or step-by-step future trajectories (sequence,
+        holding its final element past the end) from the next tick on; other
+        inputs keep their current state. Returns
+        ``{name: [(steps, value), ...]}`` anchored at step 0. Nothing is
+        learned or mutated.
+
+        - Empty ``hold`` (with ``response=False``): returns the model's own
+          dynamic forecast.
+        - Pure binary scalar ``hold``: uses the fast switch-response head
+          (:mod:`echo.whatif`).
+        - Any real-channel hold (e.g. ``{"outdoor": 20.0, "uv": 0.0}``) or
+          time-varying schedule (e.g. an 8-hour weather forecast or multi-step
+          actuator plan): runs a pure multi-step rollout of ECHO's learned
+          cross-channel dynamics (:mod:`echo.fusion`)."""
         b = self.base
         if b.timestamp is None:
             raise ValueError("model has no state yet")
-        hold_vector = np.full(len(b.binary), np.nan)
-        for k, v in hold.items():
+        d = len(b.binary)
+        max_lag = int(wi.LAGS[-1])
+        hold_vector = np.full(d, np.nan)
+        hold_mask = np.zeros(d, dtype=bool)
+        hold_traj = np.full((max_lag, d), np.nan)
+        use_rollout = False
+        for k, raw_val in hold.items():
             if k not in b.registry:
                 raise KeyError(k)
             j = b.registry[k]
-            if not b.binary[j] or v not in (0, 1, 0.0, 1.0):
-                raise ValueError("hold values must be 0/1 on binary channels")
-            hold_vector[j] = float(v)
-        out = np.empty((len(b.binary), len(wi.LAGS)))
+            if isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes)):
+                if len(raw_val) == 0:
+                    raise ValueError("hold sequence must be non-empty")
+                use_rollout = True
+                hold_mask[j] = True
+                n_seq = len(raw_val)
+                for step_i in range(max_lag):
+                    elem = float(raw_val[step_i] if step_i < n_seq else raw_val[-1])
+                    if not np.isfinite(elem):
+                        raise ValueError("hold values must be finite")
+                    if b.binary[j] and elem not in (0.0, 1.0):
+                        raise ValueError("hold values must be 0/1 on binary channels")
+                    hold_traj[step_i, j] = elem
+            else:
+                v = float(raw_val)
+                if not np.isfinite(v):
+                    raise ValueError("hold values must be finite")
+                if b.binary[j]:
+                    if v not in (0.0, 1.0):
+                        raise ValueError("hold values must be 0/1 on binary channels")
+                    hold_vector[j] = v
+                else:
+                    use_rollout = True
+                hold_mask[j] = True
+                hold_traj[:, j] = v
+
+        out = np.empty((d, len(wi.LAGS)))
+        if use_rollout:
+            rollout_impl = (
+                _acceleration.fusion_rollout if self.backend == "numba" else fs.rollout_from
+            )
+            rollout_impl(
+                self.fusion,
+                b.count - 1,
+                b.binary,
+                b.state.last,
+                b.state.first,
+                b.state.scale,
+                b.state.low,
+                b.state.high,
+                hold_mask,
+                hold_traj,
+                wi.LAGS,
+                out,
+            )
+            paths: dict[str, list[tuple[int, float]] | None] = {}
+            for k, j in b.registry.items():
+                if b.binary[j] or (not np.isfinite(b.state.last[j]) and not hold_mask[j]):
+                    paths[k] = None
+                    continue
+                anchor = (
+                    self._fused_anchor(j)
+                    if np.isfinite(b.state.last[j])
+                    else float(hold_traj[0, j])
+                )
+                paths[k] = [(0, anchor)] + [
+                    (int(wi.LAGS[i]), float(out[j, i])) for i in range(len(wi.LAGS))
+                ]
+            return paths
+
         issue_impl = _acceleration.issue_from if self.backend == "numba" else issue_from
         issue_impl(
             b.state,
@@ -1427,7 +1496,7 @@ class CoupledForecaster:
             out,
             bool(response),
         )
-        paths: dict[str, list[tuple[int, float]] | None] = {}
+        paths = {}
         for k, j in b.registry.items():
             if not np.isfinite(b.state.last[j]) or b.binary[j]:
                 paths[k] = None
@@ -1441,7 +1510,7 @@ class CoupledForecaster:
 
     def time_to(
         self,
-        hold: dict[str, int | float],
+        hold: Mapping[str, int | float | Sequence[int | float]],
         name: str,
         level: float,
         direction: str = "below",

@@ -320,6 +320,71 @@ def test_error_residuals_uncertainty_silent_and_open_window_anomaly() -> None:
     assert en is not None and en.residual is not None and en.uncertainty > 0.0
 
 
+def test_predict_from_real_mixed_and_trajectory_counterfactuals() -> None:
+    """predict_from() and time_to() accept real channels (e.g. outdoor temp,
+    UV index), mixed real+binary holds, and step-by-step future trajectories
+    purely without mutating model state."""
+    m = CoupledForecaster(6)
+    m.register("room", "real")
+    m.register("outdoor", "real")
+    m.register("uv", "real")
+    m.register("heat", "binary")
+
+    rng = np.random.default_rng(19)
+    room = 70.0
+    for t in range(600):
+        outdoor = 40.0 + 18.0 * np.sin(2.0 * np.pi * t / 360.0)
+        uv = max(0.0, 8.0 * np.sin(2.0 * np.pi * (t - 60) / 360.0))
+        heat = 1 if room < 69.0 else (0 if room > 71.0 else int((t // 15) % 2))
+        room += 0.09 * heat + 0.004 * (outdoor - room) + 0.015 * uv + float(rng.normal(0.0, 0.005))
+        m.observe(
+            t,
+            {
+                "room": round(room, 3),
+                "outdoor": round(outdoor, 2),
+                "uv": round(uv, 2),
+                "heat": float(heat),
+            },
+        )
+
+    before_xhat = m.fusion.xhat.copy()
+    before_ring = m.fusion.ring.copy()
+    before_rw = m.fusion.rate_weights.copy()
+
+    # 1. Real-only scalar hold: cold outdoor (15F) cools room below warm outdoor (75F)
+    cold = m.predict_from({"outdoor": 15.0})["room"]
+    warm = m.predict_from({"outdoor": 75.0})["room"]
+    assert cold is not None and warm is not None
+    assert dict(cold)[120] < dict(warm)[120] - 0.5
+
+    # 2. Real-only scalar hold on UV index: clouds (uv=0) cooler than bright sun (uv=8)
+    cloudy = m.predict_from({"uv": 0.0})["room"]
+    sunny = m.predict_from({"uv": 8.0})["room"]
+    assert cloudy is not None and sunny is not None
+    assert dict(cloudy)[120] < dict(sunny)[120] - 0.2
+
+    # 3. Held channel itself reflects the counterfactual value in its returned path
+    held_out = m.predict_from({"outdoor": 15.0})["outdoor"]
+    assert held_out is not None and dict(held_out)[60] == pytest.approx(15.0)
+
+    # 4. Mixed real + binary + time-varying trajectory (cold front + heat off vs on)
+    cold_front = [45.0 - 0.1 * k for k in range(240)]
+    path_off = m.predict_from({"outdoor": cold_front, "uv": 0.0, "heat": 0})["room"]
+    path_on = m.predict_from({"outdoor": cold_front, "uv": 0.0, "heat": 1})["room"]
+    assert path_off is not None and path_on is not None
+    assert dict(path_off)[120] < dict(path_on)[120] - 0.5
+
+    # 5. time_to() works seamlessly with real + mixed counterfactuals
+    anchor = dict(path_off)[0]
+    eta_cool = m.time_to({"outdoor": 10.0, "uv": 0.0, "heat": 0}, "room", anchor - 1.0, "below")
+    assert math.isfinite(eta_cool) and eta_cool > 0.0
+
+    # 6. Purity: nothing inside fusion or base was mutated
+    assert np.array_equal(before_xhat, m.fusion.xhat, equal_nan=True)
+    assert np.array_equal(before_ring, m.fusion.ring, equal_nan=True)
+    assert np.array_equal(before_rw, m.fusion.rate_weights)
+
+
 def test_pool_context_follows_capacity() -> None:
     m = CoupledForecaster(5)
     assert m.extra.contexts.shape[1] == n_context(5)
@@ -344,7 +409,11 @@ def test_coupled_forecaster_predict_from_is_pure_and_time_to() -> None:
     assert np.array_equal(before[1], m.resp.weights)
     assert (m.base.timestamp, m.base.count) == before[2:]
     with pytest.raises(ValueError, match="0/1 on binary"):
-        m.predict_from({"x": 1})
+        m.predict_from({"u": 0.5})
+    with pytest.raises(ValueError, match="must be finite"):
+        m.predict_from({"x": float("nan")})
+    with pytest.raises(ValueError, match="non-empty"):
+        m.predict_from({"x": []})
     with pytest.raises(KeyError):
         m.predict_from({"nope": 1})
     with pytest.raises(KeyError):

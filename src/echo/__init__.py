@@ -47,7 +47,7 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 
-from echo.coupled import NPOOL, CoupledForecaster, CoupledState
+from echo.coupled import NPOOL, CoupledForecaster, CoupledState, ForecastError
 from echo.ensemble import ARMS, HORIZONS, EnsembleForecaster, EnsembleState
 from echo.fusion import FusionState
 from echo.whatif import LAGS, SLOPES, first_passage
@@ -59,6 +59,7 @@ __all__ = [
     "EchoForecaster",
     "CoupledForecaster",
     "CoupledState",
+    "ForecastError",
     "EnsembleForecaster",
     "EnsembleState",
     "FusionState",

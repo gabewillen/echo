@@ -161,6 +161,26 @@ _CHANNEL_AXIS: dict[str, int] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class ForecastError:
+    """Per-channel forecast residual and rolling normal uncertainty at a horizon.
+
+    - ``residual``: signed ``actual_now - forecast_issued_delta_t_ago`` (``None``
+      when the channel is silent on the latest tick or no forecast from
+      ``delta_t`` ago matured).
+    - ``uncertainty``: ECHO's online rolling MAE for this channel at ``delta_t``
+      (available even while the channel is silent; ``0.0`` when live at
+      ``delta_t == 0``).
+    - ``z_score``: ``residual / max(uncertainty, eps)`` — self-calibrated
+      anomaly score in multiples of the channel's normal error (``None`` when
+      ``residual`` is ``None``).
+    """
+
+    residual: float | None
+    uncertainty: float
+    z_score: float | None
+
+
 @dataclass(slots=True)
 class CoupledState:
     """Mutable, array-only state of the coupled correction layer.
@@ -1238,6 +1258,135 @@ class CoupledForecaster:
             else:
                 vals = np.concatenate((np.array([raw_last]), self.extra.current[a, :, j]))
             out[k] = float(np.interp(h, knots, vals))
+        return out
+
+    def error(self, delta_t: float, arm: str = "coupled") -> dict[str, ForecastError | None]:
+        """Per-channel forecast residual and rolling uncertainty at ``delta_t``.
+
+        Pure read-only query over ECHO's already-tracked forecast ring and
+        online MAE state (zero extra training or mutation). For each registered
+        channel:
+
+        - At ``delta_t == 0``: live channels report ``residual=0.0,
+          uncertainty=0.0``; silent real channels report ``residual=None`` with
+          ``uncertainty`` set to ECHO's live cross-channel shadow-blackout MAE
+          (when warmed up).
+        - At ``delta_t > 0``: ``residual`` is ``actual_now - forecast_then``
+          from ``round(delta_t)`` steps ago (``None`` if silent now or the
+          origin is unavailable/stale), ``uncertainty`` is ECHO's online
+          rolling MAE interpolated to ``delta_t``, and ``z_score`` is
+          ``residual / max(uncertainty, eps)``.
+
+        Cold channels without matured error statistics yet map to ``None``."""
+        h = float(delta_t)
+        b = self.base
+        if not np.isfinite(h) or h < 0 or h > max(b.horizons):
+            raise ValueError("unsupported horizon")
+        if arm not in ("base", "coupled"):
+            raise KeyError(f"unsupported arm {arm!r}; expected base or coupled")
+        s = b.state
+        e = self.extra
+        hs = b.horizons
+        t_now = b.count - 1
+        out: dict[str, ForecastError | None] = {}
+
+        if t_now < 0:
+            for k in b.registry:
+                out[k] = None
+            return out
+
+        def _horizon_mae(hi: int, j: int) -> float | None:
+            if arm == "base":
+                if int(e.counts[hi, j]) > 0:
+                    return float(e.risk[hi, j, 0])
+                if int(s.risk_count[hi, j]) > 0:
+                    return float(np.min(s.risk[hi, j]))
+                return None
+            if self.gate_alpha > 0.0 and int(e.gate_count[hi, j]) > 0:
+                return float(e.gate_mae[hi, j, 4])
+            if int(e.counts[hi, j]) > 0:
+                r0 = float(e.risk[hi, j, 0])
+                r1 = float(e.risk[hi, j, 1])
+                temp = max(0.1 * r0, 0.001 * float(s.scale[j]), 1e-9)
+                v = max(-30.0, min(30.0, (r0 - r1) / temp))
+                blend = 1.0 / (1.0 + float(np.exp(-v)))
+                return (1.0 - blend) * r0 + blend * r1
+            return None
+
+        ring_span = len(e.stamps)
+        base_span = len(s.stamps)
+        # Bracket horizon indices for interpolation
+        hi_idx = 0
+        while hi_idx < len(hs) - 1 and h > float(hs[hi_idx]):
+            hi_idx += 1
+        step_h = int(round(h))
+        origin = t_now - step_h
+        ring = origin % ring_span
+        origin_valid = origin >= 0 and int(e.stamps[ring]) == origin
+        max_stale = max(float(step_h), 180.0)
+
+        for k, j in b.registry.items():
+            if not np.isfinite(s.last[j]):
+                out[k] = None
+                continue
+            is_fresh = int(s.last_time[j]) == t_now
+            if h == 0.0:
+                if is_fresh:
+                    out[k] = ForecastError(residual=0.0, uncertainty=0.0, z_score=0.0)
+                elif b.binary[j]:
+                    out[k] = ForecastError(residual=None, uncertainty=0.0, z_score=None)
+                elif int(self.fusion.shadow_count[j]) > 0 and np.isfinite(
+                    self.fusion.shadow_err[j]
+                ):
+                    out[k] = ForecastError(
+                        residual=None,
+                        uncertainty=float(self.fusion.shadow_err[j]),
+                        z_score=None,
+                    )
+                else:
+                    out[k] = None
+                continue
+
+            # Interpolate rolling MAE uncertainty to horizon h
+            if h <= float(hs[0]):
+                u_hi = _horizon_mae(0, j)
+                if u_hi is None:
+                    out[k] = None
+                    continue
+                frac = h / float(hs[0])
+                uncertainty = frac * u_hi
+                lo_h_idx = -1
+            else:
+                u_lo = _horizon_mae(hi_idx - 1, j)
+                u_hi = _horizon_mae(hi_idx, j)
+                if u_lo is None or u_hi is None:
+                    out[k] = None
+                    continue
+                k_lo = float(hs[hi_idx - 1])
+                k_hi = float(hs[hi_idx])
+                frac = (h - k_lo) / (k_hi - k_lo)
+                uncertainty = u_lo + frac * (u_hi - u_lo)
+                lo_h_idx = hi_idx - 1
+
+            # Compute latest signed residual if fresh and origin forecast is available
+            residual: float | None = None
+            z_score: float | None = None
+            if is_fresh and origin_valid:
+                orig_age = float(s.ages[origin % base_span, j])
+                if np.isfinite(orig_age) and orig_age <= max_stale:
+                    pred_ring = e.bases if arm == "base" else e.blended_ring
+                    v_lo = (
+                        float(e.anchor_ring[ring, j])
+                        if lo_h_idx < 0
+                        else float(pred_ring[ring, lo_h_idx, j])
+                    )
+                    v_hi = float(pred_ring[ring, hi_idx, j])
+                    if np.isfinite(v_lo) and np.isfinite(v_hi):
+                        y_hat = v_lo + frac * (v_hi - v_lo)
+                        residual = float(s.last[j]) - y_hat
+                        denom = max(uncertainty, 1e-6 * float(s.scale[j]), 1e-9)
+                        z_score = residual / denom
+            out[k] = ForecastError(residual=residual, uncertainty=uncertainty, z_score=z_score)
         return out
 
     def predict_from(

@@ -224,3 +224,25 @@ def test_coupled_outage_and_recovery_backend_parity() -> None:
             val_np, val_nb = out_np[ch], out_nb[ch]
             assert val_np is not None and val_nb is not None
             assert val_np == pytest.approx(val_nb, rel=1e-6, abs=1e-9)
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_coupled_error_backend_parity() -> None:
+    """model.error(delta_t) matches across numpy and numba backends."""
+    models = {
+        bk: _train_coupled(budget=1.0, gate_alpha=0.1, backend=bk, minutes=200)
+        for bk in ("numpy", "numba")
+    }
+    for arm in ("base", "coupled"):
+        for dt in (0, 15, 20, 120):
+            e_np = models["numpy"].error(dt, arm)["x"]
+            e_nb = models["numba"].error(dt, arm)["x"]
+            assert e_np is not None and e_nb is not None
+            assert e_np.uncertainty == pytest.approx(e_nb.uncertainty, rel=1e-6, abs=1e-9)
+            if e_np.residual is None or e_nb.residual is None:
+                assert e_np.residual is None and e_nb.residual is None
+                assert e_np.z_score is None and e_nb.z_score is None
+            else:
+                assert e_np.residual == pytest.approx(e_nb.residual, rel=1e-6, abs=1e-9)
+                assert e_np.z_score is not None and e_nb.z_score is not None
+                assert e_np.z_score == pytest.approx(e_nb.z_score, rel=1e-5, abs=1e-8)

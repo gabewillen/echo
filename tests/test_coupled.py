@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from echo import CoupledForecaster, EnsembleForecaster
+from echo import CoupledForecaster, EnsembleForecaster, ForecastError
 from echo.coupled import NPOOL, admit, allocate_state, n_context
 from echo.whatif import INPUT_OFFSET, LAGS, NS
 
@@ -243,6 +243,81 @@ def test_coupled_multiscale_ewma_retire_checkpoint_and_parity(tmp_path: Path) ->
     assert np.isnan(m_np.extra.ewma_fast[jb])
     assert np.isnan(m_np.extra.ewma_slow[jb])
     assert np.isfinite(m_np.extra.ewma_fast[m_np.registry["a"]])
+
+
+def test_error_residuals_uncertainty_silent_and_open_window_anomaly() -> None:
+    """model.error(delta_t) returns signed residuals, rolling normal MAE, and
+    self-calibrated z-scores purely from tracked state, handles silent sensors
+    honestly, and flags abnormal cooling (open-window style) cleanly."""
+    m = CoupledForecaster(4)
+    m.register("room", "real")
+    m.register("outdoor", "real")
+    m.register("heat", "binary")
+
+    # Cold / empty state
+    assert m.error(20)["room"] is None
+    with pytest.raises(ValueError, match="unsupported horizon"):
+        m.error(-1)
+    with pytest.raises(ValueError, match="unsupported horizon"):
+        m.error(9999)
+    with pytest.raises(KeyError, match="unsupported arm"):
+        m.error(20, "made_up")
+
+    rng = np.random.default_rng(7)
+    room = 70.0
+    for t in range(300):
+        outdoor = 35.0 + 3.0 * np.sin(2.0 * np.pi * t / 1440.0)
+        heat = 1 if room < 69.8 else (0 if room > 70.2 else int(t % 20 < 4))
+        room += (0.08 if heat else -0.02) + rng.normal(0.0, 0.01)
+        m.observe(t, {"room": round(room, 3), "outdoor": round(outdoor, 2), "heat": float(heat)})
+
+    # Purity check: error() does not mutate state
+    before_last = m.base.state.last.copy()
+    before_risk = m.extra.risk.copy()
+    e0 = m.error(0)["room"]
+    e15 = m.error(15)["room"]
+    e20 = m.error(20)["room"]
+    e20_base = m.error(20, arm="base")["room"]
+    assert np.array_equal(before_last, m.base.state.last, equal_nan=True)
+    assert np.array_equal(before_risk, m.extra.risk)
+
+    assert e0 == ForecastError(residual=0.0, uncertainty=0.0, z_score=0.0)
+    assert e15 is not None and e15.residual is not None and e15.z_score is not None
+    assert e20 is not None and e20.residual is not None and e20.z_score is not None
+    assert e20_base is not None and e20_base.residual is not None and e20_base.uncertainty > 0.0
+    assert e20.uncertainty > 0.0 and e15.uncertainty > 0.0
+    assert abs(e20.z_score) < 5.0  # normal behavior stays well-calibrated
+
+    # Exact residual identity at an exact horizon knot (delta_t=20):
+    origin_ring = (m.base.count - 1 - 20) % len(m.extra.stamps)
+    expected_res = float(m.base.state.last[0]) - float(m.extra.blended_ring[origin_ring, 1, 0])
+    assert e20.residual == pytest.approx(expected_res, abs=1e-12)
+
+    # Silent sensor: residual & z_score become None, while uncertainty remains available
+    m.observe(300, {"outdoor": 35.0, "heat": 0.0})
+    e_sil_20 = m.error(20)["room"]
+    assert e_sil_20 is not None
+    assert e_sil_20.residual is None and e_sil_20.z_score is None and e_sil_20.uncertainty > 0.0
+    e_sil_0 = m.error(0)["room"]
+    assert e_sil_0 is not None
+    assert e_sil_0.residual is None and e_sil_0.z_score is None and e_sil_0.uncertainty > 0.0
+
+    # Open-window anomaly: sudden abnormal cooling (-0.25/min for 15 ticks)
+    for k in range(15):
+        room -= 0.25
+        m.observe(301 + k, {"room": round(room, 3), "outdoor": 35.0, "heat": 1.0})
+    e_win = m.error(20)["room"]
+    assert e_win is not None and e_win.residual is not None and e_win.z_score is not None
+    assert e_win.residual < -2.0
+    assert e_win.z_score < -4.0
+
+    # Also works cleanly when gate_alpha=0.0 (fallback to risk-weighted uncertainty)
+    m_nogate = CoupledForecaster(4, gate_alpha=0.0)
+    m_nogate.register("x", "real")
+    for t in range(80):
+        m_nogate.observe(t, {"x": 70.0 + 0.05 * np.sin(t / 10.0)})
+    en = m_nogate.error(20)["x"]
+    assert en is not None and en.residual is not None and en.uncertainty > 0.0
 
 
 def test_pool_context_follows_capacity() -> None:

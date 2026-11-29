@@ -515,11 +515,12 @@ def test_retire_isolates_generations_and_cross_columns() -> None:
 
 
 def test_default_model_omits_whatif_for_compact_ram_and_checkpoints(tmp_path: Path) -> None:
-    """Default CoupledForecaster runs all counterfactuals on echo.fusion without
-    allocating the O(d^3) legacy whatif precision tensor."""
+    """Default CoupledForecaster runs all counterfactuals on echo.fusion and
+    shares per-horizon coupled precision (H, F, F) for compact RAM."""
     m = CoupledForecaster(32)
     assert m.resp is None
-    assert m.state_bytes < 30 * 1024 * 1024  # ~26.4 MiB (was 82.7 MiB with whatif)
+    assert m.extra.precision.shape == (6, n_context(32), n_context(32))
+    assert m.state_bytes < 18 * 1024 * 1024  # ~15.9 MiB (was 82.7 MiB originally)
     m.register("room", "real")
     m.register("heat", "binary")
     for t in range(30):
@@ -579,7 +580,8 @@ def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path: Path) -> None:
         elif name in ("e_context", "e_W"):
             v = v[..., :old_f]
         elif name == "e_P":
-            v = v[..., :old_f, :old_f]
+            # Legacy coupled4g checkpoints stored per-channel 4D (H, d, old_f, old_f) precision
+            v = np.broadcast_to(v[:, None, :old_f, :old_f], (v.shape[0], d, old_f, old_f)).copy()
         elif name == "r_W":
             v = np.zeros((d, len(LAGS), old_wi_f))
         elif name == "r_P":

@@ -2411,6 +2411,13 @@ if njit is not None:  # all kernels below compile lazily on first call
             if origin < 0 or stamps[ring] != origin:
                 continue
             max_stale = max(float(hs[h]), 180.0)
+            x_ctx = contexts[ring]
+            f_ctx = x_ctx.shape[0]
+            px = np.zeros(f_ctx)
+            has_proj = False
+            den = 1.0
+            forget_sum = 0.0
+            n_upd = 0
             for j in range(raw.shape[0]):
                 base_value = bases[ring, h, j]
                 bound = bounds[ring, j]
@@ -2464,14 +2471,55 @@ if njit is not None:  # all kernels below compile lazily on first call
                     risk[h, j, 1] += alpha * (v1 - risk[h, j, 1])
                 counts[h, j] += 1
                 clock[h, j] = t
-                _update(
-                    weights[h, j],
-                    precision[h, j],
-                    contexts[ring],
-                    (y - base_value) / bound,
-                    forget_half_j,
-                )
+                if not has_proj:
+                    px = _matvec(precision[h], x_ctx)
+                    den = 1.0
+                    for a in range(f_ctx):
+                        xa = x_ctx[a]
+                        if xa != 0.0:
+                            den += xa * px[a]
+                    if den < 1e-12:
+                        den = 1e-12
+                    has_proj = True
+                w = weights[h, j]
+                err = (y - base_value) / bound - _dot(w, x_ctx)
+                if err > 1.0:
+                    err = 1.0
+                elif err < -1.0:
+                    err = -1.0
+                step_scale = err / den
+                level = 0.0
+                for a in range(f_ctx):
+                    wa = w[a] + px[a] * step_scale
+                    w[a] = wa
+                    level += -wa if wa < 0.0 else wa
+                if level > 6.0:
+                    inv_l = 6.0 / level
+                    for a in range(f_ctx):
+                        w[a] *= inv_l
+                forget_sum += forget_half_j
+                n_upd += 1
                 labels[h, j] += 1
+            if n_upd > 0:
+                forget_h = forget_sum / n_upd
+                Ph = precision[h]
+                for a in range(f_ctx):
+                    pa = px[a]
+                    if pa == 0.0:
+                        if forget_h != 1.0:
+                            for b in range(f_ctx):
+                                Ph[a, b] = Ph[a, b] / forget_h
+                    else:
+                        for b in range(f_ctx):
+                            Ph[a, b] = (Ph[a, b] - pa * px[b] / den) / forget_h
+                _diag_cap(Ph)
+                for a in range(f_ctx):
+                    for b in range(f_ctx):
+                        v = Ph[a, b]
+                        if v > _PRECISION_CAP:
+                            Ph[a, b] = _PRECISION_CAP
+                        elif v < -_PRECISION_CAP:
+                            Ph[a, b] = -_PRECISION_CAP
         _ensemble_fused(
             base_tuple,
             safe,

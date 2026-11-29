@@ -168,14 +168,14 @@ Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d
 
 | Capacity `d` | Backend | `observe()` p50 | `observe()` p95 | Throughput | `predict(0)` | `predict_from()` | Held RAM | `.npz` Checkpoint |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | **numba** | **0.293 ms** | 0.340 ms | **3,417 step/s** | 29 µs | 286 µs | **4.2 MB** | 449 KB |
-| 16 | **numba** | **0.684 ms** | 0.739 ms | **1,461 step/s** | 55 µs | 1.04 ms | **9.5 MB** | 944 KB |
-| 32 | **numba** | **2.338 ms** | 2.710 ms | **428 step/s** | 108 µs | 3.76 ms | **26.4 MB** | 5.48 MB |
-| 64 | **numba** | **14.054 ms** | 20.695 ms | **71 step/s** | 238 µs | 18.4 ms | **104.7 MB** | 36.2 MB |
-| 8 | numpy | 18.287 ms | 29.436 ms | 55 step/s | 44 µs | 21.1 ms | **4.2 MB** | 449 KB |
-| 16 | numpy | 37.493 ms | 53.568 ms | 27 step/s | 66 µs | 28.0 ms | **9.5 MB** | 944 KB |
-| 32 | numpy | 85.954 ms | 108.345 ms | 12 step/s | 120 µs | 45.0 ms | **26.4 MB** | 5.48 MB |
-| 64 | numpy | 152.703 ms | 175.635 ms | 7 step/s | 186 µs | 69.5 ms | **104.7 MB** | 26.9 MB |
+| 8 | **numba** | **0.187 ms** | 0.202 ms | **5,343 step/s** | 23 µs | 225 µs | **3.8 MB** | 427 KB |
+| 16 | **numba** | **0.367 ms** | 0.392 ms | **2,727 step/s** | 40 µs | 773 µs | **7.5 MB** | 883 KB |
+| 32 | **numba** | **0.814 ms** | 0.874 ms | **1,229 step/s** | 79 µs | 2.88 ms | **15.9 MB** | 2.17 MB |
+| 64 | **numba** | **2.387 ms** | 2.734 ms | **419 step/s** | 162 µs | 11.4 ms | **39.8 MB** | 8.34 MB |
+| 8 | numpy | 13.040 ms | 13.367 ms | 77 step/s | 28 µs | 16.1 ms | **3.8 MB** | 427 KB |
+| 16 | numpy | 26.820 ms | 27.632 ms | 37 step/s | 51 µs | 21.7 ms | **7.5 MB** | 883 KB |
+| 32 | numpy | 56.696 ms | 59.057 ms | 18 step/s | 90 µs | 34.2 ms | **15.9 MB** | 2.17 MB |
+| 64 | numpy | 113.888 ms | 145.533 ms | 9 step/s | 166 µs | 63.3 ms | **39.8 MB** | 6.76 MB |
 
 ---
 
@@ -184,7 +184,7 @@ Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d
 1. **Confirmation Lag on Uncorroborated Step-Regime Transitions:** ECHO's admission gate (`admit()`) blocks isolated or simultaneous 1-tick `100σ` spikes and stuck `1e6` sentinels (`14.5×` better than unprotected RLS under 272 spikes), and re-anchors in **1–2 ticks** when live peer sensors or binary actuators corroborate a physical shift (or **5 consecutive coherent ticks** when a single sensor shifts uncorroborated).
 2. **Unobserved External Drivers:** When a dead sensor is governed primarily by an unmeasured external variable (e.g. `ETTm1` transformer oil temperature driven by ambient weather missing from the dataset), no cross-channel regressor can recover the missing driver; ECHO's online shadow-blackout predictability gate detects the low cross-channel skill and shrinks safely toward persistence (`-1.8%` vs. Frozen, compared to `-43%` / `-56%` for Batch Ridge / Online RLS).
 3. **Noisy Moderate-Skill Static Gas Arrays (`UCI AirQ NOx`):** While ECHO's dynamic unactuated equilibrium blending matches offline `Batch Ridge` on high-skill arrays (`Jena Temp/RH`, `ETTm1 HUFL`, `HF Wind Gen A`) and cuts `UCI AirQ Benzene` MAE to `1.08 ug (+82.1%)`, on noisier moderate-skill gas correlations (`UCI AirQ NOx`) a dedicated static `Online RLS` regressor still edges ECHO (`85.9` vs. `129.6 ppb`).
-4. **Channel Capacity Scaling (`O(d³)` memory & compute):** Because coupled precision tensors scale as `O(d³)` (`4.2 MB` at `d=8`, `26.4 MB` at `d=32`, `104.7 MB` at `d=64`), ECHO is designed for appliance/edge telemetry systems with `d ≤ 64` channels, not thousands of channels.
+4. **Channel Capacity Scaling (`O(d³)` fusion precision):** While coupled precision is shared per horizon (`O(d²)`) and held RAM is compact (`3.8 MB` at `d=8`, `15.9 MB` at `d=32`, `39.8 MB` at `d=64`), per-channel fusion precision still scales as `O(d³)`, so ECHO is designed for edge/zone telemetry systems with `d ≤ 128` channels, not thousands of channels.
 5. **Uniform Integer-Step Clock:** `observe(t, ...)` requires strictly consecutive integer ticks; irregular event timestamps must be bucketed or resampled onto a uniform grid first.
 
 ---

@@ -40,7 +40,7 @@ from numpy.lib.npyio import NpzFile
 from echo import _fast as _acceleration
 from echo import fusion as fs
 from echo import whatif as wi
-from echo._numeric import dot, rls_step
+from echo._numeric import dot, rls_project, rls_step, rls_update_precision
 from echo.ensemble import (
     HORIZONS,
     EnsembleForecaster,
@@ -136,7 +136,6 @@ _CHANNEL_AXIS: dict[str, int] = {
     "bounds": 1,
     "issued": 2,
     "weights": 1,
-    "precision": 1,
     "risk": 1,
     "counts": 1,
     "clock": 1,
@@ -199,7 +198,7 @@ class CoupledState:
     bounds: FloatArray  # (B, d) per-channel coupled correction budget
     issued: FloatArray  # (B, H, d) coupled predictions, ring by minute
     weights: FloatArray  # (H, d, F) coupled ridge heads
-    precision: FloatArray  # (H, d, F, F) their RLS precision (init 1.0)
+    precision: FloatArray  # (H, F, F) shared per-horizon RLS precision (init _CPL_PREC_INIT)
     risk: FloatArray  # (H, d, 2) EWMA [base loss, coupled loss]
     counts: IntArray  # (H, d) int64 matured labels
     clock: FloatArray  # (H, d) minute of the last matured label
@@ -227,10 +226,9 @@ def allocate_state(d: int, H: int, B: int) -> CoupledState:
     """Allocate a fresh coupled state for ``d`` channels, ``H`` horizons and a
     ``B``-minute issued-prediction ring."""
     F = n_context(d)
-    precision = np.zeros((H, d, F, F))
+    precision = np.zeros((H, F, F))
     for h in range(H):
-        for j in range(d):
-            np.fill_diagonal(precision[h, j], _CPL_PREC_INIT)
+        np.fill_diagonal(precision[h], _CPL_PREC_INIT)
     return CoupledState(
         buffer=np.full((d, 7), np.nan),
         raw_count=np.zeros(d, dtype=np.int64),
@@ -910,6 +908,11 @@ def step(
         if origin < 0 or state.stamps[ring] != origin:
             continue
         max_stale = max(float(hs[h]), 180.0)
+        x_ctx = state.contexts[ring]
+        projection: FloatArray | None = None
+        den = 1.0
+        forget_sum = 0.0
+        n_upd = 0
         for j in range(len(raw)):
             base_value = state.bases[ring, h, j]
             bound = state.bounds[ring, j]
@@ -949,14 +952,17 @@ def step(
                 state.risk[h, j] += alpha * (sample - state.risk[h, j])
             state.counts[h, j] += 1
             state.clock[h, j] = t
-            update(
-                state.weights[h, j],
-                state.precision[h, j],
-                state.contexts[ring],
-                (y - base_value) / bound,
-                forget_half_j,
-            )
+            if projection is None:
+                projection, den = rls_project(state.precision[h], x_ctx)
+            error = (y - base_value) / bound - dot(state.weights[h, j], x_ctx)
+            error = max(-1.0, min(1.0, error))
+            state.weights[h, j] += projection * (error / den)
+            _shrink_weights(state.weights[h, j])
+            forget_sum += forget_half_j
+            n_upd += 1
             state.labels[h, j] += 1
+        if n_upd > 0 and projection is not None:
+            rls_update_precision(state.precision[h], projection, den, forget_sum / n_upd)
     ensemble_step(
         safe,
         t,
@@ -1557,9 +1563,9 @@ class CoupledForecaster:
         # Clear retired channel's feature columns in every other channel's coupled head
         for col in (NPOOL + j, NPOOL + d + j):
             self.extra.weights[:, :, col] = 0.0
-            self.extra.precision[:, :, col, :] = 0.0
-            self.extra.precision[:, :, :, col] = 0.0
-            self.extra.precision[:, :, col, col] = _CPL_PREC_INIT
+            self.extra.precision[:, col, :] = 0.0
+            self.extra.precision[:, :, col] = 0.0
+            self.extra.precision[:, col, col] = _CPL_PREC_INIT
         self.extra.stamps[:] = -1
         # Clear retired channel in optional legacy whatif head if allocated
         if self.resp is not None:
@@ -1757,6 +1763,9 @@ def _rebuild_coupled_group(
             rebuilt[name] = ref.copy()
             continue
         a = np.asarray(z[key]).copy()
+        if name == "precision" and a.ndim == 4 and a.shape[0] == ref.shape[0] and a.shape[1] == d:
+            # Migrate per-channel (H, d, F, F) precision to shared (H, F, F)
+            a = np.mean(a, axis=1)
         if legacy and name in ("contexts", "weights", "precision") and a.shape != ref.shape:
             # Trim pre-capacity-following 54-wide lab checkpoints, then embed into NPOOL+2*d
             src_f = a.shape[-1]

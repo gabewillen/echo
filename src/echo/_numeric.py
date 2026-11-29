@@ -40,13 +40,13 @@ def dot(weights: FloatingArray, features: FloatingArray) -> float:
     return total
 
 
-def matvec_rows(precision: FloatingArray, features: FloatingArray) -> FloatingArray:
+def matvec_rows(precision: FloatingArray, features: FloatingArray) -> npt.NDArray[np.float64]:
     """``P @ x`` with each row accumulating over ``x`` in ascending order,
     matching the reference kernels' ``px[a] += P[a, b] * x[b]`` loops.
 
     Implemented as ascending column accumulation, skipping exact-zero features
     (bit-identical to adding 0.0) without a python double loop over F^2."""
-    projection = np.zeros(len(features))
+    projection: npt.NDArray[np.float64] = np.zeros(len(features), dtype=np.float64)
     for b in range(len(features)):
         fb = features[b]
         if fb != 0.0:
@@ -68,6 +68,32 @@ def shrink_precision_diagonal(precision: FloatingArray, cap: float = 1000.0) -> 
         precision[:, i] *= ratio
 
 
+def rls_project(
+    precision: FloatingArray,
+    features: FloatingArray,
+) -> tuple[npt.NDArray[np.float64], float]:
+    """Compute shared RLS projection ``P @ x`` and denominator ``1 + x . (P x)``."""
+    projection = matvec_rows(precision, features)
+    den = 1.0
+    for i in range(len(features)):
+        fi = features[i]
+        if fi != 0.0:
+            den += fi * projection[i]
+    return projection, max(den, 1e-12)
+
+
+def rls_update_precision(
+    precision: FloatingArray,
+    projection: FloatingArray,
+    den: float,
+    forget: float,
+) -> None:
+    """Apply one bounded rank-1 RLS precision downdate + forgetting step in place."""
+    precision[...] = (precision - np.outer(projection, projection) / den) / forget
+    shrink_precision_diagonal(precision)
+    np.clip(precision, -_PRECISION_CAP, _PRECISION_CAP, out=precision)
+
+
 def rls_step(
     weights: FloatingArray,
     precision: FloatingArray,
@@ -87,17 +113,9 @@ def rls_step(
     off-diagonal entries from running away when the denominator lands on its
     floor. The clip is a no-op in normal operation.
     """
-    projection: FloatingArray = matvec_rows(precision, features)
-    den = 1.0
-    for i in range(len(features)):
-        fi = features[i]
-        if fi != 0.0:
-            den += fi * projection[i]
-    den = max(den, 1e-12)
+    projection, den = rls_project(precision, features)
     error = target - dot(weights, features)
     if error_clip is not None:
         error = max(-error_clip, min(error_clip, error))
     weights += projection * (error / den)
-    precision[...] = (precision - np.outer(projection, projection) / den) / forget
-    shrink_precision_diagonal(precision)
-    np.clip(precision, -_PRECISION_CAP, _PRECISION_CAP, out=precision)
+    rls_update_precision(precision, projection, den, forget)

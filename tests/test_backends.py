@@ -122,7 +122,9 @@ def test_coupled_adjust_labels_backend_parity() -> None:
         bk: _train_coupled(budget=1.0, gate_alpha=0.1, adjust_labels=True, backend=bk, minutes=700)
         for bk in ("numpy", "numba")
     }
-    assert int(models["numpy"].resp.counts[0, 1]) >= 50
+    resp_np = models["numpy"].resp
+    assert resp_np is not None
+    assert int(resp_np.counts[0, 1]) >= 50
     for dt in (10, 40, 240):
         out_np = models["numpy"].predict(dt, "coupled")
         out_nb = models["numba"].predict(dt, "coupled")

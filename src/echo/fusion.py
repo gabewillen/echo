@@ -765,7 +765,6 @@ def rollout_from(
     d = len(binary)
     nf_r = 2 * d + 2
     own_pos = nf_r - 1
-    nf_e = d + 1
     max_lag = int(lags[-1])
 
     sim_xhat = np.empty(d, dtype=np.float64)
@@ -892,128 +891,117 @@ def rollout_from(
             trust = sh_trust if sh_trust > eq_trust else eq_trust
         trust_arr[j] = trust
 
-    z_all = np.zeros(d, dtype=np.float64)
-    ze_all = np.zeros(d, dtype=np.float64)
-    dz_all = np.zeros(d, dtype=np.float64)
+    # Precompute static masks and zero-diagonal weight views for vectorized rollout
+    any_hold = bool(np.any(hold_mask))
+    real_valid = (~binary) & np.isfinite(first) & (scale > 0.0)
+    safe_scale = np.where(real_valid, scale, 1.0)
+    safe_first = np.where(real_valid, first, 0.0)
+    active = (~binary) & (~hold_mask) & np.isfinite(sim_xhat) & (has_rate_arr | has_eq_arr)
+    do_rate = active & has_rate_arr
+    eq_step_pull = trust_arr * eq_pull_arr
+    do_eq = active & has_eq_arr & (eq_step_pull > 0.0)
+    rate_cap_phys = rate_cap_n * safe_scale
+
+    off_diag = ~np.eye(d, dtype=bool)
+    pair_compat = (
+        off_diag
+        & real_valid[:, None]
+        & real_valid[None, :]
+        & (np.abs(safe_first[None, :] - safe_first[:, None]) <= 10.0 * safe_scale[:, None])
+        & (safe_scale[None, :] <= 5.0 * safe_scale[:, None])
+        & (safe_scale[:, None] <= 5.0 * safe_scale[None, :])
+    )
+    has_any_pair = bool(np.any(pair_compat))
+
+    rw_0 = s.rate_weights[:, 0]
+    rw_1 = s.rate_weights[:, 1 : 1 + d].copy()
+    rw_2 = s.rate_weights[:, 1 + d : 1 + 2 * d].copy()
+    np.fill_diagonal(rw_1, 0.0)
+    np.fill_diagonal(rw_2, 0.0)
+    rw_own = np.minimum(s.rate_weights[:, own_pos], -_MIN_DAMP)
+
+    eq_w_0 = s.eq_weights[:, 0]
+    eq_w_feat = s.eq_weights[:, 1:].copy()
+    np.fill_diagonal(eq_w_feat, 0.0)
+    bin_idx = np.flatnonzero(binary)
+    has_bin = len(bin_idx) > 0
+    zero_d = np.zeros(d, dtype=np.float64)
     blag_all = np.zeros(d, dtype=np.float64)
-    phi_r = np.zeros(nf_r, dtype=np.float64)
-    phi_e = np.zeros(nf_e, dtype=np.float64)
-    next_xhat = np.empty(d, dtype=np.float64)
 
     lag_ptr = 0
     n_lags = len(lags)
     for step_i in range(1, max_lag + 1):
         sim_t = t_now + step_i
-        for j in range(d):
-            if hold_mask[j]:
-                sim_xhat[j] = hold_traj[step_i - 1, j]
+        if any_hold:
+            sim_xhat[hold_mask] = hold_traj[step_i - 1, hold_mask]
 
-        prev_t = sim_t - _VEL_LAG
-        prev_slot = prev_t % _RING_SPAN
-        has_prev = prev_t >= 0 and int(sim_stamps[prev_slot]) == prev_t
-        for j in range(d):
-            lv = float(sim_xhat[j])
-            z_all[j] = 0.0
-            ze_all[j] = 0.0
-            dz_all[j] = 0.0
-            blag_all[j] = 0.0
-            if binary[j]:
-                bsum = 0.0
-                bcnt = 0
-                for lag_b in range(_BIN_LAG_LO, _BIN_LAG_HI + 1):
-                    at = sim_t - lag_b
-                    if at >= 0:
-                        sl = at % _RING_SPAN
-                        if int(sim_stamps[sl]) == at and np.isfinite(sim_ring[sl, j]):
-                            bsum += float(sim_ring[sl, j])
-                            bcnt += 1
-                blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
-            elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
-                u_j = (lv - float(first[j])) / float(scale[j])
-                z_all[j] = math.asinh(u_j) / 3.0
-                ze = u_j / 3.0
-                ze_all[j] = max(-_EQ_LIN_CAP, min(_EQ_LIN_CAP, ze))
-                if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                    dz_all[j] = math.asinh((lv - float(sim_ring[prev_slot, j])) / float(scale[j]))
+        if np.any(active):
+            finite_x = np.isfinite(sim_xhat)
+            x_clean = np.where(finite_x, sim_xhat, 0.0)
+            valid_rv = real_valid & finite_x
+            u = np.where(valid_rv, (x_clean - safe_first) / safe_scale, 0.0)
+            z_all = np.where(valid_rv, np.arcsinh(u) / 3.0, 0.0)
+            ze_all = np.where(valid_rv, np.clip(u / 3.0, -_EQ_LIN_CAP, _EQ_LIN_CAP), 0.0)
 
-        for j in range(d):
-            next_xhat[j] = sim_xhat[j]
-            if binary[j] or hold_mask[j] or not np.isfinite(sim_xhat[j]):
-                continue
-            if not (has_rate_arr[j] or has_eq_arr[j]):
-                continue
-            sc_j = float(scale[j])
-            fi_j = float(first[j])
-            xh_j = float(sim_xhat[j])
-            phi_r[0] = 1.0
-            phi_e[0] = 1.0
-            for k in range(d):
-                if k == j or not np.isfinite(sim_xhat[k]):
-                    phi_r[1 + k] = 0.0
-                    phi_r[1 + d + k] = 0.0
-                    phi_e[1 + k] = 0.0
-                    continue
-                lv = float(sim_xhat[k])
-                if binary[k]:
-                    phi_r[1 + k] = lv
-                    phi_r[1 + d + k] = blag_all[k]
-                    phi_e[1 + k] = 0.0
-                else:
-                    if np.isfinite(first[k]) and scale[k] > 0.0:
-                        sc_k = float(scale[k])
-                        fi_k = float(first[k])
-                        if (
-                            abs(fi_k - fi_j) <= 10.0 * sc_j
-                            and sc_k <= 5.0 * sc_j
-                            and sc_j <= 5.0 * sc_k
-                        ):
-                            phi_r[1 + k] = math.asinh((lv - xh_j) / sc_j) / 3.0
-                        else:
-                            phi_r[1 + k] = z_all[k]
-                    else:
-                        phi_r[1 + k] = 0.0
-                    phi_r[1 + d + k] = dz_all[k]
-                    phi_e[1 + k] = ze_all[k]
-            phi_r[own_pos] = math.asinh((xh_j - fi_j) / sc_j) / 3.0
+            prev_t = sim_t - _VEL_LAG
+            prev_slot = prev_t % _RING_SPAN
+            if prev_t >= 0 and int(sim_stamps[prev_slot]) == prev_t:
+                prev_row = sim_ring[prev_slot]
+                p_ok = valid_rv & np.isfinite(prev_row)
+                p_clean = np.where(p_ok, prev_row, 0.0)
+                dz_all = np.where(
+                    p_ok, np.arcsinh(np.where(p_ok, (x_clean - p_clean) / safe_scale, 0.0)), 0.0
+                )
+            else:
+                dz_all = zero_d
 
-            rate = 0.0
-            if has_rate_arr[j]:
-                acc = 0.0
-                for k in range(nf_r):
-                    wk = float(s.rate_weights[j, k])
-                    if k == own_pos and wk > -_MIN_DAMP:
-                        wk = -_MIN_DAMP
-                    acc += wk * float(phi_r[k])
-                rate = acc * sc_j
-                cap = rate_cap_n[j] * sc_j
-                if rate > cap:
-                    rate = cap
-                elif rate < -cap:
-                    rate = -cap
+            if has_bin:
+                blag_all[:] = 0.0
+                for bi in bin_idx:
+                    bsum = 0.0
+                    bcnt = 0
+                    for lag_b in range(_BIN_LAG_LO, _BIN_LAG_HI + 1):
+                        at = sim_t - lag_b
+                        if at >= 0:
+                            sl = at % _RING_SPAN
+                            if int(sim_stamps[sl]) == at and np.isfinite(sim_ring[sl, bi]):
+                                bsum += float(sim_ring[sl, bi])
+                                bcnt += 1
+                    blag_all[bi] = (
+                        (bsum / bcnt) if bcnt > 0 else (x_clean[bi] if finite_x[bi] else 0.0)
+                    )
 
-            nx = xh_j + trust_arr[j] * rate
-            if has_eq_arr[j] and eq_pull_arr[j] > 0.0 and trust_arr[j] > 0.0:
-                se = max(-_EQ_LIN_CAP, min(_EQ_LIN_CAP, dot(s.eq_weights[j], phi_e)))
-                z_eq = fi_j + sc_j * (se * 3.0)
-                if z_eq < lo_b[j]:
-                    z_eq = lo_b[j]
-                elif z_eq > hi_b[j]:
-                    z_eq = hi_b[j]
-                nx += (trust_arr[j] * eq_pull_arr[j]) * (z_eq - nx)
-            if nx < lo_b[j]:
-                nx = lo_b[j]
-            elif nx > hi_b[j]:
-                nx = hi_b[j]
-            next_xhat[j] = nx
+            base_col1 = np.where(binary, np.where(finite_x, x_clean, 0.0), z_all)
+            base_col2 = np.where(finite_x, np.where(binary, blag_all, dz_all), 0.0)
 
-        for j in range(d):
-            sim_xhat[j] = next_xhat[j]
+            if has_any_pair:
+                pair_ok = pair_compat & finite_x[None, :] & finite_x[:, None]
+                pair_diff = np.where(
+                    pair_ok, (x_clean[None, :] - x_clean[:, None]) / safe_scale[:, None], 0.0
+                )
+                phi1 = np.where(pair_ok, np.arcsinh(pair_diff) / 3.0, base_col1[None, :])
+                term1 = np.einsum("jk,jk->j", rw_1, phi1)
+            else:
+                term1 = rw_1 @ base_col1
+
+            rate_acc = rw_0 + term1 + (rw_2 @ base_col2) + rw_own * z_all
+            rate = np.where(
+                do_rate, np.clip(rate_acc * safe_scale, -rate_cap_phys, rate_cap_phys), 0.0
+            )
+            nx = x_clean + trust_arr * rate
+
+            if np.any(do_eq):
+                se = np.clip(eq_w_0 + (eq_w_feat @ ze_all), -_EQ_LIN_CAP, _EQ_LIN_CAP)
+                z_eq = np.clip(safe_first + safe_scale * (se * 3.0), lo_b, hi_b)
+                nx = np.where(do_eq, nx + eq_step_pull * (z_eq - nx), nx)
+
+            nx = np.clip(nx, lo_b, hi_b)
+            sim_xhat = np.where(active, nx, sim_xhat)
+
         sl_w = sim_t % _RING_SPAN
         sim_ring[sl_w] = sim_xhat
         sim_stamps[sl_w] = sim_t
 
         if lag_ptr < n_lags and step_i == int(lags[lag_ptr]):
-            for j in range(d):
-                if not binary[j] and np.isfinite(sim_xhat[j]):
-                    out[j, lag_ptr] = sim_xhat[j]
+            out[:, lag_ptr] = np.where((~binary) & np.isfinite(sim_xhat), sim_xhat, np.nan)
             lag_ptr += 1

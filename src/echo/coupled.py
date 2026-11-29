@@ -856,7 +856,7 @@ def step(
     base: EnsembleState,
     state: CoupledState,
     budget: float,
-    resp: wi.WhatIfState,
+    resp: wi.WhatIfState | None,
     horizon_lags: IntArray,
     resp_forget: float,
     lam: float = 0.0,
@@ -867,14 +867,15 @@ def step(
 ) -> FloatArray:
     """One coupled minute: admission, matured coupled labels at their origins,
     ensemble step (gate off: admission already handled it), pooled context,
-    coupled issuance, held-input response step, and cross-channel state fusion.
+    coupled issuance, optional legacy held-input response step, and
+    cross-channel state fusion.
 
     ``budget`` is the per-channel coupled correction budget as a fraction of
     the channel scale. ``gate_alpha`` > 0 enables the fast-MAE shrinkage gate
     (0 disables; ``gate_alpha=0.1`` uses a 720-min EWMA decay). With
-    ``adjust_labels`` the realised held-input effect is removed from every
-    arm's label before use. Returns ``state.current`` (row 0 base candidates,
-    row 1 the blended value)."""
+    ``adjust_labels`` (and a non-``None`` ``resp``) the realised held-input
+    effect is removed from every arm's label before use. Returns
+    ``state.current`` (row 0 base candidates, row 1 the blended value)."""
     safe = admit(
         raw,
         binary,
@@ -886,7 +887,7 @@ def step(
         fusion=fusion,
     )
     adj = np.zeros((len(hs), len(raw)))
-    if adjust_labels:
+    if adjust_labels and resp is not None:
         wi.adjust(
             base.history,
             base.stamps,
@@ -1061,20 +1062,21 @@ def step(
                         g = g_f
                 blended = base.last[j] + g * (blended - base.last[j])
             state.current[1, h, j] = blended
-    wi.step(
-        base.history,
-        base.ages,
-        base.stamps,
-        base.last,
-        base.first,
-        base.scale,
-        binary,
-        t,
-        wi.LAGS,
-        resp,
-        resp_forget,
-        periods=base.period,
-    )
+    if resp is not None:
+        wi.step(
+            base.history,
+            base.ages,
+            base.stamps,
+            base.last,
+            base.first,
+            base.scale,
+            binary,
+            t,
+            wi.LAGS,
+            resp,
+            resp_forget,
+            periods=base.period,
+        )
     if fusion is not None:
         fs.step(safe, t, binary, base.first, base.scale, base.low, base.high, fusion)
     return state.current
@@ -1128,21 +1130,25 @@ class CoupledForecaster:
         self.lam = float(lam)
         self.fast_decay = float(fast_decay)
         self.gate_alpha = float(gate_alpha)
-        # held-input response head: learns what a step in any binary input does
-        # to every real channel
-        self.resp = wi.allocate_state(capacity, len(wi.LAGS), 0.1)
-        self.resp_forget = float(np.exp(-np.log(2.0) / 4000.0))
-        # cross-channel state fusion: propagates silent real channels from all
-        # live real + binary channels so predict(0) and predict(delta_t) stay
-        # grounded during sensor outages
-        self.fusion = fs.allocate_state(capacity)
-        # model horizon -> response lag index
-        base_horizons = self.base.horizons
-        if not all(int(h) in {int(v) for v in wi.LAGS} for h in base_horizons):
-            raise ValueError("base horizons must be a subset of the response lags")
-        self.hl = np.array(
-            [int(np.flatnonzero(h == wi.LAGS)[0]) for h in base_horizons], dtype=np.int64
+        # Optional legacy binary response head: only allocated when
+        # adjust_labels=True (predict_from / time_to run on echo.fusion directly).
+        self.resp: wi.WhatIfState | None = (
+            wi.allocate_state(capacity, len(wi.LAGS), 0.1) if self.adjust_labels else None
         )
+        self.resp_forget = float(np.exp(-np.log(2.0) / 4000.0))
+        # cross-channel state fusion: propagates silent real channels and powers
+        # input-agnostic counterfactual rollouts (predict_from / time_to)
+        self.fusion = fs.allocate_state(capacity)
+        # model horizon -> response lag index (only required for adjust_labels)
+        base_horizons = self.base.horizons
+        if self.adjust_labels:
+            if not all(int(h) in {int(v) for v in wi.LAGS} for h in base_horizons):
+                raise ValueError("base horizons must be a subset of the response lags")
+            self.hl = np.array(
+                [int(np.flatnonzero(h == wi.LAGS)[0]) for h in base_horizons], dtype=np.int64
+            )
+        else:
+            self.hl = np.zeros(len(base_horizons), dtype=np.int64)
 
     @property
     def registry(self) -> Mapping[str, int]:
@@ -1404,30 +1410,26 @@ class CoupledForecaster:
         learned or mutated.
 
         - Empty ``hold`` (with ``response=False``): returns the model's own
-          dynamic forecast.
-        - Pure binary scalar ``hold``: uses the fast switch-response head
-          (:mod:`echo.whatif`).
-        - Any real-channel hold (e.g. ``{"outdoor": 20.0, "uv": 0.0}``) or
-          time-varying schedule (e.g. an 8-hour weather forecast or multi-step
-          actuator plan): runs a pure multi-step rollout of ECHO's learned
-          cross-channel dynamics (:mod:`echo.fusion`)."""
+          dynamic forecast interpolated across ``LAGS``.
+        - Any held channel(s) — binary, real, mixed, or step-by-step trajectory
+          (or ``response=True``): runs a pure multi-step rollout of ECHO's
+          learned cross-channel dynamics (:mod:`echo.fusion`)."""
         b = self.base
         if b.timestamp is None:
             raise ValueError("model has no state yet")
         d = len(b.binary)
         max_lag = int(wi.LAGS[-1])
-        hold_vector = np.full(d, np.nan)
         hold_mask = np.zeros(d, dtype=bool)
         hold_traj = np.full((max_lag, d), np.nan)
-        use_rollout = False
+        use_rollout = bool(response)
         for k, raw_val in hold.items():
             if k not in b.registry:
                 raise KeyError(k)
             j = b.registry[k]
+            use_rollout = True
             if isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes)):
                 if len(raw_val) == 0:
                     raise ValueError("hold sequence must be non-empty")
-                use_rollout = True
                 hold_mask[j] = True
                 n_seq = len(raw_val)
                 for step_i in range(max_lag):
@@ -1441,17 +1443,13 @@ class CoupledForecaster:
                 v = float(raw_val)
                 if not np.isfinite(v):
                     raise ValueError("hold values must be finite")
-                if b.binary[j]:
-                    if v not in (0.0, 1.0):
-                        raise ValueError("hold values must be 0/1 on binary channels")
-                    hold_vector[j] = v
-                else:
-                    use_rollout = True
+                if b.binary[j] and v not in (0.0, 1.0):
+                    raise ValueError("hold values must be 0/1 on binary channels")
                 hold_mask[j] = True
                 hold_traj[:, j] = v
 
-        out = np.empty((d, len(wi.LAGS)))
         if use_rollout:
+            out = np.empty((d, len(wi.LAGS)))
             rollout_impl = (
                 _acceleration.fusion_rollout if self.backend == "numba" else fs.rollout_from
             )
@@ -1484,28 +1482,37 @@ class CoupledForecaster:
                 ]
             return paths
 
-        issue_impl = _acceleration.issue_from if self.backend == "numba" else issue_from
-        issue_impl(
-            b.state,
-            b.binary,
-            b.horizons,
-            self.resp,
-            b.count - 1,
-            hold_vector,
-            self.extra.current,
-            out,
-            bool(response),
-        )
+        # Empty hold with response=False: interpolate model's own dynamic forecast.
+        hs = b.horizons
+        last = b.state.last
+        current = self.extra.current
         paths = {}
         for k, j in b.registry.items():
-            if not np.isfinite(b.state.last[j]) or b.binary[j]:
+            if not np.isfinite(last[j]) or b.binary[j]:
                 paths[k] = None
                 continue
             anchor = self._fused_anchor(j)
-            shift = anchor - float(b.state.last[j])
-            paths[k] = [(0, anchor)] + [
-                (int(wi.LAGS[i]), float(out[j, i]) + shift) for i in range(len(wi.LAGS))
-            ]
+            shift = anchor - float(last[j])
+            pts: list[tuple[int, float]] = [(0, anchor)]
+            for lag_v in wi.LAGS:
+                lag_k = int(lag_v)
+                dynamic = float(last[j])
+                if lag_k >= int(hs[-1]):
+                    dynamic = float(current[1, len(hs) - 1, j])
+                else:
+                    lo = 0.0
+                    value_lo = float(last[j])
+                    for h in range(len(hs)):
+                        if lag_k <= int(hs[h]):
+                            dynamic = value_lo + (float(current[1, h, j]) - value_lo) * (
+                                lag_k - lo
+                            ) / (int(hs[h]) - lo)
+                            break
+                        lo = float(hs[h])
+                        value_lo = float(current[1, h, j])
+                val = dynamic if np.isfinite(dynamic) else float(last[j])
+                pts.append((lag_k, val + shift))
+            paths[k] = pts
         return paths
 
     def time_to(
@@ -1554,25 +1561,31 @@ class CoupledForecaster:
             self.extra.precision[:, :, :, col] = 0.0
             self.extra.precision[:, :, col, col] = _CPL_PREC_INIT
         self.extra.stamps[:] = -1
-        # Clear retired channel in whatif (both as target and as binary input)
-        fresh_response = wi.allocate_state(d, len(wi.LAGS), 0.1)
-        self.resp.weights[j] = fresh_response.weights[j]
-        self.resp.precision[j] = fresh_response.precision[j]
-        self.resp.counts[j] = fresh_response.counts[j]
-        self.resp.held_levels[:, j] = 0.0
-        for m in range(1 + wi.NS):
-            col = wi.INPUT_OFFSET + m * d + j
-            self.resp.weights[:, :, col] = 0.0
-            self.resp.precision[:, :, col, :] = 0.0
-            self.resp.precision[:, :, :, col] = 0.0
-            self.resp.precision[:, :, col, col] = 10.0
+        # Clear retired channel in optional legacy whatif head if allocated
+        if self.resp is not None:
+            fresh_response = wi.allocate_state(d, len(wi.LAGS), 0.1)
+            self.resp.weights[j] = fresh_response.weights[j]
+            self.resp.precision[j] = fresh_response.precision[j]
+            self.resp.counts[j] = fresh_response.counts[j]
+            self.resp.held_levels[:, j] = 0.0
+            for m in range(1 + wi.NS):
+                col = wi.INPUT_OFFSET + m * d + j
+                self.resp.weights[:, :, col] = 0.0
+                self.resp.precision[:, :, col, :] = 0.0
+                self.resp.precision[:, :, :, col] = 0.0
+                self.resp.precision[:, :, col, col] = 10.0
         fs.retire_slot(self.fusion, j)
 
     @property
     def state_bytes(self) -> int:
-        """Total bytes of held state (base ensemble + coupled + response + fusion)."""
+        """Total bytes of held state (base ensemble + coupled + fusion, plus
+        optional legacy response head when ``adjust_labels=True``)."""
         extras = sum(x.nbytes for x in state_arrays(self.extra).values())
-        responses = sum(x.nbytes for x in wi.state_arrays(self.resp).values())
+        responses = (
+            sum(x.nbytes for x in wi.state_arrays(self.resp).values())
+            if self.resp is not None
+            else 0
+        )
         fusions = sum(x.nbytes for x in fs.state_arrays(self.fusion).values())
         return int(self.base.state_bytes + extras + responses + fusions)
 
@@ -1580,7 +1593,8 @@ class CoupledForecaster:
 
     def save(self, path: str | Path) -> None:
         """Write an ``echo.coupled`` format-version-3 checkpoint (compressed
-        npz: metadata JSON plus ``ens_``/``cpl_``/``rsp_``/``fus_`` arrays)."""
+        npz: metadata JSON plus ``ens_``/``cpl_``/``fus_`` arrays, and
+        ``rsp_`` when ``adjust_labels=True``)."""
         b = self.base
         meta: dict[str, Any] = dict(
             format="echo.coupled",
@@ -1601,9 +1615,10 @@ class CoupledForecaster:
             f"ens_{base_checkpoint_key(k)}": v for k, v in base_state_arrays(b.state).items()
         }
         arrays.update({f"cpl_{CHECKPOINT_KEYS[k]}": v for k, v in state_arrays(self.extra).items()})
-        arrays.update(
-            {f"rsp_{RESP_LEGACY_KEYS[k]}": v for k, v in wi.state_arrays(self.resp).items()}
-        )
+        if self.resp is not None:
+            arrays.update(
+                {f"rsp_{RESP_LEGACY_KEYS[k]}": v for k, v in wi.state_arrays(self.resp).items()}
+            )
         arrays.update(
             {f"fus_{fs.CHECKPOINT_KEYS[k]}": v for k, v in fs.state_arrays(self.fusion).items()}
         )
@@ -1657,19 +1672,20 @@ class CoupledForecaster:
                 LEGACY_CHECKPOINT_KEYS if is_lab else CHECKPOINT_KEYS,
                 legacy=not is_modern,
             )
-            if is_modern:
-                m.resp = _rebuild_group(
-                    z,
-                    prefix[2],
-                    wi.STATE_FIELDS,
-                    wi.state_arrays(m.resp),
-                    RESP_LEGACY_KEYS,
-                    wi.WhatIfState,
-                )
-            elif not is_lab or (isinstance(version, int) and version >= 8):
-                # Legacy v1 / coupled4g v8 what-if head had 4+4*d features (no 6 context scalars):
-                # carry over the held-level ring and counts, embedding legacy weights/precision.
-                m.resp = _rebuild_legacy_whatif(z, prefix[2], wi.state_arrays(m.resp))
+            if m.resp is not None:
+                if is_modern:
+                    m.resp = _rebuild_group(
+                        z,
+                        prefix[2],
+                        wi.STATE_FIELDS,
+                        wi.state_arrays(m.resp),
+                        RESP_LEGACY_KEYS,
+                        wi.WhatIfState,
+                    )
+                elif not is_lab or (isinstance(version, int) and version >= 8):
+                    # Legacy v1 / coupled4g v8 what-if head had 4+4*d features (no 6 context
+                    # scalars): carry over held-level ring/counts, embedding legacy W/P.
+                    m.resp = _rebuild_legacy_whatif(z, prefix[2], wi.state_arrays(m.resp))
             if is_v3:
                 m.fusion = _rebuild_group(
                     z,

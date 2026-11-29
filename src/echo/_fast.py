@@ -2315,11 +2315,21 @@ if njit is not None:  # all kernels below compile lazily on first call
             for a in range(w.shape[0]):
                 w[a] *= 6.0 / level
 
+    _EMPTY_RESP_TUPLE = (
+        np.empty((0, 0, 0), dtype=np.float64),
+        np.empty((0, 0, 0, 0), dtype=np.float64),
+        np.empty((0, 0), dtype=np.int64),
+        np.empty((0, 0), dtype=np.float64),
+        np.empty(0, dtype=np.bool_),
+        np.empty(0, dtype=np.int64),
+    )
+
     @njit(cache=True)
     def _coupled_fused(
         base_tuple,
         cpl_tuple,
         resp_tuple,
+        use_resp,
         fus_tuple,
         use_fusion,
         raw,
@@ -2376,7 +2386,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         ) = cpl_tuple
         safe = _admit(cpl_tuple, raw, binary, t, base_tuple, fus_tuple, use_fusion)
         adj = np.zeros((hs.shape[0], raw.shape[0]))
-        if adjust_labels:
+        if adjust_labels and use_resp:
             _rp_adjust(
                 resp_tuple,
                 base_tuple[0],
@@ -2595,20 +2605,21 @@ if njit is not None:  # all kernels below compile lazily on first call
                             g = g_f
                     blended = base_last[j] + g * (blended - base_last[j])
                 current[1, h, j] = blended
-        _rp_step(
-            resp_tuple,
-            base_tuple[0],
-            base_tuple[1],
-            base_tuple[2],
-            base_tuple[3],
-            base_tuple[5],
-            base_tuple[6],
-            binary,
-            t,
-            _LAGS_CONST,
-            resp_forget,
-            base_tuple[27],
-        )
+        if use_resp:
+            _rp_step(
+                resp_tuple,
+                base_tuple[0],
+                base_tuple[1],
+                base_tuple[2],
+                base_tuple[3],
+                base_tuple[5],
+                base_tuple[6],
+                binary,
+                t,
+                _LAGS_CONST,
+                resp_forget,
+                base_tuple[27],
+            )
         if use_fusion:
             _fusion_step(
                 fus_tuple,
@@ -2699,7 +2710,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         base: EnsembleState,
         state: CoupledState,
         budget: float,
-        resp: WhatIfState,
+        resp: WhatIfState | None,
         horizon_lags: npt.NDArray[np.int64],
         resp_forget: float,
         lam: float = 0.0,
@@ -2713,12 +2724,17 @@ if njit is not None:  # all kernels below compile lazily on first call
         from echo.coupled import state_arrays as coupled_arrays
         from echo.ensemble import state_arrays as base_arrays
 
+        use_resp = resp is not None
+        resp_tuple = (
+            tuple(wi.state_arrays(resp).values()) if resp is not None else _EMPTY_RESP_TUPLE
+        )
         use_fusion = fusion is not None
         fus_state = fusion if fusion is not None else fs.allocate_state(len(raw))
         return _coupled_fused(
             tuple(base_arrays(base).values()),
             tuple(coupled_arrays(state).values()),
-            tuple(wi.state_arrays(resp).values()),
+            resp_tuple,
+            use_resp,
             tuple(fs.state_arrays(fus_state).values()),
             use_fusion,
             raw,

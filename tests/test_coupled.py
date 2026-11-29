@@ -393,20 +393,31 @@ def test_pool_context_follows_capacity() -> None:
 
 def test_coupled_forecaster_predict_from_is_pure_and_time_to() -> None:
     m = trained_model()
-    before = (m.base.state.last.copy(), m.resp.weights.copy(), m.base.timestamp, m.base.count)
+    assert m.resp is None
+    before = (
+        m.base.state.last.copy(),
+        m.fusion.rate_weights.copy(),
+        m.base.timestamp,
+        m.base.count,
+    )
+    empty = m.predict_from({})["x"]
+    assert empty is not None and empty[0] == (0, m.predict(0)["x"])
     path = m.predict_from({"u": 0})["x"]
     assert path is not None and path[0] == (0, m.predict(0)["x"])
     assert [t for t, _ in path] == [0] + [int(v) for v in LAGS]
     cool = m.predict_from({"u": 1})["x"]
     assert cool is not None and path is not None and cool[3][1] < path[3][1]  # held-on cools here
     anchor = point(m.predict(0), "x")
-    assert m.time_to({"u": 0}, "x", anchor + 5.0, "above") == math.inf
+    assert m.time_to({}, "x", anchor + 5.0, "above") == math.inf
+    assert m.time_to({"u": 1}, "x", anchor + 5.0, "above") == math.inf
+    eta_warm = m.time_to({"u": 0}, "x", anchor + 5.0, "above")
+    assert math.isfinite(eta_warm) and eta_warm > 0.0  # held u=0 warms at +0.05/min
     assert m.time_to({"u": 0}, "x", anchor, "below") == 0.0
     eta = m.time_to({"u": 1}, "x", anchor - 0.3, "below")
-    assert math.isfinite(eta) or eta == math.inf
+    assert math.isfinite(eta) and eta > 0.0
     # nothing was learned or copied by the queries
     assert np.array_equal(before[0], m.base.state.last, equal_nan=True)
-    assert np.array_equal(before[1], m.resp.weights)
+    assert np.array_equal(before[1], m.fusion.rate_weights)
     assert (m.base.timestamp, m.base.count) == before[2:]
     with pytest.raises(ValueError, match="0/1 on binary"):
         m.predict_from({"u": 0.5})
@@ -482,11 +493,44 @@ def test_retire_isolates_generations_and_cross_columns() -> None:
     assert np.all(m.extra.weights[:, :, NPOOL + jb] == 0.0)
     assert np.all(m.extra.weights[:, :, NPOOL + d + jb] == 0.0)
     assert np.all(m.extra.gate_count[:, jb] == 0)
-    # Retiring a binary input clears held_levels and its input columns in whatif
+    # Default model does not allocate legacy whatif; retiring a binary input
+    # clears its fusion columns and leaves resp unallocated.
+    assert m.resp is None
     m.retire("u")
-    assert np.all(m.resp.held_levels[:, ju] == 0.0)
+    assert np.all(m.fusion.rate_weights[:, 1 + ju] == 0.0)
+    assert np.all(m.fusion.rate_weights[:, 1 + d + ju] == 0.0)
+
+    # When adjust_labels=True allocates legacy whatif, retire clears it too.
+    m_adj = CoupledForecaster(d, adjust_labels=True)
+    m_adj.register("a", "real")
+    m_adj.register("u", "binary")
+    for t in range(40):
+        m_adj.observe(t, {"a": 70.0 + 0.1 * t, "u": int((t // 10) % 2)})
+    ju_adj = m_adj.registry["u"]
+    m_adj.retire("u")
+    assert m_adj.resp is not None
+    assert np.all(m_adj.resp.held_levels[:, ju_adj] == 0.0)
     for k in range(1 + NS):
-        assert np.all(m.resp.weights[:, :, INPUT_OFFSET + k * d + ju] == 0.0)
+        assert np.all(m_adj.resp.weights[:, :, INPUT_OFFSET + k * d + ju_adj] == 0.0)
+
+
+def test_default_model_omits_whatif_for_compact_ram_and_checkpoints(tmp_path: Path) -> None:
+    """Default CoupledForecaster runs all counterfactuals on echo.fusion without
+    allocating the O(d^3) legacy whatif precision tensor."""
+    m = CoupledForecaster(32)
+    assert m.resp is None
+    assert m.state_bytes < 30 * 1024 * 1024  # ~26.4 MiB (was 82.7 MiB with whatif)
+    m.register("room", "real")
+    m.register("heat", "binary")
+    for t in range(30):
+        m.observe(t, {"room": 70.0 + 0.02 * t, "heat": int(t % 2)})
+    ck = tmp_path / "compact.npz"
+    m.save(ck)
+    with np.load(ck, allow_pickle=False) as z:
+        assert not any(k.startswith("rsp_") for k in z.files)
+    loaded = CoupledForecaster.load(ck)
+    assert loaded.resp is None
+    assert loaded.state_bytes == m.state_bytes
 
 
 def test_base_install_shape_matches_coupled() -> None:

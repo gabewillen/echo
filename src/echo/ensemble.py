@@ -831,8 +831,8 @@ def step(
     re-learn, then issue this minute's arms and blend into ``s.current``.
 
     ``raw`` is the packed per-channel report vector (nan = not reported).
-    ``adj`` removes the realised held-input effect from labels before use (see
-    :mod:`echo.whatif`). ``lam`` blends horizon risk against the fast-decay
+    ``adj`` is an optional per-horizon label offset subtracted before scoring.
+    ``lam`` blends horizon risk against the fast-decay
     risk profile; ``fast_decay`` applies its own decay to horizon index 2.
     Returns ``s.current`` (rows 0..10 arms, row 11 the risk-weighted blend).
     """

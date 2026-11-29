@@ -103,9 +103,8 @@ uv run python -m benchmarks.perf_scaling                     # latency, RAM & ch
 | module | role |
 | --- | --- |
 | `echo.ensemble` | per-channel ensemble (`EnsembleForecaster`, `ARMS`, `HORIZONS`) |
-| `echo.coupled` | coupled correction, admission gate, `CoupledForecaster`, checkpoints |
-| `echo.fusion` | cadence-/skill-adaptive cross-channel state fusion (`FusionState`) |
-| `echo.whatif` | held-input step-response head (what-if), `LAGS`, `first_passage` |
+| `echo.coupled` | coupled correction, admission gate, `CoupledForecaster`, `ForecastError`, checkpoints |
+| `echo.fusion` | cross-channel state fusion, input-agnostic `predict_from()` / `time_to()` rollouts (`FusionState`, `LAGS`, `first_passage`) |
 
 ## Contracts in one line each
 

@@ -5,7 +5,7 @@ Design contract:
 - Import-time optional: this module is importable without numba installed
   (`njit is None`); :func:`resolve` maps `"auto"` onto whichever backend exists.
 - One njit call per minute per layer: the fused kernels mirror the numpy
-  kernels in :mod:`echo.ensemble`, :mod:`echo.coupled` and :mod:`echo.whatif`
+  kernels in :mod:`echo.ensemble`, :mod:`echo.coupled` and :mod:`echo.fusion`
   operation for operation, and receive state as plain tuples of the canonical
   field order (see :data:`echo.ensemble.STATE_FIELDS` et al.), so mutations
   flow back through the very same array objects.
@@ -32,7 +32,6 @@ if TYPE_CHECKING:  # annotations only; runtime imports stay lazy to avoid cycles
     from echo.coupled import CoupledState
     from echo.ensemble import EnsembleState
     from echo.fusion import FusionState
-    from echo.whatif import WhatIfState
 
 try:  # pragma: no cover - import path exercised in environments without numba
     from numba import njit
@@ -41,12 +40,8 @@ except ImportError:  # pragma: no cover
 
 _PRECISION_CAP = 1e30
 _DIAG_CAP = 1000.0
-_LABEL_TRUST = 50
 _FAST_HORIZON = 2  # horizon index (40 min at defaults) acting as the fast reference
 _AR_HALF_LIFE = 2880.0
-_INPUT_OFFSET = 10  # 1 + NS(3) + NCTX(6)
-_LAGS_CONST = np.array([5, 10, 15, 20, 30, 40, 60, 90, 120, 180, 240, 480], dtype=np.int64)
-"""Numba-side constant twin of echo.whatif.LAGS (same values, same order)."""
 _SHRINK_GRID = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.15], dtype=np.float64)
 """Numba-side constant twin of echo.coupled._SHRINK_GRID."""
 
@@ -775,256 +770,6 @@ if njit is not None:  # all kernels below compile lazily on first call
             lam,
             fast_decay,
         )
-
-    # ---- response head (mirror of echo.whatif) --------------------------
-
-    @njit(cache=True)
-    def _rp_med7_change(history, stamps, t, j, lag_k, scale_j, period):
-        rem = lag_k % period
-        if rem == 0:
-            return 0.0
-        vals = np.empty(7)
-        n = 0
-        for days in range(1, 8):
-            u = _hv(history, stamps, t - days * period, j, np.nan)
-            v = _hv(history, stamps, t - days * period + rem, j, np.nan)
-            if np.isfinite(u) and np.isfinite(v):
-                vals[n] = (v - u) / scale_j
-                n += 1
-        if n == 0:
-            return 0.0
-        m = np.median(vals[:n].copy())
-        if m > 30.0:
-            m = 30.0
-        elif m < -30.0:
-            m = -30.0
-        return m
-
-    @njit(cache=True)
-    def _rp_features(history, stamps, first, scale, binary, t, lag_k, x, j, phi, period):
-        d = scale.shape[0]
-        y0 = _hv(history, stamps, t, j, np.nan)
-        slopes = np.zeros(3)
-        for m in range(3):
-            window = (3, 10, 30)[m]
-            yb = _hv(history, stamps, t - window, j, np.nan)
-            if np.isfinite(y0) and np.isfinite(yb):
-                v = (y0 - yb) / scale[j]
-                if v > 30.0:
-                    v = 30.0
-                elif v < -30.0:
-                    v = -30.0
-                slopes[m] = v
-        phi[0] = 1.0
-        for m in range(3):
-            phi[1 + m] = slopes[m]
-
-        # Causal diurnal baseline and target relative level
-        rem = lag_k % period
-        dc = 0.0
-        if rem > 0:
-            yb_d = _hv(history, stamps, t - period, j, np.nan)
-            yv_d = _hv(history, stamps, t - period + rem, j, np.nan)
-            if np.isfinite(yb_d) and np.isfinite(yv_d):
-                dc = (yv_d - yb_d) / scale[j]
-                if dc > 30.0:
-                    dc = 30.0
-                elif dc < -30.0:
-                    dc = -30.0
-        phi[4] = dc
-        phi[5] = _rp_med7_change(history, stamps, t, j, lag_k, scale[j], period)
-        phi[6] = np.arcsinh((y0 - first[j]) / scale[j]) / 3.0 if np.isfinite(y0) else 0.0
-
-        # Global pre-switch state
-        n_bin = 0
-        bin_sum = 0.0
-        n_real = 0
-        real_hi = -10.0
-        real_lo = 10.0
-        for c in range(d):
-            vc = _hv(history, stamps, t, c, np.nan)
-            if not np.isfinite(vc):
-                continue
-            if binary[c]:
-                n_bin += 1
-                bin_sum += vc
-            else:
-                n_real += 1
-                z = np.arcsinh((vc - first[c]) / scale[c]) / 3.0
-                if z > real_hi:
-                    real_hi = z
-                if z < real_lo:
-                    real_lo = z
-        phi[7] = (bin_sum / n_bin) if n_bin > 0 else 0.0
-        phi[8] = real_hi if n_real > 0 else 0.0
-        phi[9] = real_lo if n_real > 0 else 0.0
-
-        offset = _INPUT_OFFSET
-        for i in range(d):
-            xi = x[i] if binary[i] else 0.0
-            phi[offset + i] = xi
-            for m in range(3):
-                phi[offset + (1 + m) * d + i] = xi * slopes[m]
-
-    @njit(cache=True)
-    def _rp_step(
-        resp_tuple, history, ages, stamps, last, first, scale, binary, t, lags, forget, periods
-    ):
-        weights, precision, counts, held_levels, switched, rstamp = resp_tuple
-        d = last.shape[0]
-        ring = rstamp.shape[0]
-        slot = t % ring
-        prior_slot = (t - 1) % ring
-        sw = False
-        for i in range(d):
-            if binary[i]:
-                level = last[i]
-                if not np.isfinite(level):
-                    level = 0.0
-            else:
-                level = 0.0
-            prior = held_levels[prior_slot, i] if (t > 0 and rstamp[prior_slot] == t - 1) else 0.0
-            held_levels[slot, i] = prior + level
-            if binary[i] and t > 0 and rstamp[prior_slot] == t - 1:
-                u0 = _hv(history, stamps, t - 1, i, np.nan)
-                if np.isfinite(u0) and np.isfinite(last[i]) and last[i] != u0:
-                    sw = True
-        switched[slot] = sw
-        rstamp[slot] = t
-        f_count = _INPUT_OFFSET + 4 * d
-        phi = np.zeros(f_count)
-        x = np.zeros(d)
-        for lag in range(lags.shape[0]):
-            k = lags[lag]
-            switch_minute = t - k + 1
-            if switch_minute < 1:
-                continue
-            switch_slot = switch_minute % ring
-            if rstamp[switch_slot] != switch_minute or not switched[switch_slot]:
-                continue
-            pre_slot = (switch_minute - 1) % ring
-            if rstamp[pre_slot] != switch_minute - 1:
-                continue
-            for i in range(d):
-                x[i] = 0.0
-                if not binary[i]:
-                    continue
-                u0 = _hv(history, stamps, switch_minute - 1, i, np.nan)
-                if not np.isfinite(u0):
-                    continue
-                x[i] = (held_levels[slot, i] - held_levels[pre_slot, i]) / k - u0
-            for j in range(d):
-                if binary[j]:
-                    continue
-                if ages[t % stamps.shape[0], j] != 0:
-                    continue  # only actual reports are labels
-                y0 = _hv(history, stamps, switch_minute - 1, j, np.nan)
-                y1 = last[j]
-                if not (np.isfinite(y0) and np.isfinite(y1)):
-                    continue
-                _rp_features(
-                    history,
-                    stamps,
-                    first,
-                    scale,
-                    binary,
-                    switch_minute - 1,
-                    k,
-                    x,
-                    j,
-                    phi,
-                    periods[j],
-                )
-                label = (y1 - y0) / scale[j]
-                if label > 30.0:
-                    label = 30.0
-                elif label < -30.0:
-                    label = -30.0
-                _rls_k(weights[j, lag], precision[j, lag], phi, label, forget, 20.0)
-                counts[j, lag] += 1
-
-    @njit(cache=True)
-    def _rp_realized_x(held_levels, ring_stamps, history, stamps, binary, t0, t, cur, x):
-        ring = ring_stamps.shape[0]
-        span = t - t0
-        if span < 1 or t0 < 0:
-            return False
-        slot0 = t0 % ring
-        slot1 = (t - 1) % ring
-        if ring_stamps[slot0] != t0:
-            return False
-        if span > 1 and ring_stamps[slot1] != t - 1:
-            return False
-        for i in range(x.shape[0]):
-            x[i] = 0.0
-            if not binary[i]:
-                continue
-            u0 = _hv(history, stamps, t0, i, np.nan)
-            if not np.isfinite(u0):
-                continue
-            c = cur[i] if np.isfinite(cur[i]) else u0
-            prior = held_levels[slot1, i] if span > 1 else held_levels[slot0, i]
-            x[i] = ((prior - held_levels[slot0, i]) + c) / span - u0
-        return True
-
-    @njit(cache=True)
-    def _rp_effect(history, stamps, first, scale, binary, t0, lag_k, x, j, w_row, phi, period):
-        _rp_features(history, stamps, first, scale, binary, t0, lag_k, x, j, phi, period)
-        value = 0.0
-        for q in range(_INPUT_OFFSET, phi.shape[0]):
-            value += w_row[q] * phi[q]
-        if value > 30.0:
-            value = 30.0
-        elif value < -30.0:
-            value = -30.0
-        return scale[j] * value
-
-    @njit(cache=True)
-    def _rp_adjust(
-        resp_tuple,
-        history,
-        stamps,
-        first,
-        scale,
-        binary,
-        horizons,
-        horizon_lags,
-        t,
-        cur,
-        adj,
-        periods,
-    ):
-        weights, precision, counts, held_levels, switched, rstamp = resp_tuple
-        d = scale.shape[0]
-        phi = np.zeros(_INPUT_OFFSET + 4 * d)
-        x = np.zeros(d)
-        for h in range(horizons.shape[0]):
-            t0 = t - horizons[h]
-            for j in range(d):
-                adj[h, j] = 0.0
-            if not _rp_realized_x(held_levels, rstamp, history, stamps, binary, t0, t, cur, x):
-                continue
-            lag = horizon_lags[h]
-            lag_k = horizons[h]
-            for j in range(d):
-                if binary[j]:
-                    continue
-                if counts[j, lag] < _LABEL_TRUST:
-                    continue
-                adj[h, j] = _rp_effect(
-                    history,
-                    stamps,
-                    first,
-                    scale,
-                    binary,
-                    t0,
-                    lag_k,
-                    x,
-                    j,
-                    weights[j, lag],
-                    phi,
-                    periods[j],
-                )
 
     # ---- coupled layer (mirror of echo.coupled kernels) --------------------
 
@@ -2303,33 +2048,9 @@ if njit is not None:  # all kernels below compile lazily on first call
         return ans
 
     @njit(cache=True)
-    def _update(w, P, x, y, forget):
-        _rls_k(w, P, x, y, forget, 1.0)
-        level = 0.0
-        for a in range(w.shape[0]):
-            av = w[a]
-            if av < 0.0:
-                av = -av
-            level += av
-        if level > 6.0:
-            for a in range(w.shape[0]):
-                w[a] *= 6.0 / level
-
-    _EMPTY_RESP_TUPLE = (
-        np.empty((0, 0, 0), dtype=np.float64),
-        np.empty((0, 0, 0, 0), dtype=np.float64),
-        np.empty((0, 0), dtype=np.int64),
-        np.empty((0, 0), dtype=np.float64),
-        np.empty(0, dtype=np.bool_),
-        np.empty(0, dtype=np.int64),
-    )
-
-    @njit(cache=True)
     def _coupled_fused(
         base_tuple,
         cpl_tuple,
-        resp_tuple,
-        use_resp,
         fus_tuple,
         use_fusion,
         raw,
@@ -2343,12 +2064,9 @@ if njit is not None:  # all kernels below compile lazily on first call
         decay,
         fourier,
         budget,
-        horizon_lags,
-        resp_forget,
         lam,
         fast_decay,
         gate_alpha,
-        adjust_labels,
     ):
         (
             buffer_,
@@ -2386,21 +2104,6 @@ if njit is not None:  # all kernels below compile lazily on first call
         ) = cpl_tuple
         safe = _admit(cpl_tuple, raw, binary, t, base_tuple, fus_tuple, use_fusion)
         adj = np.zeros((hs.shape[0], raw.shape[0]))
-        if adjust_labels and use_resp:
-            _rp_adjust(
-                resp_tuple,
-                base_tuple[0],
-                base_tuple[2],
-                base_tuple[5],
-                base_tuple[6],
-                binary,
-                hs,
-                horizon_lags,
-                t,
-                safe,
-                adj,
-                base_tuple[27],
-            )
         base_ages = base_tuple[1]
         base_span = base_tuple[2].shape[0]
         base_period = base_tuple[27]
@@ -2653,21 +2356,6 @@ if njit is not None:  # all kernels below compile lazily on first call
                             g = g_f
                     blended = base_last[j] + g * (blended - base_last[j])
                 current[1, h, j] = blended
-        if use_resp:
-            _rp_step(
-                resp_tuple,
-                base_tuple[0],
-                base_tuple[1],
-                base_tuple[2],
-                base_tuple[3],
-                base_tuple[5],
-                base_tuple[6],
-                binary,
-                t,
-                _LAGS_CONST,
-                resp_forget,
-                base_tuple[27],
-            )
         if use_fusion:
             _fusion_step(
                 fus_tuple,
@@ -2680,69 +2368,6 @@ if njit is not None:  # all kernels below compile lazily on first call
                 base_tuple[8],
             )
         return current
-
-    @njit(cache=True)
-    def _issue_from(base_tuple, resp_tuple, binary, hs, t, hold, current, out, force_response):
-        weights = resp_tuple[0]
-        d = binary.shape[0]
-        phi = np.zeros(_INPUT_OFFSET + 4 * d)
-        x = np.zeros(d)
-        last = base_tuple[3]
-        first = base_tuple[5]
-        scale = base_tuple[6]
-        period = base_tuple[27]
-        moved = force_response
-        for i in range(d):
-            if binary[i] and np.isfinite(hold[i]) and np.isfinite(last[i]) and hold[i] != last[i]:
-                x[i] = hold[i] - last[i]
-                moved = True
-        for j in range(d):
-            for lag in range(12):
-                out[j, lag] = np.nan
-            if binary[j] or not np.isfinite(last[j]):
-                continue
-            if moved:
-                for lag in range(12):
-                    _rp_features(
-                        base_tuple[0],
-                        base_tuple[2],
-                        first,
-                        scale,
-                        binary,
-                        t,
-                        _LAGS_CONST[lag],
-                        x,
-                        j,
-                        phi,
-                        period[j],
-                    )
-                    vdot = _dot(weights[j, lag], phi)
-                    if vdot > 30.0:
-                        vdot = 30.0
-                    elif vdot < -30.0:
-                        vdot = -30.0
-                    out[j, lag] = last[j] + scale[j] * vdot
-                continue
-            for lag in range(12):
-                k = _LAGS_CONST[lag]
-                dynamic = last[j]
-                if k >= hs[-1]:
-                    dynamic = current[1, hs.shape[0] - 1, j]
-                else:
-                    lo = 0.0
-                    value_lo = last[j]
-                    for h in range(hs.shape[0]):
-                        if k <= hs[h]:
-                            dynamic = value_lo + (current[1, h, j] - value_lo) * (k - lo) / (
-                                hs[h] - lo
-                            )
-                            break
-                        lo = float(hs[h])
-                        value_lo = current[1, h, j]
-                if np.isfinite(dynamic):
-                    out[j, lag] = dynamic
-                else:
-                    out[j, lag] = last[j]
 
     def coupled_step(
         raw: npt.NDArray[np.float64],
@@ -2758,31 +2383,20 @@ if njit is not None:  # all kernels below compile lazily on first call
         base: EnsembleState,
         state: CoupledState,
         budget: float,
-        resp: WhatIfState | None,
-        horizon_lags: npt.NDArray[np.int64],
-        resp_forget: float,
         lam: float = 0.0,
         fast_decay: float = 0.0,
         gate_alpha: float = 0.0,
-        adjust_labels: bool = False,
         fusion: FusionState | None = None,
     ) -> npt.NDArray[np.float64]:
         from echo import fusion as fs
-        from echo import whatif as wi
         from echo.coupled import state_arrays as coupled_arrays
         from echo.ensemble import state_arrays as base_arrays
 
-        use_resp = resp is not None
-        resp_tuple = (
-            tuple(wi.state_arrays(resp).values()) if resp is not None else _EMPTY_RESP_TUPLE
-        )
         use_fusion = fusion is not None
         fus_state = fusion if fusion is not None else fs.allocate_state(len(raw))
         return _coupled_fused(
             tuple(base_arrays(base).values()),
             tuple(coupled_arrays(state).values()),
-            resp_tuple,
-            use_resp,
             tuple(fs.state_arrays(fus_state).values()),
             use_fusion,
             raw,
@@ -2796,38 +2410,9 @@ if njit is not None:  # all kernels below compile lazily on first call
             decay,
             fourier,
             budget,
-            horizon_lags,
-            resp_forget,
             lam,
             fast_decay,
             gate_alpha,
-            adjust_labels,
-        )
-
-    def issue_from(
-        base: EnsembleState,
-        binary: npt.NDArray[np.bool_],
-        hs: npt.NDArray[np.int64],
-        resp: WhatIfState,
-        t: int,
-        hold: npt.NDArray[np.float64],
-        current: npt.NDArray[np.float64],
-        out: npt.NDArray[np.float64],
-        force_response: bool = False,
-    ) -> None:
-        from echo import whatif as wi
-        from echo.ensemble import state_arrays as base_arrays
-
-        return _issue_from(
-            tuple(base_arrays(base).values()),
-            tuple(wi.state_arrays(resp).values()),
-            binary,
-            hs,
-            t,
-            hold,
-            current,
-            out,
-            force_response,
         )
 
     def fusion_rollout(
@@ -2868,5 +2453,4 @@ else:  # pragma: no cover - exercised only when numba is absent
 
     ensemble_step = _unavailable  # type: ignore[assignment]
     coupled_step = _unavailable  # type: ignore[assignment]
-    issue_from = _unavailable  # type: ignore[assignment]
     fusion_rollout = _unavailable  # type: ignore[assignment]

@@ -49,8 +49,7 @@ from importlib.metadata import version as _package_version
 
 from echo.coupled import NPOOL, CoupledForecaster, CoupledState, ForecastError
 from echo.ensemble import ARMS, HORIZONS, EnsembleForecaster, EnsembleState
-from echo.fusion import FusionState
-from echo.whatif import LAGS, SLOPES, first_passage
+from echo.fusion import LAGS, FusionState, first_passage
 
 EchoForecaster = CoupledForecaster
 """Alias of :class:`CoupledForecaster`, the full ECHO stack (same API)."""
@@ -67,7 +66,6 @@ __all__ = [
     "ARMS",
     "HORIZONS",
     "LAGS",
-    "SLOPES",
     "first_passage",
 ]
 

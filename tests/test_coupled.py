@@ -9,9 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from echo import CoupledForecaster, EnsembleForecaster, ForecastError
+from echo import LAGS, CoupledForecaster, EnsembleForecaster, ForecastError, first_passage
 from echo.coupled import NPOOL, admit, allocate_state, n_context
-from echo.whatif import INPUT_OFFSET, LAGS, NS
 
 
 def point(d: dict[str, float | None], name: str) -> float:
@@ -393,7 +392,6 @@ def test_pool_context_follows_capacity() -> None:
 
 def test_coupled_forecaster_predict_from_is_pure_and_time_to() -> None:
     m = trained_model()
-    assert m.resp is None
     before = (
         m.base.state.last.copy(),
         m.fusion.rate_weights.copy(),
@@ -493,32 +491,29 @@ def test_retire_isolates_generations_and_cross_columns() -> None:
     assert np.all(m.extra.weights[:, :, NPOOL + jb] == 0.0)
     assert np.all(m.extra.weights[:, :, NPOOL + d + jb] == 0.0)
     assert np.all(m.extra.gate_count[:, jb] == 0)
-    # Default model does not allocate legacy whatif; retiring a binary input
-    # clears its fusion columns and leaves resp unallocated.
-    assert m.resp is None
+    # Retiring a binary input clears its fusion feature columns
     m.retire("u")
     assert np.all(m.fusion.rate_weights[:, 1 + ju] == 0.0)
     assert np.all(m.fusion.rate_weights[:, 1 + d + ju] == 0.0)
 
-    # When adjust_labels=True allocates legacy whatif, retire clears it too.
-    m_adj = CoupledForecaster(d, adjust_labels=True)
-    m_adj.register("a", "real")
-    m_adj.register("u", "binary")
-    for t in range(40):
-        m_adj.observe(t, {"a": 70.0 + 0.1 * t, "u": int((t // 10) % 2)})
-    ju_adj = m_adj.registry["u"]
-    m_adj.retire("u")
-    assert m_adj.resp is not None
-    assert np.all(m_adj.resp.held_levels[:, ju_adj] == 0.0)
-    for k in range(1 + NS):
-        assert np.all(m_adj.resp.weights[:, :, INPUT_OFFSET + k * d + ju_adj] == 0.0)
+
+def test_first_passage_statuses() -> None:
+    t = np.array([0.0, 10.0, 20.0])
+    below = np.array([70.0, 68.0, 60.0])
+    assert first_passage(t, below, 71.0, "below") == 0.0
+    assert first_passage(t, below, 69.0, "below") == pytest.approx(5.0)
+    assert first_passage(t, below, 55.0, "below") == math.inf
+    above = np.array([70.0, 71.0, 75.0])
+    assert first_passage(t, above, 70.5, "above") == pytest.approx(5.0)
+    gapped = np.array([70.0, np.nan, 60.0])
+    assert first_passage(t, gapped, 61.0, "below") == math.inf
+    assert LAGS[0] == 5 and LAGS[-1] == 480
 
 
-def test_default_model_omits_whatif_for_compact_ram_and_checkpoints(tmp_path: Path) -> None:
-    """Default CoupledForecaster runs all counterfactuals on echo.fusion and
-    shares per-horizon coupled precision (H, F, F) for compact RAM."""
+def test_compact_ram_and_checkpoints(tmp_path: Path) -> None:
+    """CoupledForecaster runs all counterfactuals on echo.fusion and shares
+    per-horizon coupled precision (H, F, F) for compact RAM and checkpoints."""
     m = CoupledForecaster(32)
-    assert m.resp is None
     assert m.extra.precision.shape == (6, n_context(32), n_context(32))
     assert m.state_bytes < 18 * 1024 * 1024  # ~15.9 MiB (was 82.7 MiB originally)
     m.register("room", "real")
@@ -530,7 +525,6 @@ def test_default_model_omits_whatif_for_compact_ram_and_checkpoints(tmp_path: Pa
     with np.load(ck, allow_pickle=False) as z:
         assert not any(k.startswith("rsp_") for k in z.files)
     loaded = CoupledForecaster.load(ck)
-    assert loaded.resp is None
     assert loaded.state_bytes == m.state_bytes
 
 
@@ -553,7 +547,6 @@ def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path: Path) -> None:
     meta = json.loads(str(arrays.pop("metadata")))
     d = 8
     old_f = NPOOL + d
-    old_wi_f = (1 + NS) * (1 + d)
     from typing import Any
 
     legacy: dict[str, Any] = {}
@@ -566,7 +559,7 @@ def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path: Path) -> None:
             "cpl_blended_ring",
         ):
             continue
-        name = k.replace("ens_", "b_", 1).replace("cpl_", "e_", 1).replace("rsp_", "r_", 1)
+        name = k.replace("ens_", "b_", 1).replace("cpl_", "e_", 1)
         if name == "e_contexts":
             name = "e_context"
         elif name == "e_counts":
@@ -582,11 +575,10 @@ def test_loads_lab_coupled4g_checkpoint_key_names(tmp_path: Path) -> None:
         elif name == "e_P":
             # Legacy coupled4g checkpoints stored per-channel 4D (H, d, old_f, old_f) precision
             v = np.broadcast_to(v[:, None, :old_f, :old_f], (v.shape[0], d, old_f, old_f)).copy()
-        elif name == "r_W":
-            v = np.zeros((d, len(LAGS), old_wi_f))
-        elif name == "r_P":
-            v = np.zeros((d, len(LAGS), old_wi_f, old_wi_f))
         legacy[name] = v
+    # Legacy checkpoints may still carry old r_W / r_P response tensors; loader ignores them
+    legacy["r_W"] = np.zeros((d, len(LAGS), 4 * (1 + d)))
+    legacy["r_P"] = np.zeros((d, len(LAGS), 4 * (1 + d), 4 * (1 + d)))
     meta.update(format="coupled4g", format_version=8)
     legacy["metadata"] = np.array(json.dumps(meta))
     with (tmp_path / "lab.npz").open("wb") as fh:

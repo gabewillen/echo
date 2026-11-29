@@ -60,7 +60,6 @@ def _train_ensemble(backend: str) -> EnsembleForecaster:
 def _train_coupled(
     budget: float = 1.0,
     gate_alpha: float = 0.1,
-    adjust_labels: bool = False,
     backend: str = "auto",
     minutes: int = 360,
 ) -> CoupledForecaster:
@@ -68,7 +67,6 @@ def _train_coupled(
         4,
         budget=budget,
         gate_alpha=gate_alpha,
-        adjust_labels=adjust_labels,
         backend=backend,
     )
     m.register("x", "real")
@@ -112,28 +110,6 @@ def test_coupled_backend_parity() -> None:
                     assert val_np is None and val_nb is None
                 else:
                     assert val_np == pytest.approx(val_nb, rel=1e-6, abs=1e-9)
-
-
-@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
-def test_coupled_adjust_labels_backend_parity() -> None:
-    """Verify whatif label surgery (_rp_adjust / _rp_effect) matches across backends."""
-    # Needs >50 switch labels for _LABEL_TRUST=50 to activate label surgery
-    models = {
-        bk: _train_coupled(budget=1.0, gate_alpha=0.1, adjust_labels=True, backend=bk, minutes=700)
-        for bk in ("numpy", "numba")
-    }
-    resp_np = models["numpy"].resp
-    assert resp_np is not None
-    assert int(resp_np.counts[0, 1]) >= 50
-    for dt in (10, 40, 240):
-        out_np = models["numpy"].predict(dt, "coupled")
-        out_nb = models["numba"].predict(dt, "coupled")
-        for ch, val_np in out_np.items():
-            val_nb = out_nb[ch]
-            if val_np is None or val_nb is None:
-                assert val_np is None and val_nb is None
-            else:
-                assert val_np == pytest.approx(val_nb, rel=1e-6, abs=1e-9)
 
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")

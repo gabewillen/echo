@@ -42,6 +42,8 @@ IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
 
 _RING_SPAN = 16
+LAGS: IntArray = np.array([5, 10, 15, 20, 30, 40, 60, 90, 120, 180, 240, 480], dtype=np.int64)
+"""Standard counterfactual rollout horizons (steps ahead) for ``predict_from``."""
 _VEL_LAG = 10
 _BIN_LAG_LO = 4
 _BIN_LAG_HI = 12  # lags 4..12 (centered at 8m) capture physical actuator-to-sensor lag
@@ -1005,3 +1007,24 @@ def rollout_from(
         if lag_ptr < n_lags and step_i == int(lags[lag_ptr]):
             out[:, lag_ptr] = np.where((~binary) & np.isfinite(sim_xhat), sim_xhat, np.nan)
             lag_ptr += 1
+
+
+def first_passage(
+    knots_t: FloatArray,
+    knots_y: FloatArray,
+    level: float,
+    direction: str,
+) -> float:
+    """First crossing of ``level`` on the piecewise-linear path; ``inf`` when
+    the path never reaches it. 0.0 when the path already sits at or has
+    crossed ``level`` at the anchor."""
+    sign = 1.0 if direction == "above" else -1.0
+    if sign * (knots_y[0] - level) >= 0:
+        return 0.0
+    for a in range(1, len(knots_t)):
+        p, q = knots_y[a - 1], knots_y[a]
+        if not (np.isfinite(p) and np.isfinite(q)):
+            continue
+        if sign * (q - level) >= 0:
+            return float(knots_t[a - 1] + (level - p) / (q - p) * (knots_t[a] - knots_t[a - 1]))
+    return float("inf")

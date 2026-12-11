@@ -101,21 +101,45 @@ def rls_step(
     target: float,
     forget: float,
     error_clip: float | None = None,
+    learn_weight: float = 1.0,
 ) -> None:
     """One recursive-least-squares update, in place.
 
     ``error_clip`` bounds the innovation (``None`` leaves it unbounded, the
     ensemble ELF path). ``forget`` is the per-update forgetting factor (1.0
-    keeps all past samples at full weight).
+    keeps all past samples at full weight). ``learn_weight`` in ``[0, 1]``
+    scales the observation weight (``0`` skips the update; ``1`` is standard
+    RLS bit-for-bit).
 
     The optimizer state stays bounded after every update: the diagonal cap
     keeps each row/column scale finite, and the whole-matrix clip keeps
     off-diagonal entries from running away when the denominator lands on its
     floor. The clip is a no-op in normal operation.
     """
-    projection, den = rls_project(precision, features)
+    if not (learn_weight > 0.0):  # NaN-safe: NaN or <= 0 skips the update
+        return
+    if learn_weight >= 1.0:
+        projection, den = rls_project(precision, features)
+        error = target - dot(weights, features)
+        if error_clip is not None:
+            error = max(-error_clip, min(error_clip, error))
+        weights += projection * (error / den)
+        rls_update_precision(precision, projection, den, forget)
+        return
+    projection = matvec_rows(precision, features)
+    q = 0.0
+    for i in range(len(features)):
+        fi = features[i]
+        if fi != 0.0:
+            q += fi * projection[i]
+    den = max(1.0 + learn_weight * q, 1e-12)
     error = target - dot(weights, features)
     if error_clip is not None:
         error = max(-error_clip, min(error_clip, error))
-    weights += projection * (error / den)
-    rls_update_precision(precision, projection, den, forget)
+    weights += projection * (learn_weight * error / den)
+    eff_forget = 1.0 - learn_weight * (1.0 - forget)
+    precision[...] = (
+        precision - np.outer(projection, projection) * (learn_weight / den)
+    ) / eff_forget
+    shrink_precision_diagonal(precision)
+    np.clip(precision, -_PRECISION_CAP, _PRECISION_CAP, out=precision)

@@ -154,20 +154,20 @@ def test_fusion_retire_clears_target_and_predictor_columns() -> None:
     assert np.all(m.fusion.rate_weights[:, 1 + ju] == 0.0)
 
 
-def test_fusion_checkpoint_v3_roundtrip_and_v2_migration(tmp_path: Path) -> None:
+def test_fusion_checkpoint_v4_roundtrip_and_v3_v2_migration(tmp_path: Path) -> None:
     m = _trained_two_room_model(240)
     # Put x into an active outage before saving
     for t in range(240, 280):
         m.observe(t, {"y": 66.5, "u": 1})
-    p3 = tmp_path / "v3.npz"
-    m.save(p3)
-    with np.load(p3, allow_pickle=False) as z:
+    p4 = tmp_path / "v4.npz"
+    m.save(p4)
+    with np.load(p4, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"]))
-        assert meta["format_version"] == 3
+        assert meta["format_version"] == 4
         raw_arrays: dict[str, Any] = {k: z[k] for k in z.files}
 
-    # Exact v3 roundtrip during ongoing outage
-    reloaded = CoupledForecaster.load(p3)
+    # Exact v4 roundtrip during ongoing outage
+    reloaded = CoupledForecaster.load(p4)
     for dt in (0, 10, 40, 240):
         assert reloaded.predict(dt) == pytest.approx(m.predict(dt), abs=0.0)
     for t in range(280, 300):
@@ -176,6 +176,25 @@ def test_fusion_checkpoint_v3_roundtrip_and_v2_migration(tmp_path: Path) -> None
         reloaded.observe(t, obs)
     assert reloaded.predict(0.0) == pytest.approx(m.predict(0.0), abs=0.0)
     assert reloaded.predict(40.0) == pytest.approx(m.predict(40.0), abs=0.0)
+
+    # Synthetic v3 checkpoint (no fus_dist_* arrays) migrates cleanly to v4
+    v3_arrays = {
+        k: v
+        for k, v in raw_arrays.items()
+        if k not in ("fus_dist_prob", "fus_dist_drift", "fus_dist_scale", "fus_dist_count")
+    }
+    v3_meta = dict(meta)
+    v3_meta["format_version"] = 3
+    v3_arrays["metadata"] = np.array(json.dumps(v3_meta))
+    p3 = tmp_path / "v3.npz"
+    with p3.open("wb") as fh:
+        np.savez_compressed(fh, **v3_arrays)
+    migrated_v3 = CoupledForecaster.load(p3)
+    assert np.all(migrated_v3.fusion.dist_prob == 0.0)
+    assert np.all(migrated_v3.fusion.dist_count == 0)
+    assert migrated_v3.predict(0.0)["x"] == pytest.approx(
+        float(raw_arrays["fus_xhat"][migrated_v3.registry["x"]]), abs=0.0
+    )
 
     # Synthetic v2 checkpoint (no fus_* arrays) migrates cleanly via seed_from_base
     v2_arrays = {k: v for k, v in raw_arrays.items() if not k.startswith("fus_")}
@@ -198,7 +217,7 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
     m = _trained_two_room_model(240)
     for t in range(240, 260):
         m.observe(t, {"y": 66.5, "u": 1})
-    p_full = tmp_path / "v3_full.npz"
+    p_full = tmp_path / "v4_full.npz"
     m.save(p_full)
 
     optional_keys = {
@@ -212,6 +231,14 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
         "fus_shadow_err",
         "fus_shadow_frz",
         "fus_shadow_count",
+        "fus_shadow_long_xhat",
+        "fus_shadow_long_age",
+        "fus_shadow_age_err",
+        "fus_shadow_age_count",
+        "fus_dist_prob",
+        "fus_dist_drift",
+        "fus_dist_scale",
+        "fus_dist_count",
         "cpl_pending_buffer",
         "cpl_pending_count",
         "ens_period",
@@ -219,7 +246,10 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
     }
     with np.load(p_full, allow_pickle=False) as z:
         assert optional_keys.issubset(set(z.files))
+        meta = json.loads(str(z["metadata"]))
+        meta["format_version"] = 3
         early_v3: dict[str, Any] = {k: z[k] for k in z.files if k not in optional_keys}
+        early_v3["metadata"] = np.array(json.dumps(meta))
 
     p_early = tmp_path / "v3_early.npz"
     with p_early.open("wb") as fh:
@@ -364,6 +394,8 @@ def test_fusion_numpy_numba_parity_adaptive_and_asymmetric() -> None:
         "shadow_anchor",
         "shadow_err",
         "shadow_frz",
+        "shadow_long_xhat",
+        "shadow_age_err",
     ):
         np.testing.assert_allclose(
             getattr(m_py.fusion, arr_name),

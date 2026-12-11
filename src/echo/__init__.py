@@ -47,26 +47,71 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 
+from echo.control import (
+    ActuatorHistory,
+    ControlSpec,
+    CostBreakdown,
+    Phase,
+    Plan,
+    StateObjective,
+    plan_control,
+)
 from echo.coupled import NPOOL, CoupledForecaster, CoupledState, ForecastError
-from echo.ensemble import ARMS, HORIZONS, EnsembleForecaster, EnsembleState
-from echo.fusion import LAGS, FusionState, first_passage
+from echo.ensemble import (
+    ARMS,
+    HORIZONS,
+    ROLE_CONTROL,
+    ROLE_EXOGENOUS,
+    ROLE_SINK,
+    ROLE_STATE,
+    ROLES,
+    EnsembleForecaster,
+    EnsembleState,
+)
+from echo.fusion import (
+    LAGS,
+    SHADOW_AGES,
+    DisturbanceEstimate,
+    FusionState,
+    LinearDynamics,
+    Rollout,
+    first_passage,
+    rollout_batch,
+)
 
 EchoForecaster = CoupledForecaster
 """Alias of :class:`CoupledForecaster`, the full ECHO stack (same API)."""
 
 __all__ = [
+    "ActuatorHistory",
+    "ControlSpec",
+    "CostBreakdown",
     "EchoForecaster",
     "CoupledForecaster",
     "CoupledState",
+    "DisturbanceEstimate",
     "ForecastError",
     "EnsembleForecaster",
     "EnsembleState",
     "FusionState",
+    "LinearDynamics",
+    "Phase",
+    "Plan",
+    "Rollout",
+    "StateObjective",
     "NPOOL",
     "ARMS",
     "HORIZONS",
     "LAGS",
+    "SHADOW_AGES",
+    "ROLES",
+    "ROLE_STATE",
+    "ROLE_CONTROL",
+    "ROLE_EXOGENOUS",
+    "ROLE_SINK",
     "first_passage",
+    "plan_control",
+    "rollout_batch",
 ]
 
 try:

@@ -9,3 +9,4 @@ dist/
 .basedpyright/
 .DS_Store
 benchmarks/.cache/
+cpp/build/

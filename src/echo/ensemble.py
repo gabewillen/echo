@@ -23,14 +23,16 @@ Contracts:
   train, and deeply stale origins after multi-hour/day outages do not poison
   risk or learner weights. The outlier gate can suppress a report per channel;
   rejected packets are counted, never silently reinterpreted.
-- State is array-only and bounded: the history ring never grows with stream
-  span. State tensors are owned by the forecaster instance; this module's
-  kernels are the only writers.
+- State is array-only and bounded in stream length: the history ring never
+  grows with stream span (per-channel arrays grow only with slot capacity,
+  optionally capped by ``max_capacity``). State tensors are owned by the
+  forecaster instance; this module's kernels are the only writers.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +50,46 @@ FloatArray = npt.NDArray[np.float64]
 F32Array = npt.NDArray[np.float32]
 IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
+UInt8Array = npt.NDArray[np.uint8]
+
+ROLE_STATE: int = 0
+"""Endogenous physical state variable (default for ``kind="real"``)."""
+ROLE_CONTROL: int = 1
+"""Exogenous actuated control input (default for ``kind="binary"``)."""
+ROLE_EXOGENOUS: int = 2
+"""External driving disturbance (e.g. weather, solar, open-window sensor)."""
+ROLE_SINK: int = 3
+"""Downstream readout/setpoint driven by others without feeding back into state."""
+ROLES: tuple[str, ...] = ("state", "control", "exogenous", "sink")
+"""Canonical causal channel role names, indexed by ``ROLE_*`` constants."""
+
+
+def default_roles_for_binary(binary: BoolArray) -> UInt8Array:
+    """Default per-slot causal roles matching legacy ``kind`` semantics:
+    ``binary -> control``, ``real -> state``."""
+    return np.where(binary, ROLE_CONTROL, ROLE_STATE).astype(np.uint8)
+
+
+def can_drive(src_role: int, dst_role: int) -> bool:
+    """Return whether a channel with ``src_role`` may causally drive ``dst_role``."""
+    if dst_role == ROLE_CONTROL:
+        return False
+    if dst_role == ROLE_EXOGENOUS:
+        return src_role == ROLE_EXOGENOUS
+    if dst_role == ROLE_STATE:
+        return src_role != ROLE_SINK
+    return True
+
+
+def _validate_roles_array(raw_roles: npt.NDArray[Any], capacity: int) -> UInt8Array:
+    """Validate and normalize a checkpoint/API roles array."""
+    arr = np.asarray(raw_roles)
+    if arr.shape != (capacity,) or arr.dtype.kind not in ("u", "i"):
+        raise ValueError("invalid roles")
+    if arr.size > 0 and (int(np.min(arr)) < 0 or int(np.max(arr)) >= len(ROLES)):
+        raise ValueError("invalid roles")
+    return arr.astype(np.uint8, copy=True)
+
 
 HORIZONS = (10, 20, 40, 120, 240, 480)
 """Default forecast horizons (minutes); all must stay below one day."""
@@ -287,6 +329,60 @@ def allocate_state(
     )
 
 
+def _next_capacity(old_d: int, max_capacity: int | None = None) -> int:
+    """Growth schedule: double below 32, then grow linearly by +16.
+
+    With ``max_capacity`` set, growth is clamped to it and a full model at
+    ``max_capacity`` raises ``ValueError("capacity exhausted ...")``.
+    """
+    grown = max(1, old_d * 2) if old_d < 32 else old_d + 16
+    if max_capacity is None:
+        return grown
+    if old_d >= max_capacity:
+        raise ValueError(
+            f"capacity exhausted (max_capacity={max_capacity}); "
+            "retire a channel or raise max_capacity"
+        )
+    return min(grown, max_capacity)
+
+
+def _validate_max_capacity(capacity: int, max_capacity: int | None) -> int | None:
+    """Validate an optional growth ceiling against the initial capacity."""
+    if max_capacity is None:
+        return None
+    if (
+        isinstance(max_capacity, (bool, np.bool_))
+        or int(max_capacity) != max_capacity
+        or int(max_capacity) < capacity
+    ):
+        raise ValueError("max_capacity must be None or an integer >= capacity")
+    return int(max_capacity)
+
+
+def resize_state(
+    state: EnsembleState,
+    new_capacity: int,
+    horizons: Sequence[int] | IntArray,
+    width: int,
+    ridge: float,
+) -> EnsembleState:
+    """Allocate a larger :class:`EnsembleState` preserving all existing slots bit-for-bit."""
+    old_d = len(state.last)
+    if new_capacity <= old_d:
+        raise ValueError(f"new_capacity ({new_capacity}) must exceed current capacity ({old_d})")
+    new = allocate_state(new_capacity, horizons, width, ridge)
+    new.stamps[:] = state.stamps
+    src_arrays = state_arrays(state)
+    dst_arrays = state_arrays(new)
+    for field_name, axis in _CHANNEL_AXIS.items():
+        src = src_arrays[field_name]
+        dst = dst_arrays[field_name]
+        selector: list[slice] = [slice(None)] * dst.ndim
+        selector[axis] = slice(0, old_d)
+        dst[tuple(selector)] = src
+    return new
+
+
 def _effective_stride(period: int, width: int, base_stride: int) -> int:
     """Context sampling stride scaled to the inferred cycle (bit-identical at 1440)."""
     if period == 1440:
@@ -299,6 +395,102 @@ def scale_decay(period: int, base_val: float, floor_val: float) -> float:
     if period == 1440:
         return base_val
     return max(floor_val, base_val * (period / 1440.0))
+
+
+def fast_horizon_index(hs: Sequence[int] | IntArray, period: int = 1440) -> int:
+    """Horizon index in ``hs`` closest in log-space to ``max(1.0, period / 36.0)``.
+
+    At defaults ``HORIZONS = (10, 20, 40, 120, 240, 480)`` and ``period = 1440``,
+    ``target = 40.0`` selects index ``2`` (bit-identical to ``_FAST_HORIZON = 2``).
+    """
+    n = len(hs)
+    if n == 0:
+        raise ValueError("horizons must be non-empty")
+    target = max(1.0, float(period) / 36.0)
+    log_t = math.log(target)
+    best_i = 0
+    best_d = abs(math.log(max(1.0, float(hs[0]))) - log_t)
+    for i in range(1, n):
+        dist = abs(math.log(max(1.0, float(hs[i]))) - log_t)
+        if dist < best_d:
+            best_d = dist
+            best_i = i
+    return best_i
+
+
+def _seasonal_phase_median(
+    history: FloatArray,
+    stamps: IntArray,
+    t_now: int,
+    j: int,
+    h_int: int,
+    period: int,
+) -> tuple[float, float]:
+    """7-cycle median and support (0..1) at phase ``(t_now + h_int) mod period``."""
+    rem = h_int % period
+    vals = np.empty(7, dtype=np.float64)
+    n = 0
+    for days in range(1, 8):
+        k = (t_now + rem - days * period) if rem > 0 else (t_now - days * period)
+        v = history_value(history, stamps, k, j, np.nan)
+        if np.isfinite(v):
+            vals[n] = v
+            n += 1
+    if n == 0:
+        return math.nan, 0.0
+    return float(np.median(vals[:n])), n / 7.0
+
+
+def _target_base_at(
+    history: FloatArray,
+    stamps: IntArray,
+    t_now: int,
+    j: int,
+    h: float,
+    period: int,
+    mu_j: float,
+) -> float:
+    """Phase-wrapped 7-cycle median smoothly blended with long-run mean ``mu_j``."""
+    h_lo = math.floor(h)
+    h_hi = math.ceil(h)
+    med_lo, sup_lo = _seasonal_phase_median(history, stamps, t_now, j, h_lo, period)
+    w_lo = min(1.0, (sup_lo * 7.0) / 3.0)
+    base_lo = (
+        (w_lo * med_lo + (1.0 - w_lo) * mu_j) if (w_lo > 0.0 and math.isfinite(med_lo)) else mu_j
+    )
+    if h_lo == h_hi:
+        return base_lo
+    med_hi, sup_hi = _seasonal_phase_median(history, stamps, t_now, j, h_hi, period)
+    w_hi = min(1.0, (sup_hi * 7.0) / 3.0)
+    base_hi = (
+        (w_hi * med_hi + (1.0 - w_hi) * mu_j) if (w_hi > 0.0 and math.isfinite(med_hi)) else mu_j
+    )
+    return base_lo + (h - h_lo) * (base_hi - base_lo)
+
+
+def extrapolate_prediction(
+    history: FloatArray,
+    stamps: IntArray,
+    t_now: int,
+    j: int,
+    h: float,
+    h_max: float,
+    p_max: float,
+    period: int,
+    mu_j: float,
+    is_binary: bool,
+) -> float:
+    """Smoothly continue a forecast past ``h_max`` via damped anomaly + diurnal phase."""
+    tb_h = _target_base_at(history, stamps, t_now, j, h, period, mu_j)
+    tb_max = _target_base_at(history, stamps, t_now, j, h_max, period, mu_j)
+    tau_p = max(float(period), h_max)
+    pred = tb_h + math.exp(-(h - h_max) / tau_p) * (p_max - tb_max)
+    if is_binary:
+        if pred < 0.0:
+            pred = 0.0
+        elif pred > 1.0:
+            pred = 1.0
+    return pred
 
 
 def detect_period(
@@ -395,6 +587,30 @@ def detect_period(
     return chosen, float(scores[chosen])
 
 
+def _best_period_consensus(
+    hits: list[tuple[int, float]],
+    active_n: int,
+) -> tuple[int, float, bool]:
+    """Quorum-guarded period consensus helper."""
+    if not hits:
+        return 1440, 0.0, False
+    quorum = 2 if active_n >= 3 else 1
+    best_cluster_p = 1440
+    best_cluster_sc = 0.0
+    best_cluster_sz = 0
+    for p_anchor, _ in hits:
+        members = [(p, sc) for p, sc in hits if abs(p - p_anchor) <= 3]
+        if len(members) >= quorum:
+            mean_sc = float(np.mean([sc for _, sc in members]))
+            if (len(members), mean_sc) > (best_cluster_sz, best_cluster_sc):
+                best_cluster_sz = len(members)
+                best_cluster_sc = mean_sc
+                best_cluster_p = int(round(float(np.median([p for p, _ in members]))))
+    if best_cluster_sz >= quorum:
+        return best_cluster_p, best_cluster_sc, True
+    return 1440, 0.0, False
+
+
 def refresh_periods(
     t: int,
     s: EnsembleState,
@@ -403,11 +619,18 @@ def refresh_periods(
     ridge: float,
     *,
     share_consensus: bool = False,
+    roles: UInt8Array | None = None,
+    learn_weights: FloatArray | None = None,
 ) -> BoolArray:
-    """Periodically re-estimate each active real channel's diurnal period from
-    its recent history ring. Returns a bool mask of channels whose cadence
-    shifted substantially (triggering clean seasonal-learner reset)."""
+    """Periodically re-estimate each active non-control real channel's diurnal
+    period from its recent history ring. Returns a bool mask of channels whose
+    cadence shifted substantially (triggering clean seasonal-learner reset).
+
+    Channels whose ``learn_weights`` entry is not ``> 0`` (``0`` or nan) are
+    frozen: their period, period score, learners, risk and issued ring are
+    left untouched (their history still informs the shared consensus)."""
     d = len(s.last)
+    eff_roles = default_roles_for_binary(binary) if roles is None else roles
     changed = np.zeros(d, dtype=bool)
     if t < 720 or not (t in (720, 1440, 2880, 4800) or (t > 4800 and t % 2880 == 0)):
         return changed
@@ -419,46 +642,66 @@ def refresh_periods(
 
     cand_p = np.full(d, 1440, dtype=np.int64)
     cand_sc = np.zeros(d, dtype=np.float64)
-    active_real = 0
-    strong_hits: list[tuple[int, float]] = []
+    active_exo = 0
+    active_state = 0
+    active_sink = 0
+    hits_exo: list[tuple[int, float]] = []
+    hits_state: list[tuple[int, float]] = []
+    hits_sink: list[tuple[int, float]] = []
     for j in range(d):
-        if binary[j] or not np.isfinite(s.last[j]):
+        rj = int(eff_roles[j])
+        if binary[j] or rj == ROLE_CONTROL or not np.isfinite(s.last[j]):
             continue
-        active_real += 1
         series = np.where(valid_rows, s.history[idxs, j], np.nan)
         p_hat, sc_hat = detect_period(series)
         cand_p[j] = p_hat
         cand_sc[j] = sc_hat
+        active_sink += 1
+        if rj == ROLE_EXOGENOUS:
+            active_exo += 1
+            active_state += 1
+        elif rj == ROLE_STATE:
+            active_state += 1
         if sc_hat >= 0.40:
-            strong_hits.append((p_hat, sc_hat))
+            hit = (p_hat, sc_hat)
+            hits_sink.append(hit)
+            if rj == ROLE_EXOGENOUS:
+                hits_exo.append(hit)
+                hits_state.append(hit)
+            elif rj == ROLE_STATE:
+                hits_state.append(hit)
 
-    # Multi-channel consensus requires quorum (>= 2 agreeing channels when >= 3
-    # real channels are active) so a single noisy channel never hijacks the array.
-    if share_consensus and strong_hits:
-        quorum = 2 if active_real >= 3 else 1
-        best_cluster_p = 1440
-        best_cluster_sc = 0.0
-        best_cluster_sz = 0
-        for p_anchor, _ in strong_hits:
-            members = [(p, sc) for p, sc in strong_hits if abs(p - p_anchor) <= 3]
-            if len(members) >= quorum:
-                mean_sc = float(np.mean([sc for _, sc in members]))
-                if (len(members), mean_sc) > (best_cluster_sz, best_cluster_sc):
-                    best_cluster_sz = len(members)
-                    best_cluster_sc = mean_sc
-                    best_cluster_p = int(round(float(np.median([p for p, _ in members]))))
-        if best_cluster_sz >= quorum:
-            for j in range(d):
-                if binary[j] or not np.isfinite(s.last[j]):
-                    continue
-                if cand_sc[j] < 0.30:
-                    cand_p[j] = best_cluster_p
-                    cand_sc[j] = 0.8 * best_cluster_sc
+    # Multi-channel consensus stays strictly causally clean:
+    # - exogenous consensus uses only exogenous channels
+    # - state consensus uses state + exogenous (never sink)
+    # - sink consensus may use state + exogenous + sink
+    if share_consensus:
+        exo_p, exo_sc, has_exo_c = _best_period_consensus(hits_exo, active_exo)
+        st_p, st_sc, has_st_c = _best_period_consensus(hits_state, active_state)
+        sk_p, sk_sc, has_sk_c = _best_period_consensus(hits_sink, active_sink)
+        for j in range(d):
+            rj = int(eff_roles[j])
+            if binary[j] or rj == ROLE_CONTROL or not np.isfinite(s.last[j]):
+                continue
+            if cand_sc[j] >= 0.30:
+                continue
+            if rj == ROLE_EXOGENOUS and has_exo_c:
+                cand_p[j] = exo_p
+                cand_sc[j] = 0.8 * exo_sc
+            elif rj == ROLE_STATE and has_st_c:
+                cand_p[j] = st_p
+                cand_sc[j] = 0.8 * st_sc
+            elif rj == ROLE_SINK and has_sk_c:
+                cand_p[j] = sk_p
+                cand_sc[j] = 0.8 * sk_sc
 
     h_count = s.risk.shape[0]
     inv_r = 1.0 / ridge
     for j in range(d):
-        if binary[j] or not np.isfinite(s.last[j]):
+        rj = int(eff_roles[j])
+        if binary[j] or rj == ROLE_CONTROL or not np.isfinite(s.last[j]):
+            continue
+        if learn_weights is not None and not (float(learn_weights[j]) > 0.0):
             continue
         if cand_sc[j] < 0.30:
             continue
@@ -527,13 +770,30 @@ def day_weights(
     t: int,
     binary: BoolArray | None = None,
     period: int = 1440,
+    roles: UInt8Array | None = None,
+    target_role: int = ROLE_STATE,
 ) -> tuple[FloatArray, float]:
     """Similarity of the state now to the state at ``t - (k+1)*period``, k = 0..5,
-    over finite real channels (falling back to all finite channels if none are
-    real): trajectory shape at sub-cycle lags plus current level.
+    respecting causal channel roles:
+
+    - For ``ROLE_EXOGENOUS`` targets: match only over ``ROLE_EXOGENOUS`` channels
+      (real exogenous first, falling back to all finite exogenous).
+    - For ``ROLE_STATE`` / ``ROLE_CONTROL`` / ``ROLE_SINK`` targets: match over
+      real ``ROLE_STATE`` + ``ROLE_EXOGENOUS`` channels (excluding ``control`` and
+      ``sink``), falling back to all non-sink finite channels (and all finite
+      channels only when ``target_role == ROLE_SINK``).
+
     Distances self-normalise (softmin with the median distance as scale).
     Returns (weights, day-match confidence)."""
-    use_real_only = binary is not None and not bool(np.all(binary))
+    d = len(scale)
+    if roles is not None:
+        eff_roles = roles
+    elif binary is not None:
+        eff_roles = default_roles_for_binary(binary)
+    else:
+        eff_roles = np.full(d, ROLE_STATE, dtype=np.uint8)
+    exo_only = target_role == ROLE_EXOGENOUS
+    allow_sink_fallback = target_role == ROLE_SINK
     shape_lags = (
         max(1, period // 24),
         max(2, period // 12),
@@ -547,9 +807,15 @@ def day_weights(
             continue
         total = 0.0
         n = 0
-        for c in range(len(scale)):
-            if use_real_only and binary is not None and binary[c]:
-                continue
+        for c in range(d):
+            rc = int(eff_roles[c])
+            is_bin_c = bool(binary[c]) if binary is not None else False
+            if exo_only:
+                if rc != ROLE_EXOGENOUS or is_bin_c:
+                    continue
+            else:
+                if rc not in (ROLE_STATE, ROLE_EXOGENOUS) or is_bin_c:
+                    continue
             xn = history_value(history, stamps, t, c, np.nan)
             xb = history_value(history, stamps, b, c, np.nan)
             if not (np.isfinite(xn) and np.isfinite(xb)):
@@ -561,8 +827,27 @@ def day_weights(
                 pb = history_value(history, stamps, b - lag, c, xb)
                 total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
                 n += 1
-        if n == 0 and use_real_only:
-            for c in range(len(scale)):
+        if n == 0:
+            for c in range(d):
+                rc = int(eff_roles[c])
+                if exo_only:
+                    if rc != ROLE_EXOGENOUS:
+                        continue
+                elif rc == ROLE_SINK:
+                    continue
+                xn = history_value(history, stamps, t, c, np.nan)
+                xb = history_value(history, stamps, b, c, np.nan)
+                if not (np.isfinite(xn) and np.isfinite(xb)):
+                    continue
+                total += min(4.0, abs(xn - xb) / scale[c])
+                n += 1
+                for lag in shape_lags:
+                    pn = history_value(history, stamps, t - lag, c, xn)
+                    pb = history_value(history, stamps, b - lag, c, xb)
+                    total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
+                    n += 1
+        if n == 0 and allow_sink_fallback:
+            for c in range(d):
                 xn = history_value(history, stamps, t, c, np.nan)
                 xb = history_value(history, stamps, b, c, np.nan)
                 if not (np.isfinite(xn) and np.isfinite(xb)):
@@ -798,6 +1083,7 @@ def rls(
     y: float,
     forget: float,
     clip_error: bool,
+    learn_weight: float = 1.0,
 ) -> None:
     """One recursive-least-squares update; ``clip_error`` bounds the innovation."""
     rls_step(
@@ -807,6 +1093,7 @@ def rls(
         y,
         forget,
         error_clip=20.0 if clip_error else None,
+        learn_weight=learn_weight,
     )
 
 
@@ -826,6 +1113,8 @@ def step(
     adj: FloatArray,
     lam: float = 0.0,
     fast_decay: float = 0.0,
+    roles: UInt8Array | None = None,
+    learn_weights: FloatArray | None = None,
 ) -> F32Array:
     """One integer-minute event: gate, accept, mature labels at their origins,
     re-learn, then issue this minute's arms and blend into ``s.current``.
@@ -837,7 +1126,9 @@ def step(
     Returns ``s.current`` (rows 0..10 arms, row 11 the risk-weighted blend).
     """
     d = len(s.last)
+    eff_roles = default_roles_for_binary(binary) if roles is None else roles
     h_count = len(hs)
+    fast_idx = fast_horizon_index(hs)
     span = len(s.stamps)
     issued_span = s.issued.shape[0]
     accepted = np.zeros(d, dtype=bool)
@@ -852,7 +1143,14 @@ def step(
         med = float(np.median(vals))
         mad = float(np.median(np.abs(vals - med)))
         limit = max(20.0 * 1.4826 * mad, 4.0 * abs(med), 1e-9)
-        if gate and not binary[j] and n >= 5 and abs(v - med) > limit:
+        rj = int(eff_roles[j])
+        if (
+            gate
+            and not binary[j]
+            and rj not in (ROLE_CONTROL, ROLE_SINK)
+            and n >= 5
+            and abs(v - med) > limit
+        ):
             s.rejections[j] += 1
             continue
         accepted[j] = True
@@ -865,20 +1163,37 @@ def step(
         origin = t - int(hs[h])
         if origin < 0:
             continue
-        dw_cache_o: dict[int, tuple[FloatArray, float]] = {}
+        dw_cache_o: dict[tuple[int, int], tuple[FloatArray, float]] = {}
         max_stale = max(float(hs[h]), 180.0)
         for j in range(d):
             if not accepted[j]:
+                continue
+            lw_j = 1.0 if learn_weights is None else float(learn_weights[j])
+            if not (lw_j > 0.0):  # 0 or nan: frozen
                 continue
             orig_age = s.ages[origin % span, j]
             if not np.isfinite(orig_age) or orig_age > max_stale:
                 continue
             pj = int(s.period[j])
-            if pj not in dw_cache_o:
-                dw_cache_o[pj] = day_weights(
-                    s.history, s.stamps, s.scale, origin, binary, period=pj
+            rj = int(eff_roles[j])
+            dw_mode = (
+                ROLE_EXOGENOUS
+                if rj == ROLE_EXOGENOUS
+                else (ROLE_SINK if rj == ROLE_SINK else ROLE_STATE)
+            )
+            dw_key = (pj, dw_mode)
+            if dw_key not in dw_cache_o:
+                dw_cache_o[dw_key] = day_weights(
+                    s.history,
+                    s.stamps,
+                    s.scale,
+                    origin,
+                    binary,
+                    period=pj,
+                    roles=eff_roles,
+                    target_role=dw_mode,
                 )
-            dwo, cfo = dw_cache_o[pj]
+            dwo, cfo = dw_cache_o[dw_key]
             ax, dx, ex, sx, anchor, mean, valid = context(
                 s.history,
                 s.ages,
@@ -900,10 +1215,12 @@ def step(
             actual = float(raw[j]) - adj[h, j]
             reference = s.risk_time[h, j]
             h_val = float(hs[h])
-            base_decay = fast_decay if (fast_decay > 0.0 and h == 2) else risk_decay
+            base_decay = fast_decay if (fast_decay > 0.0 and h == fast_idx) else risk_decay
             decay = max(scale_decay(pj, base_decay, 24.0), 4.0 * h_val)
             dt_risk = min(max(1.0, t - reference), 0.1 * decay)
             alpha = 1.0 - np.exp(-dt_risk / decay)
+            if lw_j < 1.0:
+                alpha *= lw_j
             issued_row = s.issued[origin % issued_span, h, j]
             for k in range(_ISSUED_ARMS):
                 p = float(issued_row[k])
@@ -927,8 +1244,14 @@ def step(
                 (actual - anchor) / s.scale[j],
                 forget_ar_j,
                 True,
+                learn_weight=lw_j,
             )
-            nlms(s.dlinear_weights[h, j], dx, (actual - s.first[j]) / s.scale[j], lr)
+            nlms(
+                s.dlinear_weights[h, j],
+                dx,
+                (actual - s.first[j]) / s.scale[j],
+                lr if lw_j >= 1.0 else lr * lw_j,
+            )
             rls(
                 s.elf_weights[h, j],
                 s.elf_precision[h, j],
@@ -936,6 +1259,7 @@ def step(
                 (actual - mean) / s.scale[j],
                 1.0,
                 False,
+                learn_weight=lw_j,
             )
             rls(
                 s.analog_weights[h, j],
@@ -944,6 +1268,7 @@ def step(
                 (actual - anchor) / s.scale[j],
                 forget_half_j,
                 True,
+                learn_weight=lw_j,
             )
             rls(
                 s.cumulative_weights[h, j],
@@ -952,6 +1277,7 @@ def step(
                 (actual - anchor) / s.scale[j],
                 1.0,
                 True,
+                learn_weight=lw_j,
             )
             s.labels[h, j] += 1
     # Correct only actual accepted measurements.
@@ -967,14 +1293,30 @@ def step(
     for j in range(d):
         s.ages[slot, j] = t - s.last_time[j] if np.isfinite(s.last[j]) else np.nan
     s.current[:] = np.nan
-    dw_cache_t: dict[int, tuple[FloatArray, float]] = {}
+    dw_cache_t: dict[tuple[int, int], tuple[FloatArray, float]] = {}
     for j in range(d):
         if not np.isfinite(s.last[j]):
             continue
         pj = int(s.period[j])
-        if pj not in dw_cache_t:
-            dw_cache_t[pj] = day_weights(s.history, s.stamps, s.scale, t, binary, period=pj)
-        dwt, cft = dw_cache_t[pj]
+        rj = int(eff_roles[j])
+        dw_mode = (
+            ROLE_EXOGENOUS
+            if rj == ROLE_EXOGENOUS
+            else (ROLE_SINK if rj == ROLE_SINK else ROLE_STATE)
+        )
+        dw_key = (pj, dw_mode)
+        if dw_key not in dw_cache_t:
+            dw_cache_t[dw_key] = day_weights(
+                s.history,
+                s.stamps,
+                s.scale,
+                t,
+                binary,
+                period=pj,
+                roles=eff_roles,
+                target_role=dw_mode,
+            )
+        dwt, cft = dw_cache_t[dw_key]
         anchor = float(s.last[j])
         span_lim = max(s.high[j] - s.low[j], s.scale[j])
         for h in range(h_count):
@@ -1020,12 +1362,13 @@ def step(
             estimate = anchor
             if s.risk_count[h, j] > 0:
                 profile = s.risk[h, j].copy()
-                if lam > 0.0 and h > 2 and s.risk_count[2, j] > 0:
+                if lam > 0.0 and h > fast_idx and s.risk_count[fast_idx, j] > 0:
                     b_hot = max(float(np.min(s.risk[h, j])), 1e-12)
-                    b_fast = max(float(np.min(s.risk[2, j])), 1e-12)
+                    b_fast = max(float(np.min(s.risk[fast_idx, j])), 1e-12)
                     for k in range(_ISSUED_ARMS):
                         profile[k] = b_hot * (
-                            (1.0 - lam) * s.risk[h, j, k] / b_hot + lam * s.risk[2, j, k] / b_fast
+                            (1.0 - lam) * s.risk[h, j, k] / b_hot
+                            + lam * s.risk[fast_idx, j, k] / b_fast
                         )
                 best = float(np.min(profile))
                 temperature = max(0.10 * best, 0.001 * s.scale[j], 1e-10)
@@ -1043,7 +1386,11 @@ def step(
 class EnsembleForecaster:
     """Per-channel ensemble forecaster (the E, H, O of ECHO).
 
-    Finite resources, dynamic names, bounded state. Registering a channel never
+    Dynamic names over slot-indexed array state. State is bounded in stream
+    length but grows with slot capacity: registering past the current capacity
+    auto-grows every per-channel array (doubling below 32 slots, then +16),
+    and retiring never shrinks it. Pass ``max_capacity`` to cap growth;
+    registering past it raises ``ValueError``. Registering a channel never
     touches existing channels' learned weights or immediate predictions. For
     full cross-channel coupled correction and held-input counterfactuals, use
     :class:`echo.coupled.CoupledForecaster`.
@@ -1065,10 +1412,12 @@ class EnsembleForecaster:
         gate: bool = True,
         ridge: float = 0.1,
         backend: str = "auto",
+        max_capacity: int | None = None,
     ) -> None:
         self._backend = _acceleration.resolve(backend)
         if capacity < 1 or width < 25 or stride < 1 or max(horizons) >= 1440:
             raise ValueError("invalid dimensions/horizons")
+        max_cap = _validate_max_capacity(capacity, max_capacity)
         if learning_rate <= 0 or ridge <= 0 or half_life <= 0 or risk_decay <= 0:
             raise ValueError("positive learning constants required")
         hs = np.asarray(horizons, dtype=np.int64)
@@ -1084,9 +1433,11 @@ class EnsembleForecaster:
             risk_decay=risk_decay,
             gate=gate,
             ridge=ridge,
+            max_capacity=max_cap,
         )
         self._horizons = hs
         self._binary = np.zeros(capacity, dtype=bool)
+        self._roles: UInt8Array = np.full(capacity, ROLE_STATE, dtype=np.uint8)
         self._state = allocate_state(capacity, hs, width, ridge)
         self._fourier = fourier_basis(width)
         self._registry: dict[str, int] = {}
@@ -1103,6 +1454,12 @@ class EnsembleForecaster:
         return dict(self._config)
 
     @property
+    def max_capacity(self) -> int | None:
+        """Optional slot-capacity ceiling for auto-grow (``None`` = unbounded)."""
+        raw = self._config.get("max_capacity")
+        return None if raw is None else int(raw)
+
+    @property
     def registry(self) -> Mapping[str, int]:
         """Registered channel name -> slot index (immutable mapping view)."""
         return MappingProxyType(self._registry)
@@ -1116,6 +1473,16 @@ class EnsembleForecaster:
     def binary(self) -> BoolArray:
         """Per-slot kind flags (True = binary channel)."""
         return self._binary
+
+    @property
+    def roles(self) -> UInt8Array:
+        """Per-slot causal role ids (see :data:`ROLES`)."""
+        return self._roles
+
+    @property
+    def channel_roles(self) -> Mapping[str, str]:
+        """Registered channel name -> causal role name (immutable mapping view)."""
+        return MappingProxyType({k: ROLES[int(self._roles[j])] for k, j in self._registry.items()})
 
     @property
     def state(self) -> EnsembleState:
@@ -1159,9 +1526,10 @@ class EnsembleForecaster:
 
     @property
     def state_bytes(self) -> int:
-        """Total bytes of ensemble state (diagnostic; bounded by capacity)."""
+        """Total bytes of ensemble state (diagnostic). Scales with the current
+        slot capacity, which grows on registration up to ``max_capacity``."""
         total = sum(x.nbytes for x in state_arrays(self._state).values())
-        return int(total + self._binary.nbytes + self._fourier.nbytes)
+        return int(total + self._binary.nbytes + self._roles.nbytes + self._fourier.nbytes)
 
     # ---- learning ---------------------------------------------------------
 
@@ -1176,25 +1544,61 @@ class EnsembleForecaster:
         self._timestamp = timestamp
         self._count += 1
 
-    def register(self, name: str, kind: str = "real") -> None:
-        """Bind ``name`` to a slot; ``kind`` is ``real`` or ``binary``.
+    def _grow(self, new_capacity: int) -> None:
+        """Grow slot capacity in place without modifying existing channels."""
+        old_d = len(self._binary)
+        new_state = resize_state(
+            self._state,
+            new_capacity,
+            self._horizons,
+            int(self._config["width"]),
+            float(self._config["ridge"]),
+        )
+        new_binary = np.zeros(new_capacity, dtype=bool)
+        new_binary[:old_d] = self._binary
+        new_roles: UInt8Array = np.full(new_capacity, ROLE_STATE, dtype=np.uint8)
+        new_roles[:old_d] = self._roles
+        self._state = new_state
+        self._binary = new_binary
+        self._roles = new_roles
+        self._config["capacity"] = new_capacity
 
-        Re-registering the same name/kind is a no-op. Existing channel state is
-        never touched by any register call.
+    def register(self, name: str, kind: str = "real", role: str | None = None) -> None:
+        """Bind ``name`` to a slot; ``kind`` is ``real`` or ``binary`` and
+        ``role`` is one of :data:`ROLES` (defaults to ``"control"`` for
+        ``"binary"`` and ``"state"`` for ``"real"``).
+
+        Re-registering the same name/kind/role is a no-op; re-registering an
+        existing name with ``role=None`` compares only ``kind`` (so it keeps a
+        non-default role). Existing channel state is never touched by any
+        register call; capacity grows automatically when all slots are
+        occupied, unless ``max_capacity`` is set and reached, in which case
+        ``ValueError("capacity exhausted ...")`` is raised and nothing changes.
         """
         if not name or kind not in ("real", "binary"):
             raise ValueError("invalid name/type")
+        resolved_role = ("control" if kind == "binary" else "state") if role is None else role
+        if resolved_role not in ROLES:
+            raise ValueError("invalid role")
+        role_id = ROLES.index(resolved_role)
         if name in self._registry:
-            if self._binary[self._registry[name]] != (kind == "binary"):
+            slot = self._registry[name]
+            if self._binary[slot] != (kind == "binary") or (
+                role is not None and int(self._roles[slot]) != role_id
+            ):
                 raise ValueError("retire to change type")
             return
         taken = set(self._registry.values())
         free = [i for i in range(len(self._binary)) if i not in taken]
         if not free:
-            raise ValueError("capacity exhausted; current learning unchanged")
-        j = free[0]
+            old_d = len(self._binary)
+            self._grow(_next_capacity(old_d, self.max_capacity))
+            j = old_d
+        else:
+            j = free[0]
         self._registry[name] = j
         self._binary[j] = kind == "binary"
+        self._roles[j] = role_id
         self._generations[name] = self._next_generation
         self._next_generation += 1
 
@@ -1230,6 +1634,7 @@ class EnsembleForecaster:
             c["width"],
             c["ridge"],
             share_consensus=False,
+            roles=self._roles,
         )
         step_impl = _acceleration.ensemble_step if self._backend == "numba" else step
         step_impl(
@@ -1246,6 +1651,7 @@ class EnsembleForecaster:
             self._fourier,
             self._state,
             np.zeros((len(self._horizons), len(self._binary))),
+            roles=self._roles,
         )
         self._timestamp = int(timestamp)
         self._count += 1
@@ -1253,36 +1659,72 @@ class EnsembleForecaster:
     # ---- queries ----------------------------------------------------------
 
     def predict(self, delta_t: float, arm: str = "candidate") -> dict[str, float | None]:
-        """Per-channel blended forecast ``delta_t`` minutes ahead (a family of
-        piecewise-linear interpolations over the issued horizons).
+        """Per-channel blended forecast ``delta_t`` minutes ahead.
+
+        For ``0 <= delta_t <= max(horizons)``, piecewise-linearly interpolates
+        over the issued horizons; for ``delta_t > max(horizons)``, smoothly
+        continues via damped anomaly + diurnal phase continuation.
 
         ``arm`` names one of :data:`ARMS`; ``candidate`` is the risk-weighted
         blend. Channels with no accepted value yet map to ``None``.
         """
         h = float(delta_t)
-        if not np.isfinite(h) or h < 0 or h > max(self._horizons):
+        if not np.isfinite(h) or h < 0:
             raise ValueError("unsupported horizon")
         if arm not in ARMS:
             raise ValueError(f"unsupported arm {arm!r}")
         a = ARMS.index(arm)
         s = self._state
-        knots = np.concatenate((np.array([0.0]), self._horizons.astype(np.float64)))
-        return {
-            k: (
-                None
-                if not np.isfinite(value := s.last[j])
-                else float(
-                    np.interp(
-                        h,
-                        knots,
-                        np.concatenate(
-                            (np.array([float(value)]), s.current[a, :, j].astype(np.float64))
-                        ),
+        h_max = float(self._horizons[-1])
+        if h <= h_max:
+            knots = np.concatenate((np.array([0.0]), self._horizons.astype(np.float64)))
+            return {
+                k: (
+                    None
+                    if not np.isfinite(value := s.last[j])
+                    else float(
+                        np.interp(
+                            h,
+                            knots,
+                            np.concatenate(
+                                (np.array([float(value)]), s.current[a, :, j].astype(np.float64))
+                            ),
+                        )
                     )
                 )
+                for k, j in self._registry.items()
+            }
+        t_now = self._count - 1
+        out: dict[str, float | None] = {}
+        for k, j in self._registry.items():
+            raw_last = float(s.last[j])
+            if not np.isfinite(raw_last):
+                out[k] = None
+                continue
+            if a == 0:  # filtered_persistence stays anchored
+                out[k] = raw_last
+                continue
+            p_max = float(s.current[a, -1, j])
+            if not np.isfinite(p_max):
+                p_max = raw_last
+            mu_j = (
+                0.5 * (float(s.low[j]) + float(s.high[j]))
+                if (np.isfinite(s.low[j]) and np.isfinite(s.high[j]))
+                else raw_last
             )
-            for k, j in self._registry.items()
-        }
+            out[k] = extrapolate_prediction(
+                s.history,
+                s.stamps,
+                t_now,
+                j,
+                h,
+                h_max,
+                p_max,
+                int(s.period[j]),
+                mu_j,
+                bool(self._binary[j]),
+            )
+        return out
 
     def time_to_threshold(
         self,
@@ -1294,13 +1736,14 @@ class EnsembleForecaster:
         """Minutes until ``name`` first reaches ``value`` on the chosen arm's
         mean curve - inside the covered horizons; ``never_observed`` before
         the first report; ``no_mean_curve_crossing`` (with ``censor_minutes``)
-        when the curve never reaches the value."""
+        when the curve never reaches the value. An unregistered ``name``
+        raises ``KeyError`` (like ``observe``)."""
         if direction not in ("above", "below") or not np.isfinite(value):
             raise ValueError("invalid query")
         if arm not in ARMS:
             raise ValueError(f"unsupported arm {arm!r}")
         if name not in self._registry:
-            raise KeyError(name)
+            raise KeyError(f"unknown channel {name!r}")
         j = self._registry[name]
         s = self._state
         prev = float(s.last[j])
@@ -1334,6 +1777,7 @@ class EnsembleForecaster:
         j = self._registry.pop(name)
         self._generations.pop(name)
         self._binary[j] = False
+        self._roles[j] = ROLE_STATE
         fresh = allocate_state(
             len(self._binary),
             self._config["horizons"],
@@ -1361,6 +1805,7 @@ class EnsembleForecaster:
         next_generation: int,
         timestamp: int | None,
         count: int,
+        roles: UInt8Array | None = None,
     ) -> None:
         """Adopt a complete checkpoint (package-internal reload surface used
         by both ``load`` and the coupled layer's composed checkpoint)."""
@@ -1373,9 +1818,18 @@ class EnsembleForecaster:
             j < 0 or j >= len(binary) for j in registry.values()
         ):
             raise ValueError("invalid registry")
+        resolved_roles = (
+            default_roles_for_binary(binary)
+            if roles is None
+            else _validate_roles_array(roles, len(binary))
+        )
         self._config = dict(config)
+        self._config["max_capacity"] = _validate_max_capacity(
+            len(binary), cast("int | None", config.get("max_capacity"))
+        )
         self._horizons = hs
         self._binary = binary.copy()
+        self._roles = resolved_roles
         self._state = state
         self._fourier = fourier_basis(int(config["width"]))
         self._registry = dict(registry)
@@ -1399,7 +1853,11 @@ class EnsembleForecaster:
             timestamp=self._timestamp,
             count=self._count,
         )
-        payload: dict[str, Any] = {"metadata": np.array(json.dumps(meta)), "binary": self._binary}
+        payload: dict[str, Any] = {
+            "metadata": np.array(json.dumps(meta)),
+            "binary": self._binary,
+            "roles": self._roles,
+        }
         payload.update({checkpoint_key(k): v for k, v in state_arrays(self._state).items()})
         with p.open("wb") as f:
             np.savez_compressed(f, **payload)
@@ -1420,15 +1878,22 @@ class EnsembleForecaster:
             fresh = cls(**config, backend=backend)
             references = state_arrays(fresh._state)
             rebuilt = rebuild_ensemble_state(z, "", references, legacy_v1=is_v1)
+            binary_arr = np.asarray(z["binary"]).copy().astype(bool)
+            roles_arr = (
+                _validate_roles_array(z["roles"], len(binary_arr))
+                if "roles" in z.files
+                else default_roles_for_binary(binary_arr)
+            )
             fresh.adopt_checkpoint(
                 config=config,
-                binary=np.asarray(z["binary"]).copy().astype(bool),
+                binary=binary_arr,
                 state=rebuilt,
                 registry=dict(cast(dict[str, int], meta["registry"])),
                 generations=dict(cast(dict[str, int], meta["generations"])),
                 next_generation=int(meta["next_generation"]),
                 timestamp=meta["timestamp"],
                 count=int(meta["count"]),
+                roles=roles_arr,
             )
             return fresh
 

@@ -2083,6 +2083,45 @@ def _propagate_epi_numpy(
         ws.epi_std[j] = new_epi
 
 
+def _rate_acc_ordered(
+    rw_0: FloatArray,
+    rw_1: FloatArray,
+    rw_2: FloatArray,
+    rw_own: FloatArray,
+    level: FloatArray,
+    phi1: FloatArray | None,
+    lag: FloatArray,
+    z_all: FloatArray,
+    finite_x: BoolArray,
+) -> FloatArray:
+    """Rollout rate-head sum ``w0 + sum_k w1_k*level_k + sum_k w2_k*lag_k + w_own*z``,
+    accumulated one term at a time in ascending feature order (finite drivers only), the
+    same IEEE operation sequence as the Numba and C++20 kernels. ``@`` / ``einsum`` are not
+    used here because their summation order is implementation-defined.
+
+    Leading axes (``...``) are candidates; the last axis is the target channel. ``phi1``,
+    when given, holds per-target level features ``(..., j, k)`` and overrides ``level``.
+    """
+    acc = np.array(np.broadcast_to(rw_0, z_all.shape), dtype=np.float64)
+    for k in range(rw_0.shape[0]):
+        v = phi1[..., :, k] if phi1 is not None else level[..., k, None]
+        acc += np.where(finite_x[..., k, None], rw_1[:, k] * v, 0.0)
+    for k in range(rw_0.shape[0]):
+        acc += np.where(finite_x[..., k, None], rw_2[:, k] * lag[..., k, None], 0.0)
+    return acc + rw_own * z_all
+
+
+def _eq_acc_ordered(
+    eq_w_0: FloatArray, eq_w_feat: FloatArray, ze_all: FloatArray, finite_x: BoolArray
+) -> FloatArray:
+    """Equilibrium-head sum ``w0 + sum_k w_k*ze_k`` in ascending feature order (finite
+    drivers only), matching the Numba and C++20 kernels operation for operation."""
+    se = np.array(np.broadcast_to(eq_w_0, ze_all.shape), dtype=np.float64)
+    for k in range(eq_w_0.shape[0]):
+        se += np.where(finite_x[..., k, None], eq_w_feat[:, k] * ze_all[..., k, None], 0.0)
+    return se
+
+
 def _rollout_step_numpy(
     ws: _NumpyRolloutWorkspace,
     hold_mask: BoolArray,
@@ -2169,11 +2208,10 @@ def _rollout_step_numpy(
                 pair_ok, (x_clean[None, :] - x_clean[:, None]) / ws.safe_scale[:, None], 0.0
             )
             phi1 = np.where(pair_ok, np.arcsinh(pair_diff) / 3.0, base_col1[None, :])
-            term1 = np.einsum("jk,jk->j", ws.rw_1, phi1)
-        else:
-            term1 = ws.rw_1 @ base_col1
 
-        rate_acc = ws.rw_0 + term1 + (ws.rw_2 @ base_col2) + ws.rw_own * z_all
+        rate_acc = _rate_acc_ordered(
+            ws.rw_0, ws.rw_1, ws.rw_2, ws.rw_own, base_col1, phi1, base_col2, z_all, finite_x
+        )
         rate = np.where(
             ws.do_rate,
             np.clip(rate_acc * ws.safe_scale, -ws.rate_cap_phys, ws.rate_cap_phys),
@@ -2182,7 +2220,11 @@ def _rollout_step_numpy(
         nx = x_clean + ws.trust_arr * rate + ws.dist_drift_arr
 
         if ws.any_eq:
-            se = np.clip(ws.eq_w_0 + (ws.eq_w_feat @ ze_all), -_EQ_LIN_CAP, _EQ_LIN_CAP)
+            se = np.clip(
+                _eq_acc_ordered(ws.eq_w_0, ws.eq_w_feat, ze_all, finite_x),
+                -_EQ_LIN_CAP,
+                _EQ_LIN_CAP,
+            )
             z_eq = np.clip(ws.safe_first + ws.safe_scale * (se * 3.0), ws.lo_b, ws.hi_b)
             nx = np.where(ws.do_eq, nx + ws.eq_step_pull * (z_eq - nx), nx)
 
@@ -3408,12 +3450,9 @@ def _rollout_batch_numpy(
                     0.0,
                 )
                 phi1 = np.where(pair_ok, np.arcsinh(pair_diff) / 3.0, base_col1[:, None, :])
-                term1 = np.einsum("jk,bjk->bj", ws.rw_1, phi1)
-            else:
-                term1 = base_col1 @ ws.rw_1.T
 
-            rate_acc = (
-                ws.rw_0[None, :] + term1 + (base_col2 @ ws.rw_2.T) + ws.rw_own[None, :] * z_all
+            rate_acc = _rate_acc_ordered(
+                ws.rw_0, ws.rw_1, ws.rw_2, ws.rw_own, base_col1, phi1, base_col2, z_all, finite_x
             )
             rate = np.where(
                 do_rate,
@@ -3428,7 +3467,7 @@ def _rollout_batch_numpy(
 
             if any_eq:
                 se = np.clip(
-                    ws.eq_w_0[None, :] + (ze_all @ ws.eq_w_feat.T),
+                    _eq_acc_ordered(ws.eq_w_0, ws.eq_w_feat, ze_all, finite_x),
                     -_EQ_LIN_CAP,
                     _EQ_LIN_CAP,
                 )
@@ -4059,18 +4098,21 @@ def rollout_from(
                     pair_ok, (x_clean[None, :] - x_clean[:, None]) / safe_scale[:, None], 0.0
                 )
                 phi1 = np.where(pair_ok, np.arcsinh(pair_diff) / 3.0, base_col1[None, :])
-                term1 = np.einsum("jk,jk->j", rw_1, phi1)
             else:
-                term1 = rw_1 @ base_col1
+                phi1 = None
 
-            rate_acc = rw_0 + term1 + (rw_2 @ base_col2) + rw_own * z_all
+            rate_acc = _rate_acc_ordered(
+                rw_0, rw_1, rw_2, rw_own, base_col1, phi1, base_col2, z_all, finite_x
+            )
             rate = np.where(
                 do_rate, np.clip(rate_acc * safe_scale, -rate_cap_phys, rate_cap_phys), 0.0
             )
             nx = x_clean + trust_arr * rate
 
             if np.any(do_eq):
-                se = np.clip(eq_w_0 + (eq_w_feat @ ze_all), -_EQ_LIN_CAP, _EQ_LIN_CAP)
+                se = np.clip(
+                    _eq_acc_ordered(eq_w_0, eq_w_feat, ze_all, finite_x), -_EQ_LIN_CAP, _EQ_LIN_CAP
+                )
                 z_eq = np.clip(safe_first + safe_scale * (se * 3.0), lo_b, hi_b)
                 nx = np.where(do_eq, nx + eq_step_pull * (z_eq - nx), nx)
 

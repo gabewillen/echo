@@ -2062,10 +2062,16 @@ private:
                     }
                     phi_r[OWN_POS] = z_all[j];
 
+                    // Ascending feature order (all level terms, then all lag terms), the same
+                    // summation sequence as the Python reference kernels.
                     double acc = fus_->rate_weights[rj][0];
                     for (std::size_t k = 0; k < D; ++k) {
                         if (((dmask >> k) & 1ull) != 0ull) {
                             acc += fus_->rate_weights[rj][1u + k] * phi_r[1u + k];
+                        }
+                    }
+                    for (std::size_t k = 0; k < D; ++k) {
+                        if (((dmask >> k) & 1ull) != 0ull) {
                             acc += fus_->rate_weights[rj][1u + D + k] * phi_r[1u + D + k];
                         }
                     }

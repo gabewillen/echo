@@ -40,7 +40,7 @@ from numpy.lib.npyio import NpzFile
 from echo import _fast as _acceleration
 from echo import control as ctrl
 from echo import fusion as fs
-from echo._numeric import dot, rls_project, rls_update_precision
+from echo._numeric import dot, knot_interp, rls_project, rls_update_precision
 from echo.ensemble import (
     HORIZONS,
     ROLE_CONTROL,
@@ -1547,7 +1547,7 @@ class CoupledForecaster:
         s = b.state
         out: dict[str, float | None] = {}
         if h <= h_max:
-            knots = np.concatenate((np.array([0.0]), b.horizons.astype(np.float64)))
+            knots = b.horizons.astype(np.float64)
             for k, j in b.registry.items():
                 if not np.isfinite(s.last[j]):
                     out[k] = None
@@ -1556,10 +1556,10 @@ class CoupledForecaster:
                 if a == 1:
                     anchor = self._fused_anchor(j)
                     shift = anchor - raw_last
-                    vals = np.concatenate((np.array([anchor]), self.extra.current[a, :, j] + shift))
+                    vals = self.extra.current[a, :, j] + shift
+                    out[k] = knot_interp(h, knots, anchor, vals)
                 else:
-                    vals = np.concatenate((np.array([raw_last]), self.extra.current[a, :, j]))
-                out[k] = float(np.interp(h, knots, vals))
+                    out[k] = knot_interp(h, knots, raw_last, self.extra.current[a, :, j])
             return out
 
         t_now = b.count - 1

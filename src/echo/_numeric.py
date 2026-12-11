@@ -30,6 +30,33 @@ orders of magnitude below.
 """
 
 
+def knot_interp(
+    delta_t: float, knots: FloatingArray, origin: float, values: FloatingArray
+) -> float:
+    """Piecewise-linear value at ``delta_t`` over knots ``(0, *knots)`` with values
+    ``(origin, *values)``, for ``0 <= delta_t <= knots[-1]``.
+
+    Fixed IEEE operation order, identical to the C++20 port. ``np.interp`` is not used
+    because its ``slope * (x - x0) + y0`` may or may not be fused into an FMA depending
+    on how numpy was built, which makes its last bit platform-dependent.
+    """
+    if delta_t == 0.0:
+        return origin
+    prev_t = 0.0
+    prev_v = origin
+    result = origin
+    for i in range(len(knots)):
+        k_t = float(knots[i])
+        k_v = float(values[i])
+        if delta_t <= k_t:
+            frac = (delta_t - prev_t) / (k_t - prev_t)
+            return prev_v + frac * (k_v - prev_v)
+        prev_t = k_t
+        prev_v = k_v
+        result = k_v
+    return result
+
+
 def dot(weights: FloatingArray, features: FloatingArray) -> float:
     """Field-ordered dot product with ascending sequential accumulation."""
     total = 0.0

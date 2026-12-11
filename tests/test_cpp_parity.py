@@ -20,9 +20,6 @@ CPP_DIR = REPO_ROOT / "cpp"
 BUILD_DIR = CPP_DIR / "build"
 
 _ROLLOUT_LAGS = (0, 5, 10, 15, 20, 30, 40, 60, 90, 120, 180, 240, 480)
-# C++ predict / rollout values are compared to round-off, as elsewhere in this file; filter state
-# (disturbance probability / drift / innovation scale) is compared bit-exact.
-_RO = 1e-12
 
 
 def _lib_path() -> Path:
@@ -2276,14 +2273,16 @@ def test_cpp_novel_control_regime_change_parity(c_api: ctypes.CDLL) -> None:
                 assert d_cpp[idx][4] == est.innovation_scale
                 frozen += disturbance_learning_weight(est.probability) < 0.99
             if k % 50 == 0:
-                p_py = py.predict(30.0, "coupled")
-                p_cpp = cpp.predict(30.0, "coupled")
-                for other in models[1:]:
-                    assert other.predict(30.0, "coupled") == p_py
-                for idx, name in ((0, "x"), (1, "y")):
-                    val_py = p_py[name]
-                    assert val_py is not None
-                    assert p_cpp[idx] == pytest.approx(val_py, rel=_RO, abs=_RO)
+                # 30 lies between horizon knots, so this exercises the knot interpolation.
+                for arm in ("coupled", "base"):
+                    p_py = py.predict(30.0, arm)
+                    p_cpp = cpp.predict(30.0, arm)
+                    for other in models[1:]:
+                        assert other.predict(30.0, arm) == p_py
+                    for idx, name in ((0, "x"), (1, "y")):
+                        val_py = p_py[name]
+                        assert val_py is not None
+                        assert p_cpp[idx] == val_py
         assert frozen <= 4
         r_py = py.rollout({"e": 40.0, "a": 0.0, "b": 1.0, "s": 1.0})
         r_cpp = cpp.rollout({2: 40.0, 3: 0.0, 4: 1.0, 5: 1.0})
@@ -2293,7 +2292,7 @@ def test_cpp_novel_control_regime_change_parity(c_api: ctypes.CDLL) -> None:
                 for idx, name in ((0, "x"), (1, "y")):
                     val_py = r_py.at(h)[name]
                     assert val_py is not None
-                    assert got[idx] == pytest.approx(val_py, rel=_RO, abs=_RO)
+                    assert got[idx] == val_py
             engaged = r_py.at(30)["x"]
             idle = py.rollout({"e": 40.0, "a": 0.0, "b": 0.0, "s": 0.0}).at(30)["x"]
             assert engaged is not None and idle is not None

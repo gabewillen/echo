@@ -44,7 +44,7 @@ import numpy.typing as npt
 
 from echo import _fast as _acceleration
 from echo._numeric import dot as numeric_dot
-from echo._numeric import rls_step
+from echo._numeric import knot_interp, rls_step
 
 FloatArray = npt.NDArray[np.float64]
 F32Array = npt.NDArray[np.float32]
@@ -1677,20 +1677,12 @@ class EnsembleForecaster:
         s = self._state
         h_max = float(self._horizons[-1])
         if h <= h_max:
-            knots = np.concatenate((np.array([0.0]), self._horizons.astype(np.float64)))
+            knots = self._horizons.astype(np.float64)
             return {
                 k: (
                     None
                     if not np.isfinite(value := s.last[j])
-                    else float(
-                        np.interp(
-                            h,
-                            knots,
-                            np.concatenate(
-                                (np.array([float(value)]), s.current[a, :, j].astype(np.float64))
-                            ),
-                        )
-                    )
+                    else knot_interp(h, knots, float(value), s.current[a, :, j])
                 )
                 for k, j in self._registry.items()
             }

@@ -945,6 +945,14 @@ void test_active_ctrl_novelty_excess() {
     learned.at_upper(2, 2) = 0.05 * 0.05;
     learned.at_upper(4, 4) = 0.05 * 0.05;
     CHECK(echo::fusion::active_ctrl_novelty(learned, phi, 0, 2, ctrl) < echo::fusion::kCtrlNoveltyHold);
+    // Parked control: its slots are individually uncertain (prior variance) but collinear with
+    // the intercept, so the operating point (intercept + control) is learned. Eigenvalues of the
+    // {bias, ctrl level, ctrl lag} block are 0.05 and 0.05 +/- sqrt(2) * 0.03 (positive definite).
+    echo::numeric::SymMatrix<6> parked{};
+    parked.set_identity(0.05);
+    parked.at_upper(0, 2) = -0.03;
+    parked.at_upper(0, 4) = -0.03;
+    CHECK(echo::fusion::active_ctrl_novelty(parked, phi, 0, 2, ctrl) == 0.0);
 }
 
 // A never-excited control ``b`` with negative gain engages together with a shared control ``s``
@@ -1011,6 +1019,47 @@ void test_novel_control_regime_change_keeps_learning() {
     }
     CHECK(frozen <= 4);
     CHECK(peak_p < 0.85);
+}
+
+// A real control steps 0 -> 60 once and then stays parked: its level is collinear with the
+// rate-head intercept, so it is part of the learned operating point and must not widen the
+// innovation band or hold the CUSUM reference. A drift on ``x`` after 2000 parked ticks is
+// flagged within a few ticks and stays flagged.
+void test_parked_control_fault_detected() {
+    echo::coupled::CoupledForecaster<kCfg16> m(
+        g_hot16, g_rings16, echo::RamHistoryStore<kCfg16>(g_hist16), &g_scratch
+    );
+    m.init();
+    CHECK(m.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(m.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
+    CHECK(m.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Control) == echo::Status::Ok);
+    double x = 50.0;
+    const std::int64_t fault_at = 2030;
+    std::int64_t first = -1;
+    int active = 0;
+    std::array<echo::DisturbanceEstimate, 16> dist{};
+    for (std::int64_t t = 0; t < fault_at + 180; ++t) {
+        const double tf = static_cast<double>(t);
+        const double e = 30.0 + 5.0 * std::sin(2.0 * echo::kPi * tf / 1440.0);
+        const double u = (t < 30) ? 0.0 : 60.0;
+        x += 0.01 * (e - x) + 0.002 * u + 0.02 * std::sin(1.7 * tf);
+        if (t >= fault_at) x += 0.12;
+        std::array<double, 16> row{};
+        row.fill(echo::numeric::kNan);
+        row[0] = x;
+        row[1] = e;
+        row[2] = u;
+        CHECK(m.observe(t, row) == echo::Status::Ok);
+        if (t >= fault_at) {
+            m.disturbances(dist);
+            if (dist[0].active) {
+                ++active;
+                if (first < 0) first = t - fault_at;
+            }
+        }
+    }
+    CHECK(first >= 0 && first <= 5);
+    CHECK(active >= 150);
 }
 
 void test_disturbance_steady_collinear_controls() {
@@ -1600,6 +1649,7 @@ int main() {
     test_wave2_cusum_reanchor_and_v4_checkpoint();
     test_active_ctrl_novelty_excess();
     test_novel_control_regime_change_keeps_learning();
+    test_parked_control_fault_detected();
     print_arena_sizes();
 
     if (g_failures == 0) {

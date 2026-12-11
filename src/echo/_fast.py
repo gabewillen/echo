@@ -43,6 +43,8 @@ _DIAG_CAP = 1000.0
 _AR_HALF_LIFE = 2880.0
 _CPL_PREC_INIT = 0.1
 _CTRL_NOVELTY_HOLD = 0.04  # twin of echo.fusion._CTRL_NOVELTY_HOLD
+_EPI_NOVELTY_FLOOR = 0.1  # twin of echo.fusion._EPI_NOVELTY_FLOOR
+_CTRL_CAP_GAIN = 5.0  # twin of echo.fusion._CTRL_CAP_GAIN
 _CTRL_NOVELTY_GAIN = 3.0  # twin of echo.fusion._CTRL_NOVELTY_GAIN
 _ROLE_STATE = 0
 _ROLE_CONTROL = 1
@@ -142,7 +144,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         q = _quad_form_nb(P, phi_ctrl)
         if q <= 0.0:
             return 0.0
-        return q / (p0 * n2) - 0.1
+        return q / (p0 * n2) - _EPI_NOVELTY_FLOOR
 
     @njit(cache=True)
     def _active_ctrl_novelty_nb(P, avg_phi, phi_nov, roles, rj, j, d):
@@ -155,7 +157,27 @@ if njit is not None:  # all kernels below compile lazily on first call
             if roles[k] == _ROLE_CONTROL and _can_drive(_ROLE_CONTROL, rj):
                 phi_nov[1 + k] = avg_phi[1 + k]
                 phi_nov[1 + d + k] = avg_phi[1 + d + k]
-        return _ctrl_novelty_excess_nb(P, phi_nov, p0, d)
+        n2 = 0.0
+        for kk in range(1, 1 + 2 * d):
+            fk = phi_nov[kk]
+            n2 += fk * fk
+        if n2 <= 0.0:
+            return 0.0
+        px = _matvec(P, phi_nov)
+        quad = 0.0
+        cross = 0.0
+        for a in range(phi_nov.shape[0]):
+            ca = phi_nov[a]
+            if ca != 0.0:
+                quad += ca * px[a]
+            else:
+                oa = avg_phi[a]
+                if oa != 0.0:
+                    cross += oa * px[a]
+        lev = 2.0 * cross + quad
+        if lev <= 0.0:
+            return 0.0
+        return lev / (p0 * n2) - _EPI_NOVELTY_FLOOR
 
     @njit(cache=True)
     def _rls_k(w, P, x, y, forget, error_clip, learn_weight):
@@ -1680,7 +1702,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         g_k = abs(w2)
                     if g_k > max_ctrl_gain:
                         max_ctrl_gain = g_k
-            ctrl_cap_n *= 5.0
+            ctrl_cap_n *= _CTRL_CAP_GAIN
             max_span_cap = 0.5 * (span_j / sc_j)
             if max_span_cap < max_rate_scale:
                 max_span_cap = max_rate_scale
@@ -2467,7 +2489,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 ):
                     w_ck = abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
                     ctrl_cap_n += w_ck
-            ctrl_cap_n *= 5.0
+            ctrl_cap_n *= _CTRL_CAP_GAIN
             max_span_cap = 0.5 * (span_j / sc_j)
             if max_span_cap < max_rate_scale:
                 max_span_cap = max_rate_scale
@@ -2902,7 +2924,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     g_k *= sc_j
                     if g_k > max_ctrl_gain:
                         max_ctrl_gain = g_k
-            ctrl_cap_n *= 5.0
+            ctrl_cap_n *= _CTRL_CAP_GAIN
             ep_j = max_ctrl_gain
             sp2 = 2.0 * step_speed[j] * sc_j
             if sp2 > ep_j:

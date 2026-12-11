@@ -86,9 +86,12 @@ template <std::size_t NF>
     return q / (p0 * n2) - kEpiNoveltyFloor;
 }
 
-// Novelty excess of the currently driving control direction of ``avg_phi`` (level and lag
-// slots of every control ``drives(k)`` admits): positive while its remaining rate-head variance
-// is a sizeable share of the own-state prior, falling toward zero as it is learned.
+// Novelty excess of the currently driving control part ``c`` of ``avg_phi`` (level and lag
+// slots of every control ``drives(k)`` admits), conditioned on the rest of the operating point
+// ``o`` (intercept, states, exogenous inputs): the extra rate-head leverage the controls add,
+// ``(phi'P phi - o'P o) = 2 o'P c + c'P c``, relative to the own-state prior. A control never
+// excited in this context adds ~its prior variance (excess ~1); a parked or routinely cycled
+// control is collinear with what was learned, so the cross term cancels it (excess <= 0).
 template <std::size_t NF, typename Drives>
 [[nodiscard]] inline double active_ctrl_novelty(
     const numeric::SymMatrix<NF>& precision, const std::array<double, NF>& avg_phi,
@@ -103,7 +106,25 @@ template <std::size_t NF, typename Drives>
             phi_nov[1u + d + k] = avg_phi[1u + d + k];
         }
     }
-    return ctrl_novelty_excess(precision, phi_nov, p0);
+    double n2 = 0.0;
+    for (std::size_t kk = 1; kk + 1u < NF; ++kk) n2 += phi_nov[kk] * phi_nov[kk];
+    if (n2 <= 0.0) return 0.0;
+    std::array<double, NF> px{};
+    precision.matvec_rows(phi_nov.data(), px.data());
+    double quad = 0.0;
+    double cross = 0.0;
+    for (std::size_t a = 0; a < NF; ++a) {
+        const double ca = phi_nov[a];
+        if (ca != 0.0) {
+            quad += ca * px[a];
+        } else {
+            const double oa = avg_phi[a];
+            if (oa != 0.0) cross += oa * px[a];
+        }
+    }
+    const double lev = 2.0 * cross + quad;
+    if (lev <= 0.0) return 0.0;
+    return lev / (p0 * n2) - kEpiNoveltyFloor;
 }
 
 [[nodiscard]] inline constexpr double disturbance_learning_weight(double p) noexcept {

@@ -2301,3 +2301,59 @@ def test_cpp_novel_control_regime_change_parity(c_api: ctypes.CDLL) -> None:
             r_cpp.close()
     finally:
         cpp.close()
+
+
+def test_cpp_parked_control_fault_parity(c_api: ctypes.CDLL) -> None:
+    """Bit-exact Python vs C++20 parity on a real control parked at a constant level (collinear
+    with the rate-head intercept) followed by a drift fault: the parked control is not novel, so
+    the fault is flagged within a few ticks on every backend."""
+    import echo._fast as acceleration
+
+    backends = ["numpy"] + (["numba"] if acceleration.available() else [])
+    kinds = ("real", "real", "real")
+    roles = ("state", "exogenous", "control")
+    models = [CoupledForecaster(8, backend=b) for b in backends]
+    for mod in models:
+        for name, kind, role in zip(("x", "e", "u"), kinds, roles, strict=True):
+            mod.register(name, kind, role=role)
+    py = models[0]
+    cpp = _CppCoupled(c_api, capacity=8)
+    try:
+        for slot, (kind, role) in enumerate(zip(kinds, roles, strict=True)):
+            cpp.register(slot, kind, role=role)
+        nan = float("nan")
+        rng = np.random.default_rng(5)
+        x = 50.0
+        fault_at = 2030
+        first: int | None = None
+        for t in range(fault_at + 180):
+            e = round(30.0 + 5.0 * math.sin(2.0 * math.pi * t / 1440.0), 2)
+            u = 0.0 if t < 30 else 60.0
+            x += 0.01 * (e - x) + 0.002 * u + float(rng.normal(0.0, 0.02))
+            if t >= fault_at:
+                x += 0.12
+            xo = round(x, 3)
+            for mod in models:
+                mod.observe(t, {"x": xo, "e": e, "u": u})
+            cpp.observe(t, [xo, e, u, nan, nan, nan, nan, nan])
+            d_py = py.disturbances()
+            for other in models[1:]:
+                assert other.disturbances() == d_py
+            est = d_py["x"]
+            d_cpp = cpp.disturbances()
+            assert bool(d_cpp[0][0]) == (est is not None)
+            if est is None:
+                continue
+            assert d_cpp[0][1] == est.probability
+            assert d_cpp[0][2] == est.drift
+            assert d_cpp[0][4] == est.innovation_scale
+            if t >= fault_at and est.active and first is None:
+                first = t - fault_at
+            if t % 100 == 0:
+                p_py = py.predict(30.0, "coupled")
+                p_cpp = cpp.predict(30.0, "coupled")
+                val = p_py["x"]
+                assert val is not None and p_cpp[0] == val
+        assert first is not None and first <= 5, first
+    finally:
+        cpp.close()

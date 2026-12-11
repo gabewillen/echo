@@ -640,6 +640,7 @@ def test_wave_a_numpy_numba_parity() -> None:
     assert room_np == room_nb
     room = room_np
     rng = np.random.default_rng(888)
+    first_active: list[int | None] = [None, None]
 
     # 1. Sustained disturbance + recovery + explicit learn mapping
     for k in range(60):
@@ -664,6 +665,10 @@ def test_wave_a_numpy_numba_parity() -> None:
         m_np.observe(t, obs, learn=learn_arg)
         m_nb.observe(t, obs, learn=learn_arg)
         t += 1
+        for bi, mod in enumerate((m_np, m_nb)):
+            est_k = mod.disturbances()["room"]
+            if first_active[bi] is None and est_k is not None and est_k.active:
+                first_active[bi] = k
 
         if k == 20:
             # Mid-disturbance parity check
@@ -674,6 +679,11 @@ def test_wave_a_numpy_numba_parity() -> None:
             assert e_np.probability == pytest.approx(e_nb.probability, rel=1e-6, abs=1e-9)
             assert e_np.drift == pytest.approx(e_nb.drift, rel=1e-6, abs=1e-9)
             assert e_np.innovation_scale == pytest.approx(e_nb.innovation_scale, rel=1e-6, abs=1e-9)
+
+    # The real control parked at a level inside its visited range is not novel: the
+    # sustained drift is flagged within a few ticks of its onset.
+    assert first_active[0] == first_active[1]
+    assert first_active[0] is not None and first_active[0] <= 5, first_active
 
     for field in ("xhat", "dist_prob", "dist_drift", "dist_scale", "rate_weights", "eq_weights"):
         np.testing.assert_allclose(
@@ -1403,14 +1413,21 @@ def test_wave2_pre_cusum_checkpoint_loads_with_zero_defaults(tmp_path: Path) -> 
 
 
 def _novel_control_regime_change(
-    backend: str, seed: int, n1: int = 4000, n2: int = 1440
-) -> tuple[int, int, float, CoupledForecaster]:
+    backend: str,
+    seed: int,
+    n1: int = 4000,
+    n2: int = 1440,
+    fault: float = 0.0,
+    fault_delay: int = 0,
+) -> tuple[int, int, float, CoupledForecaster, int | None]:
     """Two-state plant with three binary controls: ``a`` (positive gain) and ``b`` (negative
     gain) each always fire together with the shared control ``s``. Regime 1 only ever
     exercises ``a``+``s`` around a low exogenous level; at the switch the exogenous level
     jumps and the never-seen ``b``+``s`` pair starts cycling, so the shared control's learned
     credit has the wrong sign for the new regime. Returns per-state RLS-freeze tick counts
-    in regime 2 and the learned 30-step effect of engaging ``b``+``s``."""
+    in regime 2, the learned 30-step effect of engaging ``b``+``s``, the model, and (when
+    ``fault`` is non-zero) the delay from the onset of a ``fault``/tick drift on ``x`` that
+    starts ``fault_delay`` ticks after the first engagement of ``b``+``s`` to its detection."""
     rng = np.random.default_rng(seed)
     m = CoupledForecaster(capacity=8, backend=backend)
     for ch, kind, role in (
@@ -1433,6 +1450,9 @@ def _novel_control_regime_change(
         x += 0.05 * s * (y - x) + 0.004 * (e - x) + float(rng.normal(0.0, 0.005))
         return e, x, y
 
+    fault_start: int | None = None
+    fault_detect: int | None = None
+
     x = y = 20.0
     on = False
     for t in range(n1):
@@ -1451,27 +1471,169 @@ def _novel_control_regime_change(
             on = True
         elif on and x < 28.0:
             on = False
+        if on and fault_start is None:
+            fault_start = k + fault_delay
         e, x, y = advance(t, False, on, x, y, 40.0)
+        if fault != 0.0 and fault_start is not None and k >= fault_start:
+            x += fault
         m.observe(t, {"x": x, "y": y, "e": e, "a": 0.0, "b": float(on), "s": float(on)})
         ds = m.disturbances()
         dx, dy = ds["x"], ds["y"]
         assert dx is not None and dy is not None
+        faulted = fault != 0.0 and fault_start is not None and k >= fault_start
+        if faulted and dx.active and fault_detect is None:
+            assert fault_start is not None
+            fault_detect = k - fault_start
         freeze_x += disturbance_learning_weight(dx.probability) < 0.99
         freeze_y += disturbance_learning_weight(dy.probability) < 0.99
     engaged = m.rollout({"e": 40.0, "a": 0.0, "b": 1.0, "s": 1.0}).at(30)["x"]
     idle = m.rollout({"e": 40.0, "a": 0.0, "b": 0.0, "s": 0.0}).at(30)["x"]
     assert engaged is not None and idle is not None
-    return freeze_x, freeze_y, engaged - idle, m
+    return freeze_x, freeze_y, engaged - idle, m, fault_detect
 
 
+_BACKENDS = ["numpy", "numba"]
+
+
+def _need(backend: str) -> None:
+    if backend == "numba" and not acceleration.available():
+        pytest.skip("numba unavailable")
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("seed", [7, 8, 9])
-def test_novel_control_regime_change_learns_instead_of_freezing(seed: int) -> None:
+def test_novel_control_regime_change_learns_instead_of_freezing(backend: str, seed: int) -> None:
     """While the active control direction's rate-head variance is still near its prior,
     the innovation it produces is model error, not disturbance onset evidence: the RLS head
     keeps learning and the novel control's (negative) effect is learned. The tolerance
     shrinks with that variance, so no tick window or posterior threshold is involved."""
-    if not acceleration.available():
-        pytest.skip("numba unavailable")
-    freeze_x, freeze_y, effect, _ = _novel_control_regime_change("numba", seed)
+    _need(backend)
+    freeze_x, freeze_y, effect, _, _ = _novel_control_regime_change(backend, seed)
+    # The freeze count is the discriminating check (without the tolerance: 20-26 + 3-10).
     assert freeze_x + freeze_y <= 4, (freeze_x, freeze_y)
+    # Sign check only: the learned effect is ~-13 with or without the tolerance (the plant's
+    # true 30-step effect is ~-46), so its magnitude is limited elsewhere, not by gating.
     assert effect < -5.0, effect
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_fault_after_novel_regime_is_learned_is_detected(backend: str) -> None:
+    """A drift that starts once the new regime has been running for a while (300 ticks after
+    the novel control pair first engages) is detected within a bounded delay.
+
+    A drift that starts together with the entry into a never-visited operating region (the
+    novel control's first engagement, a jump of the exogenous level and of the state level)
+    is not identifiable from that region's own dynamics: there is no learned reference to
+    deviate from, so the rate head absorbs it. That case is intentionally not asserted."""
+    _need(backend)
+    _, _, _, _, delay = _novel_control_regime_change(
+        backend, 7, n2=600, fault=-0.1, fault_delay=300
+    )
+    assert delay is not None and delay <= 15, delay
+
+
+def _parked_control_fault(backend: str, park: int, fault: float) -> tuple[int | None, int, float]:
+    """State ``x`` driven by an exogenous ``e`` and a real control ``u`` that steps 0 -> 60
+    once and then stays parked, so its level is collinear with the rate-head intercept. A
+    ``fault``/tick drift on ``x`` starts after ``park`` parked ticks and lasts 180 ticks.
+    Returns (detection delay, active ticks during the fault, CUSUM reference at onset)."""
+    rng = np.random.default_rng(5)
+    m = CoupledForecaster(capacity=8, backend=backend)
+    m.register("x", "real", role="state")
+    m.register("e", "real", role="exogenous")
+    m.register("u", "real", role="control")
+    jx = m.registry["x"]
+    x = 50.0
+    fault_at = 30 + park
+    first: int | None = None
+    active = 0
+    bias_at_onset = 0.0
+    for t in range(fault_at + 180):
+        e = 30.0 + 5.0 * math.sin(2.0 * math.pi * t / 1440.0)
+        u = 0.0 if t < 30 else 60.0
+        x += 0.01 * (e - x) + 0.002 * u + float(rng.normal(0.0, 0.02))
+        if t >= fault_at:
+            x += fault
+        m.observe(t, {"x": round(x, 3), "e": round(e, 2), "u": u})
+        if t == fault_at - 1:
+            bias_at_onset = float(m.fusion.dist_bias[jx])
+        if t >= fault_at:
+            est = m.disturbances()["x"]
+            assert est is not None
+            if est.active:
+                active += 1
+                if first is None:
+                    first = t - fault_at
+    return first, active, bias_at_onset
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_parked_control_is_not_novel(backend: str) -> None:
+    """A control that has stopped moving is part of the learned operating point: the
+    rate-head variance along (intercept, parked level) shrinks every tick, so it must not
+    widen the innovation band or hold the CUSUM reference. A fault after 2000 parked ticks
+    is detected within a few ticks, and the reference keeps tracking model bias."""
+    _need(backend)
+    first, active, bias = _parked_control_fault(backend, 2000, 0.12)
+    assert first is not None and first <= 5, first
+    # 97 of the 180 fault ticks are flagged, exactly as with the novelty tolerance disabled:
+    # the remainder is the persistent drift being absorbed as a regime change by design.
+    assert active >= 90, active
+    assert bias != 0.0
+
+
+def _rare_control_with_fault(
+    backend: str, seed: int, fault: float
+) -> tuple[int | None, float]:
+    """Plant ``x`` with a routinely cycled control ``a`` and a rarely used control ``r``
+    (two 15-tick uses in 3000 ticks). At t=3000 ``r`` switches on for 60 ticks; when
+    ``fault`` is non-zero a drift on ``x`` starts on that same tick. Returns the detection
+    delay and the learned 30-step effect of ``r``."""
+    rng = np.random.default_rng(seed)
+    m = CoupledForecaster(capacity=8, backend=backend)
+    for ch, kind, role in (
+        ("x", "real", "state"),
+        ("e", "real", "exogenous"),
+        ("a", "binary", "control"),
+        ("r", "binary", "control"),
+    ):
+        m.register(ch, kind, role=role)
+    x = 20.0
+    on = False
+    t0 = 3000
+    first: int | None = None
+    for t in range(t0 + 200):
+        e = 10.0 + 3.0 * math.sin(2.0 * math.pi * t / 1440.0)
+        if not on and x < 19.5:
+            on = True
+        elif on and x > 21.0:
+            on = False
+        r = 1.0 if (1000 <= t < 1015 or 2000 <= t < 2015 or t0 <= t < t0 + 60) else 0.0
+        x += 0.15 * on - 0.12 * r + 0.004 * (e - x) + float(rng.normal(0.0, 0.005))
+        if t0 <= t < t0 + 60:
+            x += fault
+        m.observe(t, {"x": round(x, 3), "e": round(e, 3), "a": float(on), "r": r})
+        if t >= t0 and first is None:
+            est = m.disturbances()["x"]
+            assert est is not None
+            if est.active:
+                first = t - t0
+    on_x = m.rollout({"e": 10.0, "a": 0.0, "r": 1.0}).at(30.0)["x"]
+    off_x = m.rollout({"e": 10.0, "a": 0.0, "r": 0.0}).at(30.0)["x"]
+    assert on_x is not None and off_x is not None
+    return first, on_x - off_x
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("seed", [3, 6])
+def test_fault_coinciding_with_rare_control_is_detected_without_poisoning(
+    backend: str, seed: int
+) -> None:
+    """A genuine drift that starts on the same tick a rarely used control switches on must
+    still be detected promptly, and while it is suspected the disturbance reference must not
+    absorb it, so the control's learned effect matches a fault-free twin run."""
+    _need(backend)
+    first, eff_fault = _rare_control_with_fault(backend, seed, -0.05)
+    _, eff_clean = _rare_control_with_fault(backend, seed, 0.0)
+    assert first is not None and first <= 12, first
+    assert abs(eff_fault - eff_clean) <= 0.07, (eff_fault, eff_clean)

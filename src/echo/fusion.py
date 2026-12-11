@@ -119,6 +119,7 @@ _DIST_CUSUM_CAP = 12.0  # signed CUSUM saturation ceiling for fast post-drift re
 _DIST_BIAS_ALPHA = 0.02  # EWMA rate of the CUSUM innovation reference (absorbs steady model bias)
 _DIST_BIAS_CLIP = 3.0  # innovation clip (in sigma0) when updating the CUSUM reference
 _EPI_NOVELTY_FLOOR = 0.1  # per-feature control novelty q/(p0*|phi|^2) treated as visited
+_CTRL_CAP_GAIN = 5.0  # rate-cap multiple of summed control gains
 _CTRL_NOVELTY_GAIN = 3.0  # novel-control tolerance: prior-gain multiples per unit novelty excess
 _CTRL_NOVELTY_HOLD = 0.04  # novelty excess above which the disturbance reference stops adapting
 
@@ -719,7 +720,7 @@ def step(
                     g_k = abs(w2)
                 if g_k > max_ctrl_gain:
                     max_ctrl_gain = g_k
-        ctrl_cap_n *= 5.0
+        ctrl_cap_n *= _CTRL_CAP_GAIN
         max_span_cap = 0.5 * (span_j / sc_j)
         if max_span_cap < _MAX_RATE_SCALE:
             max_span_cap = _MAX_RATE_SCALE
@@ -1507,11 +1508,16 @@ def _active_ctrl_novelty(
     d: int,
     nf_r: int,
 ) -> float:
-    """Novelty excess of the currently driving control direction of ``avg_phi``.
+    """Novelty excess of the currently driving control part of ``avg_phi``, conditioned on
+    the rest of the operating point.
 
-    Copies the level and lag slots of every control that can drive ``rj`` and returns
-    ``_ctrl_novelty_excess`` for that direction: positive while its remaining rate-head
-    variance is a sizeable share of the own-state prior, falling toward zero as it is learned.
+    ``c`` holds the level and lag slots of every control that can drive ``rj``; ``o`` is the
+    remainder of ``avg_phi`` (intercept, states, exogenous inputs). The extra rate-head
+    leverage the controls add, ``phi'P phi - o'P o = 2 o'P c + c'P c``, is compared with the
+    own-state prior: ~1 for a control never excited in this context, and <= 0 for a parked or
+    routinely cycled control, whose slots are collinear with what was already learned (the
+    cross term cancels their individual prior variance). It falls as that operating point is
+    learned, so no tick counter is involved.
     """
     p0 = float(precision[1 + j, 1 + j])
     if not (p0 > 1e-12):
@@ -1521,7 +1527,27 @@ def _active_ctrl_novelty(
         if int(roles[k]) == ROLE_CONTROL and can_drive(ROLE_CONTROL, rj):
             phi[1 + k] = float(avg_phi[1 + k])
             phi[1 + d + k] = float(avg_phi[1 + d + k])
-    return _ctrl_novelty_excess(precision, phi, p0, d)
+    n2 = 0.0
+    for kk in range(1, 1 + 2 * d):
+        fk = float(phi[kk])
+        n2 += fk * fk
+    if n2 <= 0.0:
+        return 0.0
+    px = matvec_rows(precision, phi)
+    quad = 0.0
+    cross = 0.0
+    for a in range(nf_r):
+        ca = float(phi[a])
+        if ca != 0.0:
+            quad += ca * float(px[a])
+        else:
+            oa = float(avg_phi[a])
+            if oa != 0.0:
+                cross += oa * float(px[a])
+    lev = 2.0 * cross + quad
+    if lev <= 0.0:
+        return 0.0
+    return lev / (p0 * n2) - _EPI_NOVELTY_FLOOR
 
 
 def _parse_hold(
@@ -1725,7 +1751,7 @@ def _init_rollout_numpy(
                 g_k *= sc_j
                 if g_k > max_ctrl_gain:
                     max_ctrl_gain = g_k
-        ctrl_cap_n *= 5.0
+        ctrl_cap_n *= _CTRL_CAP_GAIN
         ep_j = max_ctrl_gain
         sp2 = 2.0 * float(s.step_speed[j]) * sc_j
         if sp2 > ep_j:
@@ -3905,7 +3931,7 @@ def rollout_from(
                     float(s.rate_weights[j, 1 + d + k])
                 )
                 ctrl_cap_n += w_ck
-        ctrl_cap_n *= 5.0
+        ctrl_cap_n *= _CTRL_CAP_GAIN
         max_span_cap = max(_MAX_RATE_SCALE, 0.5 * (span_j / sc_j))
         rc = max(_MAX_RATE_SCALE, 3.5 * float(s.step_speed[j]), ctrl_cap_n)
         rate_cap_n[j] = min(rc, max_span_cap, _MAX_RATE_CAP)

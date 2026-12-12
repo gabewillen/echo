@@ -2379,6 +2379,7 @@ class CoupledForecaster:
                     fs.FusionState,
                     optional_fields=fs.OPTIONAL_V3_FIELDS,
                 )
+                _validate_disturbance_state(m.fusion)
             else:
                 fs.seed_from_base(m.fusion, base_state.last, base_state.last_time)
             binary_arr = np.asarray(z["binary"]).copy().astype(bool)
@@ -2424,6 +2425,18 @@ def _rebuild_group[StateT](
             raise ValueError(f"invalid tensor {name}")
         rebuilt[name] = a
     return build(**rebuilt)
+
+
+def _validate_disturbance_state(state: fs.FusionState) -> None:
+    """Reject restored signed-CUSUM statistics outside ``[0, cap]`` or a non-finite
+    reference, matching the C++20 checkpoint validator."""
+    cap = fs.DIST_CUSUM_CAP
+    for name in ("dist_cusum_pos", "dist_cusum_neg"):
+        a = getattr(state, name)
+        if not bool(np.all((a >= 0.0) & (a <= cap))):
+            raise ValueError(f"invalid tensor {name}")
+    if not bool(np.all(np.isfinite(state.dist_bias))):
+        raise ValueError("invalid tensor dist_bias")
 
 
 def _rebuild_coupled_group(

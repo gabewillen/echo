@@ -116,6 +116,8 @@ _DIST_CUSUM_SLACK = 1.0  # signed CUSUM deadzone in units of sigma0 (1 MAD)
 _DIST_CUSUM_Z_CAP = 3.0  # per-tick standardized innovation clamp for CUSUM
 _DIST_CUSUM_ALARM = 9.0  # signed CUSUM alarm threshold
 _DIST_CUSUM_CAP = 12.0  # signed CUSUM saturation ceiling for fast post-drift recovery
+DIST_CUSUM_CAP = _DIST_CUSUM_CAP
+"""Public alias: checkpoint validation bounds restored CUSUM statistics by this cap."""
 _DIST_BIAS_ALPHA = 0.02  # EWMA rate of the CUSUM innovation reference (absorbs steady model bias)
 _DIST_BIAS_CLIP = 3.0  # innovation clip (in sigma0) when updating the CUSUM reference
 _EPI_NOVELTY_FLOOR = 0.1  # per-feature control novelty q/(p0*|phi|^2) treated as visited

@@ -1682,3 +1682,37 @@ def test_huge_magnitude_plant_keeps_finite_disturbance_posterior(backend: str) -
         for est in m.disturbances().values():
             if est is not None:
                 assert math.isfinite(est.probability)
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("dist_cusum_pos", -1.0),
+        ("dist_cusum_pos", math.nan),
+        ("dist_cusum_pos", math.inf),
+        ("dist_cusum_pos", 13.0),
+        ("dist_cusum_neg", -0.5),
+        ("dist_cusum_neg", math.nan),
+        ("dist_cusum_neg", 1e6),
+        ("dist_bias", math.nan),
+        ("dist_bias", math.inf),
+        ("dist_bias", -math.inf),
+    ],
+)
+def test_checkpoint_rejects_invalid_cusum_state(tmp_path: Path, name: str, bad: float) -> None:
+    """A checkpoint whose CUSUM statistics are negative, non-finite or above the cap, or
+    whose reference is non-finite, is refused on load (as the C++20 validator does)."""
+    m, _ = _cusum_plant("numpy", lsb=0.18, minutes=200)
+    good = tmp_path / "good.npz"
+    m.save(good)
+    with np.load(good, allow_pickle=False) as z:
+        arrays: dict[str, Any] = {k: z[k] for k in z.files}
+    tampered = arrays[f"fus_{name}"].copy()
+    tampered[0] = bad
+    arrays[f"fus_{name}"] = tampered
+    path = tmp_path / "bad.npz"
+    with path.open("wb") as fh:
+        np.savez_compressed(fh, **arrays)
+    with pytest.raises(ValueError, match=name):
+        CoupledForecaster.load(path)
+    CoupledForecaster.load(good)

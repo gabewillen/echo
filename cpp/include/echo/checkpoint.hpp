@@ -257,11 +257,11 @@ struct HotLayout {
     }};
 #undef ECHO_CKPT_RULE
 
-    // Signed CUSUM statistics are finite and non-negative; their reference is finite.
+    // Signed CUSUM statistics are finite and within [0, kDistCusumCap]; their reference is finite.
     static constexpr double kRealMax = std::numeric_limits<double>::max();
     static constexpr std::array<RealRule, 3> kRealRules = {{
-        {kFus + offsetof(F, dist_cusum_pos), sizeof(F::dist_cusum_pos) / sizeof(double), 0.0, kRealMax},
-        {kFus + offsetof(F, dist_cusum_neg), sizeof(F::dist_cusum_neg) / sizeof(double), 0.0, kRealMax},
+        {kFus + offsetof(F, dist_cusum_pos), sizeof(F::dist_cusum_pos) / sizeof(double), 0.0, fusion::kDistCusumCap},
+        {kFus + offsetof(F, dist_cusum_neg), sizeof(F::dist_cusum_neg) / sizeof(double), 0.0, fusion::kDistCusumCap},
         {kFus + offsetof(F, dist_bias), sizeof(F::dist_bias) / sizeof(double), -kRealMax, kRealMax},
     }};
 

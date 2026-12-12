@@ -1597,20 +1597,47 @@ void test_cusum_reanchor_and_v4_checkpoint() {
     std::memcpy(g_ckpt_buf.data() + offsetof(echo::checkpoint::Header, format_version), &v3, sizeof(v3));
     BufferReader v3_reader{g_ckpt_buf.data(), writer.pos, 0};
     CHECK(echo::checkpoint::deserialize(m2, v3_reader) == echo::Status::UnsupportedVersion);
-    // A CRC-consistent image with an invalid CUSUM statistic (negative / NaN) is rejected
-    for (const double bad : {-1.0, echo::numeric::kNan}) {
-        const double saved = g_hot4.fus.dist_cusum_pos[r0];
-        g_hot4.fus.dist_cusum_pos[r0] = bad;
+    // A CRC-consistent image with an invalid CUSUM statistic (negative, non-finite or above
+    // the saturation cap) or a non-finite reference is rejected; the cap itself is accepted.
+    constexpr double kInf = echo::numeric::kInf;
+    constexpr double kCap = echo::fusion::kDistCusumCap;
+    auto& fus_w = g_hot4.fus;
+    struct BadCase {
+        double* field;
+        double value;
+        echo::Status expect;
+    };
+    const BadCase cases[] = {
+        {&fus_w.dist_cusum_pos[r0], -1.0, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_cusum_pos[r0], echo::numeric::kNan, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_cusum_pos[r0], kInf, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_cusum_pos[r0], kCap + 1.0, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_cusum_pos[r0], kCap, echo::Status::Ok},
+        {&fus_w.dist_cusum_neg[r0], -0.5, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_cusum_neg[r0], echo::numeric::kNan, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_cusum_neg[r0], 1e6, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_bias[r0], echo::numeric::kNan, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_bias[r0], kInf, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_bias[r0], -kInf, echo::Status::CorruptCheckpoint},
+        {&fus_w.dist_bias[r0], -3.5, echo::Status::Ok},
+    };
+    for (const BadCase& c : cases) {
+        const double saved = *c.field;
+        *c.field = c.value;
         BufferWriter bad_writer{g_ckpt_buf.data(), g_ckpt_buf.size(), 0};
         CHECK(echo::checkpoint::serialize(m, bad_writer) == echo::Status::Ok);
-        g_hot4.fus.dist_cusum_pos[r0] = saved;
+        *c.field = saved;
         BufferReader bad_reader{g_ckpt_buf.data(), bad_writer.pos, 0};
-        CHECK(echo::checkpoint::deserialize(m2, bad_reader) == echo::Status::CorruptCheckpoint);
+        CHECK(echo::checkpoint::deserialize(m2, bad_reader) == c.expect);
     }
+
+    // Build a non-zero CUSUM so the post-gap reset below is observable
+    for (std::int64_t t = 400; t < 404; ++t) feed(t, -0.05);
+    CHECK(m.hot().fus.dist_cusum_neg[r0] > 0.0);
 
     // Post-gap re-anchoring: stale extrapolated ring slots take the returning value
     const std::int64_t last_seen = m.hot().fus.last_time[0];
-    for (std::int64_t t = 400; t < 1120; ++t) {
+    for (std::int64_t t = 404; t < 1120; ++t) {
         CHECK(m.observe(t, std::array<double, 4>{
             echo::numeric::kNan, echo::numeric::kNan, echo::numeric::kNan, echo::numeric::kNan
         }) == echo::Status::Ok);
@@ -1628,6 +1655,17 @@ void test_cusum_reanchor_and_v4_checkpoint() {
     CHECK(stale > 0);
     CHECK_NEAR(fus.dist_cusum_pos[r0], 0.0, 0.0);
     CHECK_NEAR(fus.dist_cusum_neg[r0], 0.0, 0.0);
+
+    // Retiring a channel clears its CUSUM row, so a re-registered slot starts clean
+    for (std::int64_t t = 1121; t < 1125; ++t) feed(t, -0.05);
+    CHECK(m.hot().fus.dist_cusum_neg[r0] > 0.0);
+    CHECK(m.hot().fus.dist_bias[r0] != 0.0);
+    CHECK(m.retire(0) == echo::Status::Ok);
+    CHECK(m.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    const std::uint8_t r_new = m.hot().ens.real_slot_map[0];
+    CHECK_NEAR(m.hot().fus.dist_cusum_pos[r_new], 0.0, 0.0);
+    CHECK_NEAR(m.hot().fus.dist_cusum_neg[r_new], 0.0, 0.0);
+    CHECK_NEAR(m.hot().fus.dist_bias[r_new], 0.0, 0.0);
 }
 
 void test_safe_hypot() {

@@ -38,7 +38,7 @@ import numpy as np
 import numpy.typing as npt
 
 from echo import _fast as _acceleration
-from echo._numeric import dot, matvec_rows, rls_step
+from echo._numeric import dot, matvec_rows, rls_step, safe_hypot
 from echo.ensemble import (
     ROLE_CONTROL,
     ROLE_EXOGENOUS,
@@ -964,7 +964,7 @@ def step(
                     # Relative predicted-rate tolerance (sqrt, not hypot: correctly rounded on
                     # every backend for bit-exact NumPy / Numba / C++ parity).
                     tol_abs = _DIST_PRED_RATE_TOL * abs(pred_rate_n * sc_j)
-                    sigma0 = math.sqrt(sigma0 * sigma0 + tol_abs * tol_abs)
+                    sigma0 = safe_hypot(sigma0, tol_abs)
                     p_prev = float(s.dist_prob[j])
                     # Precision-driven novel-control tolerance (independent of p_prev and of
                     # elapsed ticks): the active control direction's remaining rate-head
@@ -984,7 +984,7 @@ def step(
                         if spn > ep_j:
                             ep_j = spn
                         sig_nov = _CTRL_NOVELTY_GAIN * ep_j * r_u
-                        sigma0 = math.sqrt(sigma0 * sigma0 + sig_nov * sig_nov)
+                        sigma0 = safe_hypot(sigma0, sig_nov)
                         nov_hold = r_u > _CTRL_NOVELTY_HOLD
                     if p_prev < 0.5:
                         # Control-transition epistemic inflation at onset: avoid freezing RLS on a
@@ -1020,7 +1020,7 @@ def step(
                                         * sc_j
                                         * math.sqrt(q_norm)
                                     )
-                                    sigma0 = math.sqrt(sigma0 * sigma0 + sig_vis * sig_vis)
+                                    sigma0 = safe_hypot(sigma0, sig_vis)
                                     excess = q_norm - _DIST_CTRL_NOVELTY * norm2
                                     if excess > 0.0:
                                         has_novel_ctrl = True
@@ -1035,7 +1035,7 @@ def step(
                                             * novel_cap_n
                                             * math.sqrt(excess)
                                         )
-                                        sigma0 = math.sqrt(sigma0 * sigma0 + sig_epi * sig_epi)
+                                        sigma0 = safe_hypot(sigma0, sig_epi)
                     # Two-sided signed CUSUM on the innovation relative to its slow reference
                     c_pos = float(s.dist_cusum_pos[j])
                     c_neg = float(s.dist_cusum_neg[j])
@@ -2093,7 +2093,7 @@ def _propagate_epi_numpy(
             r_u = _ctrl_novelty_excess(ws.rate_precision[j], phi_ctrl, p0_j, d)
             if r_u > 0.0:
                 epi_u = float(ws.epi_prior_phys[j]) * math.sqrt(r_u)
-                epi_step = math.sqrt(epi_obs * epi_obs + epi_u * epi_u)
+                epi_step = safe_hypot(epi_obs, epi_u)
             else:
                 epi_step = epi_obs
         else:
@@ -3545,7 +3545,7 @@ def _rollout_batch_numpy(
                             r_u = _ctrl_novelty_excess(ws.rate_precision[j], phi_ctrl, p0_j, d)
                             if r_u > 0.0:
                                 epi_u = float(ws.epi_prior_phys[j]) * math.sqrt(r_u)
-                                epi_step = math.sqrt(epi_obs * epi_obs + epi_u * epi_u)
+                                epi_step = safe_hypot(epi_obs, epi_u)
                             else:
                                 epi_step = epi_obs
                         else:

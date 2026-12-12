@@ -592,7 +592,7 @@ inline void step(
                     double sigma0 = s.dist_scale[rj];
                     if (scale_floor > sigma0) sigma0 = scale_floor;
                     const double tol_abs = kDistPredRateTol * std::fabs(pred_rate_n * sc_j);
-                    sigma0 = std::sqrt(sigma0 * sigma0 + tol_abs * tol_abs);
+                    sigma0 = numeric::safe_hypot(sigma0, tol_abs);
                     const double p_prev = s.dist_prob[rj];
                     // Precision-driven novel-control tolerance (independent of p_prev and of
                     // elapsed ticks): an unlearned control direction widens the innovation band
@@ -610,7 +610,7 @@ inline void step(
                         const double spn = 0.01 * span_j;
                         if (spn > ep_j) ep_j = spn;
                         const double sig_nov = kCtrlNoveltyGain * ep_j * r_u;
-                        sigma0 = std::sqrt(sigma0 * sigma0 + sig_nov * sig_nov);
+                        sigma0 = numeric::safe_hypot(sigma0, sig_nov);
                         nov_hold = r_u > kCtrlNoveltyHold;
                     }
                     if (p_prev < 0.5) {
@@ -636,7 +636,7 @@ inline void step(
                                     const double q_norm = q_ctrl / p0;
                                     const double sig_vis =
                                         kDistCtrlVisGain * s.step_speed[rj] * sc_j * std::sqrt(q_norm);
-                                    sigma0 = std::sqrt(sigma0 * sigma0 + sig_vis * sig_vis);
+                                    sigma0 = numeric::safe_hypot(sigma0, sig_vis);
                                     const double excess = q_norm - kDistCtrlNovelty * norm2;
                                     if (excess > 0.0) {
                                         has_novel_ctrl = true;
@@ -644,7 +644,7 @@ inline void step(
                                             (max_span_cap > kMaxRateCap) ? kMaxRateCap : max_span_cap;
                                         const double sig_epi =
                                             kDistCtrlEpiGain * sc_j * novel_cap_n * std::sqrt(excess);
-                                        sigma0 = std::sqrt(sigma0 * sigma0 + sig_epi * sig_epi);
+                                        sigma0 = numeric::safe_hypot(sigma0, sig_epi);
                                     }
                                 }
                             }
@@ -2123,7 +2123,7 @@ private:
                             );
                             if (r_u > 0.0) {
                                 const double epi_u = epi_prior_phys_[j] * std::sqrt(r_u);
-                                epi_step = std::sqrt(epi_step * epi_step + epi_u * epi_u);
+                                epi_step = numeric::safe_hypot(epi_step, epi_u);
                             }
                         }
                     }

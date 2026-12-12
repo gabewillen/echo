@@ -14,6 +14,8 @@ order bit-for-bit with the reference; elementwise updates need no such care.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import numpy.typing as npt
 
@@ -28,6 +30,28 @@ scale, but off-diagonal entries can still ramp when the denominator lands on
 its floor. The clip is a no-op in normal operation - healthy state stays
 orders of magnitude below.
 """
+
+
+_HYPOT_LO = 1e-150
+_HYPOT_HI = 1e150
+"""Range in which ``a*a + b*b`` cannot overflow or lose its operands to underflow."""
+
+
+def safe_hypot(a: float, b: float) -> float:
+    """``sqrt(a*a + b*b)`` without intermediate overflow/underflow, bit-identical to the
+    Numba and C++20 twins. Inside ``[_HYPOT_LO, _HYPOT_HI]`` it is the plain expression;
+    outside it the operands are scaled by the larger magnitude first. ``math.hypot`` is not
+    used because libm implementations differ in the last bit."""
+    aa = abs(a)
+    bb = abs(b)
+    m = aa if aa > bb else bb
+    if m > _HYPOT_LO and m < _HYPOT_HI:
+        return math.sqrt(a * a + b * b)
+    if m == 0.0 or not math.isfinite(m):
+        return math.sqrt(a * a + b * b)
+    ra = a / m
+    rb = b / m
+    return m * math.sqrt(ra * ra + rb * rb)
 
 
 def knot_interp(

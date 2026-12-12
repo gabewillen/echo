@@ -1630,8 +1630,25 @@ void test_cusum_reanchor_and_v4_checkpoint() {
     CHECK_NEAR(fus.dist_cusum_neg[r0], 0.0, 0.0);
 }
 
+void test_safe_hypot() {
+    using echo::numeric::safe_hypot;
+    // Plain sqrt(a*a + b*b) inside the safe range (ordinary numerics unchanged) ...
+    for (const double a : {0.5, -3.0, 1e-100, 7e149}) {
+        for (const double b : {0.0, 2.25, -1e100, 1e-120}) {
+            CHECK(safe_hypot(a, b) == std::sqrt(a * a + b * b));
+        }
+    }
+    // ... and no overflow / underflow outside it.
+    CHECK_NEAR(safe_hypot(3e200, 4e200) / 5e200, 1.0, 1e-15);
+    CHECK_NEAR(safe_hypot(3e-200, 4e-200) / 5e-200, 1.0, 1e-15);
+    CHECK(safe_hypot(0.0, 0.0) == 0.0);
+    CHECK(std::isinf(safe_hypot(echo::numeric::kInf, 1.0)));
+    CHECK(std::isnan(safe_hypot(echo::numeric::kNan, 0.0)));
+}
+
 int main() {
     test_sym_matrix_and_rls();
+    test_safe_hypot();
     test_fft_and_detect_period();
     test_static_schema_and_fram_store();
     test_runtime_schema_retire_and_checkpoint();

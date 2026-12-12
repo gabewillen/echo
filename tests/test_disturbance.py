@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -1638,3 +1638,47 @@ def test_fault_coinciding_with_rare_control_is_detected_without_poisoning(
     _, eff_clean = _rare_control_with_fault(backend, seed, 0.0)
     assert first is not None and first <= 12, first
     assert abs(eff_fault - eff_clean) <= 0.07, (eff_fault, eff_clean)
+
+
+def test_safe_hypot_matches_plain_form_and_survives_extremes() -> None:
+    """Inside the safe range the helper is exactly ``sqrt(a*a + b*b)`` (so ordinary numerics
+    are unchanged); outside it neither overflows nor underflows, and the Numba twin agrees
+    bit-for-bit."""
+    from echo._numeric import safe_hypot
+
+    rng = np.random.default_rng(11)
+    for _ in range(2000):
+        a, b = (float(v) for v in rng.normal(0.0, 1.0, 2) * 10.0 ** rng.integers(-100, 100))
+        assert safe_hypot(a, b) == math.sqrt(a * a + b * b)
+    assert safe_hypot(3e200, 4e200) == pytest.approx(5e200, rel=1e-15)
+    assert safe_hypot(3e-200, 4e-200) == pytest.approx(5e-200, rel=1e-15)
+    assert safe_hypot(0.0, 0.0) == 0.0
+    assert math.isinf(safe_hypot(math.inf, 1.0))
+    assert math.isnan(safe_hypot(math.nan, 0.0))
+    if HAS_NUMBA:
+        nb_hypot = cast(
+            "Callable[[float, float], float]",
+            acceleration._safe_hypot,  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+        )
+
+        vals = [0.0, 1e-320, 3e-200, 1.5, 7e149, 2e150, 3e200, 1.7e308, math.inf]
+        for a in vals:
+            for b in vals:
+                for sa in (1.0, -1.0):
+                    x, y = sa * a, b
+                    assert float(nb_hypot(x, y)) == safe_hypot(x, y)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_huge_magnitude_plant_keeps_finite_disturbance_posterior(backend: str) -> None:
+    """Channels near 1e160 must not overflow the squared innovation-band terms: the
+    disturbance posterior stays finite (it turned NaN at tick 140 before)."""
+    _need(backend)
+    k = 1e160
+    m, step = _cusum_plant(backend, minutes=0)
+    for t in range(400):
+        obs = step(t)
+        m.observe(t, {n: (v * k if n != "kappa" else v) for n, v in obs.items()})
+        for est in m.disturbances().values():
+            if est is not None:
+                assert math.isfinite(est.probability)

@@ -26,6 +26,20 @@ inline constexpr double kInf = std::numeric_limits<double>::infinity();
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// sqrt(a*a + b*b) without intermediate overflow/underflow; bit-identical to the Python
+// and Numba twins (plain expression inside [1e-150, 1e150], scaled by the larger magnitude
+// outside it). std::hypot is not used because libm implementations differ in the last bit.
+[[nodiscard]] inline double safe_hypot(double a, double b) noexcept {
+    const double aa = std::fabs(a);
+    const double bb = std::fabs(b);
+    const double m = aa > bb ? aa : bb;
+    if (m > 1e-150 && m < 1e150) return std::sqrt(a * a + b * b);
+    if (m == 0.0 || !std::isfinite(m)) return std::sqrt(a * a + b * b);
+    const double ra = a / m;
+    const double rb = b / m;
+    return m * std::sqrt(ra * ra + rb * rb);
+}
+
 [[nodiscard]] inline bool is_finite(double v) noexcept {
     return std::isfinite(v);
 }

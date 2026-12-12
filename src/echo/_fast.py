@@ -85,6 +85,19 @@ if njit is not None:  # all kernels below compile lazily on first call
     # ---- shared numeric kernels (mirrors of echo._numeric) --------------
 
     @njit(cache=True)
+    def _safe_hypot(a, b):  # twin of echo._numeric.safe_hypot (same operation order)
+        aa = abs(a)
+        bb = abs(b)
+        m = aa if aa > bb else bb
+        if m > 1e-150 and m < 1e150:
+            return np.sqrt(a * a + b * b)
+        if m == 0.0 or not np.isfinite(m):
+            return np.sqrt(a * a + b * b)
+        ra = a / m
+        rb = b / m
+        return m * np.sqrt(ra * ra + rb * rb)
+
+    @njit(cache=True)
     def _dot(w, x):  # sequential accumulation, python order, exact-zero skip
         total = 0.0
         for i in range(len(x)):
@@ -1930,7 +1943,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         if scale_floor > sigma0:
                             sigma0 = scale_floor
                         tol_abs = dist_pred_rate_tol * abs(pred_rate_n * sc_j)
-                        sigma0 = np.sqrt(sigma0 * sigma0 + tol_abs * tol_abs)
+                        sigma0 = _safe_hypot(sigma0, tol_abs)
                         p_prev = dist_prob[j]
                         r_u = _active_ctrl_novelty_nb(
                             rate_precision[j], avg_phi, phi_nov, roles, rj, j, d
@@ -1944,7 +1957,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                             if spn > ep_j:
                                 ep_j = spn
                             sig_nov = _CTRL_NOVELTY_GAIN * ep_j * r_u
-                            sigma0 = np.sqrt(sigma0 * sigma0 + sig_nov * sig_nov)
+                            sigma0 = _safe_hypot(sigma0, sig_nov)
                             nov_hold = r_u > _CTRL_NOVELTY_HOLD
                         if p_prev < 0.5:
                             p0 = rate_precision[j, 1 + j, 1 + j]
@@ -1965,7 +1978,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                                     if q_ctrl > 0.0:
                                         q_norm = q_ctrl / p0
                                         sig_vis = 0.45 * step_speed[j] * sc_j * np.sqrt(q_norm)
-                                        sigma0 = np.sqrt(sigma0 * sigma0 + sig_vis * sig_vis)
+                                        sigma0 = _safe_hypot(sigma0, sig_vis)
                                         excess = q_norm - 0.60 * norm2
                                         if excess > 0.0:
                                             has_novel_ctrl = True
@@ -1975,7 +1988,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                                                 else max_span_cap
                                             )
                                             sig_epi = 1.25 * sc_j * novel_cap_n * np.sqrt(excess)
-                                            sigma0 = np.sqrt(sigma0 * sigma0 + sig_epi * sig_epi)
+                                            sigma0 = _safe_hypot(sigma0, sig_epi)
                         c_pos = dist_cusum_pos[j]
                         c_neg = dist_cusum_neg[j]
                         z_in = (innov - dist_bias[j]) / sigma0
@@ -3322,7 +3335,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         r_u = _ctrl_novelty_excess_nb(rate_precision[j], phi_ctrl, p0_j, d)
                         if r_u > 0.0:
                             epi_u = epi_prior_phys[j] * np.sqrt(r_u)
-                            epi_step = np.sqrt(epi_obs * epi_obs + epi_u * epi_u)
+                            epi_step = _safe_hypot(epi_obs, epi_u)
                         else:
                             epi_step = epi_obs
                     else:
@@ -3808,7 +3821,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                                     )
                                     if r_u > 0.0:
                                         epi_u = epi_prior_phys[j] * np.sqrt(r_u)
-                                        epi_step = np.sqrt(epi_obs * epi_obs + epi_u * epi_u)
+                                        epi_step = _safe_hypot(epi_obs, epi_u)
                                     else:
                                         epi_step = epi_obs
                                     for mi in range(d_len):

@@ -1,4 +1,4 @@
-"""Tests for Wave A: latent binary disturbance inference, selective learning gating,
+"""Tests for latent binary disturbance inference, selective learning gating,
 control-conditioned epistemic uncertainty, Rollout fork/batching, and analytical linearization."""
 
 from __future__ import annotations
@@ -27,119 +27,119 @@ from echo.fusion import (
 HAS_NUMBA = acceleration.available()
 
 
-def _train_hvac_system(
+def _train_controlled_plant(
     minutes: int = 360,
     backend: str = "numpy",
     capacity: int = 8,
 ) -> tuple[CoupledForecaster, float, int]:
-    """Train a clean coupled thermal system (state + exogenous + binary & real control + sink)."""
+    """Train a clean coupled coupled system (state + exogenous + binary & real control + sink)."""
     m = CoupledForecaster(capacity=capacity, backend=backend)
-    m.register("room", "real", role="state")
-    m.register("outdoor", "real", role="exogenous")
-    m.register("heat", "binary", role="control")
-    m.register("valve", "real", role="control")
+    m.register("theta", "real", role="state")
+    m.register("omega", "real", role="exogenous")
+    m.register("kappa", "binary", role="control")
+    m.register("iota", "real", role="control")
     m.register("target", "real", role="sink")
 
     rng = np.random.default_rng(31)
-    room = 68.0
+    theta = 68.0
     for t in range(minutes):
-        outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
-        heat = int((t // 20) % 2)
-        valve = 60.0 if ((t // 30) % 2 == 1) else 0.0
+        omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
+        kappa = int((t // 20) % 2)
+        iota = 60.0 if ((t // 30) % 2 == 1) else 0.0
         target = 70.0
-        room += (
-            0.09 * heat + 0.0006 * valve + 0.006 * (outdoor - room) + float(rng.normal(0.0, 0.003))
+        theta += (
+            0.09 * kappa + 0.0006 * iota + 0.006 * (omega - theta) + float(rng.normal(0.0, 0.003))
         )
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": round(outdoor, 3),
-                "heat": float(heat),
-                "valve": valve,
+                "theta": round(theta, 3),
+                "omega": round(omega, 3),
+                "kappa": float(kappa),
+                "iota": iota,
                 "target": target,
             },
         )
-    return m, room, minutes
+    return m, theta, minutes
 
 
 def test_disturbance_detection_false_alarm_resistance_and_recovery() -> None:
     """Sticky 0/1 filter stays calm on clean data and isolated 1-tick spikes,
     rapidly detects sustained unmodeled drift, and recovers smoothly when it ends."""
-    m, room, t = _train_hvac_system(360, backend="numpy")
+    m, theta, t = _train_controlled_plant(360, backend="numpy")
     rng = np.random.default_rng(701)
 
     # 1. Clean baseline: ROLE_STATE returns DisturbanceEstimate with low p; non-states return None
     d0 = m.disturbances()
-    assert isinstance(d0["room"], DisturbanceEstimate)
-    assert d0["outdoor"] is None
-    assert d0["heat"] is None
-    assert d0["valve"] is None
+    assert isinstance(d0["theta"], DisturbanceEstimate)
+    assert d0["omega"] is None
+    assert d0["kappa"] is None
+    assert d0["iota"] is None
     assert d0["target"] is None
-    assert d0["room"].probability < 0.25
-    assert not d0["room"].active
-    assert d0["room"].innovation_scale > 0.0
+    assert d0["theta"].probability < 0.25
+    assert not d0["theta"].active
+    assert d0["theta"].innovation_scale > 0.0
 
     # 2. Isolated 1-tick disturbance spike must NOT flip active=True
-    outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
-    room_spike = room - 0.14  # isolated single-tick jump
+    omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
+    theta_spike = theta - 0.14  # isolated single-tick jump
     m.observe(
         t,
         {
-            "room": round(room_spike, 3),
-            "outdoor": round(outdoor, 3),
-            "heat": 1.0,
-            "valve": 0.0,
+            "theta": round(theta_spike, 3),
+            "omega": round(omega, 3),
+            "kappa": 1.0,
+            "iota": 0.0,
             "target": 70.0,
         },
     )
-    d_spike = m.disturbances()["room"]
+    d_spike = m.disturbances()["theta"]
     assert d_spike is not None
     assert not d_spike.active
     t += 1
-    room = room_spike
+    theta = theta_spike
     for _ in range(5):
-        outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
-        heat = int((t // 20) % 2)
-        room += 0.09 * heat + 0.006 * (outdoor - room) + float(rng.normal(0.0, 0.003))
+        omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
+        kappa = int((t // 20) % 2)
+        theta += 0.09 * kappa + 0.006 * (omega - theta) + float(rng.normal(0.0, 0.003))
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": round(outdoor, 3),
-                "heat": float(heat),
-                "valve": 0.0,
+                "theta": round(theta, 3),
+                "omega": round(omega, 3),
+                "kappa": float(kappa),
+                "iota": 0.0,
                 "target": 70.0,
             },
         )
         t += 1
-    d_post_spike = m.disturbances()["room"]
+    d_post_spike = m.disturbances()["theta"]
     assert d_post_spike is not None and d_post_spike.probability < 0.15
 
     # 3. Sustained unmodeled drift (-0.18 deg/min, e.g. stuck window open)
     true_drift = -0.18
     detected_in: int | None = None
     for k in range(45):
-        outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
-        heat = int((t // 20) % 2)
-        room += 0.09 * heat + 0.006 * (outdoor - room) + true_drift + float(rng.normal(0.0, 0.003))
+        omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
+        kappa = int((t // 20) % 2)
+        theta += 0.09 * kappa + 0.006 * (omega - theta) + true_drift + float(rng.normal(0.0, 0.003))
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": round(outdoor, 3),
-                "heat": float(heat),
-                "valve": 0.0,
+                "theta": round(theta, 3),
+                "omega": round(omega, 3),
+                "kappa": float(kappa),
+                "iota": 0.0,
                 "target": 70.0,
             },
         )
-        d_now = m.disturbances()["room"]
+        d_now = m.disturbances()["theta"]
         assert d_now is not None
         if detected_in is None and d_now.active:
             detected_in = k + 1
         t += 1
     assert detected_in is not None and detected_in <= 10
-    d_active = m.disturbances()["room"]
+    d_active = m.disturbances()["theta"]
     assert d_active is not None
     assert d_active.active
     assert d_active.probability > 0.85
@@ -147,21 +147,21 @@ def test_disturbance_detection_false_alarm_resistance_and_recovery() -> None:
 
     # 4. Disturbance ends -> smooth recovery back to p -> 0
     for _ in range(30):
-        outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
-        heat = int((t // 20) % 2)
-        room += 0.09 * heat + 0.006 * (outdoor - room) + float(rng.normal(0.0, 0.003))
+        omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
+        kappa = int((t // 20) % 2)
+        theta += 0.09 * kappa + 0.006 * (omega - theta) + float(rng.normal(0.0, 0.003))
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": round(outdoor, 3),
-                "heat": float(heat),
-                "valve": 0.0,
+                "theta": round(theta, 3),
+                "omega": round(omega, 3),
+                "kappa": float(kappa),
+                "iota": 0.0,
                 "target": 70.0,
             },
         )
         t += 1
-    d_rec = m.disturbances()["room"]
+    d_rec = m.disturbances()["theta"]
     assert d_rec is not None
     assert not d_rec.active
     assert d_rec.probability < 0.10
@@ -171,11 +171,11 @@ def test_disturbance_detection_false_alarm_resistance_and_recovery() -> None:
 def test_disturbance_selective_learning_gating_protects_weights() -> None:
     """Once disturbance posterior reaches >= 0.85, RLS rate/eq weights freeze completely
     so sustained unmodeled drift cannot poison learned actuator dynamics."""
-    m, room, t = _train_hvac_system(360, backend="numpy")
-    jr = m.registry["room"]
-    jh = m.registry["heat"]
-    pre_heat_w = float(m.fusion.rate_weights[jr, 1 + jh])
-    assert pre_heat_w > 0.0
+    m, theta, t = _train_controlled_plant(360, backend="numpy")
+    jr = m.registry["theta"]
+    jh = m.registry["kappa"]
+    pre_kappa_w = float(m.fusion.rate_weights[jr, 1 + jh])
+    assert pre_kappa_w > 0.0
 
     # Inject sustained -0.20 deg/min disturbance for 100 steps
     rng = np.random.default_rng(702)
@@ -183,22 +183,22 @@ def test_disturbance_selective_learning_gating_protects_weights() -> None:
     frozen_ew: np.ndarray | None = None
     frozen_cpl: np.ndarray | None = None
     for k in range(100):
-        outdoor = 45.0
-        heat = int((t // 15) % 2)
-        room += 0.09 * heat + 0.006 * (outdoor - room) - 0.20 + float(rng.normal(0.0, 0.003))
+        omega = 45.0
+        kappa = int((t // 15) % 2)
+        theta += 0.09 * kappa + 0.006 * (omega - theta) - 0.20 + float(rng.normal(0.0, 0.003))
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": outdoor,
-                "heat": float(heat),
-                "valve": 0.0,
+                "theta": round(theta, 3),
+                "omega": omega,
+                "kappa": float(kappa),
+                "iota": 0.0,
                 "target": 70.0,
             },
         )
         t += 1
         if k == 15:
-            est = m.disturbances()["room"]
+            est = m.disturbances()["theta"]
             assert est is not None and est.probability >= 0.85
             frozen_rw = m.fusion.rate_weights[jr].copy()
             frozen_ew = m.fusion.eq_weights[jr].copy()
@@ -209,8 +209,8 @@ def test_disturbance_selective_learning_gating_protects_weights() -> None:
     np.testing.assert_array_equal(m.fusion.rate_weights[jr], frozen_rw)
     np.testing.assert_array_equal(m.fusion.eq_weights[jr], frozen_ew)
     np.testing.assert_array_equal(m.extra.weights[:, jr, :], frozen_cpl)
-    # Learned heater sensitivity remained positive and intact
-    assert float(m.fusion.rate_weights[jr, 1 + jh]) == pytest.approx(pre_heat_w, rel=0.25)
+    # Learned kappa_unit sensitivity remained positive and intact
+    assert float(m.fusion.rate_weights[jr, 1 + jh]) == pytest.approx(pre_kappa_w, rel=0.25)
 
 
 def test_observe_learn_gating_bool_and_per_channel_mapping() -> None:
@@ -292,58 +292,58 @@ def test_observe_learn_gating_bool_and_per_channel_mapping() -> None:
 def test_rollout_disturbance_propagation_autogrow_and_v4_checkpoint(tmp_path: Path) -> None:
     """Active inferred disturbance propagates into Rollout when include_disturbance=True,
     is suppressed when include_disturbance=False, survives auto-grow and v4 save/load."""
-    m, room, t = _train_hvac_system(360, backend="numpy", capacity=6)
+    m, theta, t = _train_controlled_plant(360, backend="numpy", capacity=6)
     # Clean model: include_disturbance=True and False are bit-identical
-    assert m.rollout({"heat": 0}, include_disturbance=True).at(30)["room"] == pytest.approx(
-        m.rollout({"heat": 0}, include_disturbance=False).at(30)["room"], abs=0.0
+    assert m.rollout({"kappa": 0}, include_disturbance=True).at(30)["theta"] == pytest.approx(
+        m.rollout({"kappa": 0}, include_disturbance=False).at(30)["theta"], abs=0.0
     )
 
     # Inject sustained -0.18 deg/min disturbance
     rng = np.random.default_rng(703)
     for _ in range(30):
-        outdoor = 45.0
-        heat = int((t // 15) % 2)
-        room += 0.09 * heat + 0.006 * (outdoor - room) - 0.18 + float(rng.normal(0.0, 0.003))
+        omega = 45.0
+        kappa = int((t // 15) % 2)
+        theta += 0.09 * kappa + 0.006 * (omega - theta) - 0.18 + float(rng.normal(0.0, 0.003))
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": outdoor,
-                "heat": float(heat),
-                "valve": 0.0,
+                "theta": round(theta, 3),
+                "omega": omega,
+                "kappa": float(kappa),
+                "iota": 0.0,
                 "target": 70.0,
             },
         )
         t += 1
 
-    est = m.disturbances()["room"]
+    est = m.disturbances()["theta"]
     assert est is not None and est.active and est.drift < -0.08
 
-    # Rollout with disturbance predicts significantly lower room temp than without
-    r_with = m.rollout({"heat": 0, "outdoor": 45.0}, include_disturbance=True).at(30)["room"]
-    r_without = m.rollout({"heat": 0, "outdoor": 45.0}, include_disturbance=False).at(30)["room"]
+    # Rollout with disturbance predicts significantly lower theta level than without
+    r_with = m.rollout({"kappa": 0, "omega": 45.0}, include_disturbance=True).at(30)["theta"]
+    r_without = m.rollout({"kappa": 0, "omega": 45.0}, include_disturbance=False).at(30)["theta"]
     assert r_with is not None and r_without is not None
     assert r_with < r_without - 1.5
 
     # Auto-grow 6 -> 12 preserves disturbance state bit-for-bit
-    snap_est = m.disturbances()["room"]
+    snap_est = m.disturbances()["theta"]
     m.register("extra1", "real")
     m.register("extra2", "real")
     assert len(m.fusion.dist_prob) == 12
-    assert m.disturbances()["room"] == snap_est
+    assert m.disturbances()["theta"] == snap_est
 
     # v4 checkpoint round-trip preserves disturbance state & rollout bit-for-bit
     p4 = tmp_path / "dist_v4.npz"
     m.save(p4)
     loaded = CoupledForecaster.load(p4, backend="numpy")
-    assert loaded.disturbances()["room"] == snap_est
-    assert loaded.rollout({"heat": 0, "outdoor": 45.0}, include_disturbance=True).at(30)[
-        "room"
+    assert loaded.disturbances()["theta"] == snap_est
+    assert loaded.rollout({"kappa": 0, "omega": 45.0}, include_disturbance=True).at(30)[
+        "theta"
     ] == pytest.approx(r_with, abs=0.0)
 
     # Retire clears disturbance state on the retired slot
-    jr = m.registry["room"]
-    m.retire("room")
+    jr = m.registry["theta"]
+    m.retire("theta")
     assert m.fusion.dist_prob[jr] == 0.0
     assert m.fusion.dist_drift[jr] == 0.0
     assert m.fusion.dist_scale[jr] == 0.0
@@ -354,119 +354,120 @@ def test_control_conditioned_epistemic_uncertainty_unvisited_gt_visited() -> Non
     """Epistemic uncertainty is strictly larger for unvisited control holds than for
     well-visited holds, combines in quadrature with aleatoric uncertainty, and is 0 on held."""
     m = CoupledForecaster(capacity=6, backend="numpy")
-    m.register("room", "real", role="state")
-    m.register("valve", "real", role="control")
-    m.register("heat", "binary", role="control")
+    m.register("theta", "real", role="state")
+    m.register("iota", "real", role="control")
+    m.register("kappa", "binary", role="control")
 
     rng = np.random.default_rng(91)
-    room = 68.0
-    # Train exclusively with valve in [0, 20] and heat in {0, 1}
+    theta = 68.0
+    # Train exclusively with iota in [0, 20] and kappa in {0, 1}
     for t in range(420):
-        valve = 10.0 + 8.0 * math.sin(2.0 * math.pi * t / 40.0)
-        heat = int((t // 20) % 2)
-        room += 0.06 * heat + 0.002 * valve - 0.008 * (room - 65.0) + float(rng.normal(0.0, 0.005))
-        m.observe(t, {"room": round(room, 3), "valve": round(valve, 2), "heat": float(heat)})
+        iota = 10.0 + 8.0 * math.sin(2.0 * math.pi * t / 40.0)
+        kappa = int((t // 20) % 2)
+        noise = float(rng.normal(0.0, 0.005))
+        theta += 0.06 * kappa + 0.002 * iota - 0.008 * (theta - 65.0) + noise
+        m.observe(t, {"theta": round(theta, 3), "iota": round(iota, 2), "kappa": float(kappa)})
 
-    traj_visited = m.rollout({"valve": 10.0, "heat": 0})
-    traj_unvisited = m.rollout({"valve": 250.0, "heat": 1})
+    traj_visited = m.rollout({"iota": 10.0, "kappa": 0})
+    traj_unvisited = m.rollout({"iota": 250.0, "kappa": 1})
 
     # At t=0: epistemic is 0.0 on real channels, None on binary
     e0 = traj_visited.epistemic_uncertainty(0.0)
-    assert e0["room"] == 0.0
-    assert e0["valve"] == 0.0
-    assert e0["heat"] is None
+    assert e0["theta"] == 0.0
+    assert e0["iota"] == 0.0
+    assert e0["kappa"] is None
     assert traj_visited.steps_simulated == 0
 
     # At t=30: held channel is 0.0; unvisited hold has strictly higher epistemic & total uncertainty
     ev = traj_visited.epistemic_uncertainty(30.0)
     eu = traj_unvisited.epistemic_uncertainty(30.0)
-    assert ev["valve"] == 0.0 and eu["valve"] == 0.0
-    assert ev["room"] is not None and eu["room"] is not None
-    assert ev["room"] > 0.0
-    assert eu["room"] > 1.5 * ev["room"]
+    assert ev["iota"] == 0.0 and eu["iota"] == 0.0
+    assert ev["theta"] is not None and eu["theta"] is not None
+    assert ev["theta"] > 0.0
+    assert eu["theta"] > 1.5 * ev["theta"]
 
     # Quadrature combination check: uncertainty(t, epistemic=True) == hypot(aleatoric, epi)
-    u_tot_v = traj_visited.uncertainty(30.0, epistemic=True)["room"]
-    u_ale_v = traj_visited.uncertainty(30.0, epistemic=False)["room"]
-    u_tot_u = traj_unvisited.uncertainty(30.0, epistemic=True)["room"]
+    u_tot_v = traj_visited.uncertainty(30.0, epistemic=True)["theta"]
+    u_ale_v = traj_visited.uncertainty(30.0, epistemic=False)["theta"]
+    u_tot_u = traj_unvisited.uncertainty(30.0, epistemic=True)["theta"]
     assert u_tot_v is not None and u_ale_v is not None and u_tot_u is not None
-    assert u_tot_v == pytest.approx(math.hypot(u_ale_v, ev["room"]), abs=1e-12)
+    assert u_tot_v == pytest.approx(math.hypot(u_ale_v, ev["theta"]), abs=1e-12)
     assert u_tot_u > u_tot_v
-    assert traj_unvisited.uncertainty(30.0)["valve"] == 0.0
+    assert traj_unvisited.uncertainty(30.0)["iota"] == 0.0
 
 
 def test_rollout_fork_clone_prefix_sharing_and_new_hold() -> None:
     """Rollout.fork() / clone() copies state in O(D) at cur_k, preserves prefix 0..cur_k
     without re-simulating, applies new hold from cur_k+1 onward, and leaves parent untouched."""
-    m, _, t_end = _train_hvac_system(360, backend="numpy")
-    base = m.rollout({"heat": 0, "valve": 0.0, "outdoor": 40.0})
-    p20 = base.at(20)["room"]
+    m, _, t_end = _train_controlled_plant(360, backend="numpy")
+    base = m.rollout({"kappa": 0, "iota": 0.0, "omega": 40.0})
+    p20 = base.at(20)["theta"]
     assert base.steps_simulated == 20 and p20 is not None
 
     # Fork with same hold vs switched hold vs sequence vs callable
     b_same = base.clone()
-    b_heat = base.fork({"heat": 1, "valve": 100.0, "outdoor": 40.0})
-    b_seq = base.fork({"valve": [20.0, 60.0, 100.0], "heat": 1, "outdoor": 40.0})
-    b_call = base.fork({"heat": lambda k: 1 if k <= 5 else 0, "valve": 0.0, "outdoor": 40.0})
+    b_kappa = base.fork({"kappa": 1, "iota": 100.0, "omega": 40.0})
+    b_seq = base.fork({"iota": [20.0, 60.0, 100.0], "kappa": 1, "omega": 40.0})
+    b_call = base.fork({"kappa": lambda k: 1 if k <= 5 else 0, "iota": 0.0, "omega": 40.0})
 
     # Prefix queries do 0 additional steps and match base bit-for-bit
     for k in (0, 5, 12.5, 20):
-        assert b_heat.at(k)["room"] == pytest.approx(base.at(k)["room"], abs=0.0)
-        assert b_heat.epistemic_uncertainty(k)["room"] == pytest.approx(
-            base.epistemic_uncertainty(k)["room"], abs=0.0
+        assert b_kappa.at(k)["theta"] == pytest.approx(base.at(k)["theta"], abs=0.0)
+        assert b_kappa.epistemic_uncertainty(k)["theta"] == pytest.approx(
+            base.epistemic_uncertainty(k)["theta"], abs=0.0
         )
-    assert b_heat.steps_simulated == 20
+    assert b_kappa.steps_simulated == 20
 
     # Advancing forks leaves parent completely unchanged
-    r_same_50 = b_same.at(50)["room"]
-    r_heat_50 = b_heat.at(50)["room"]
-    assert r_same_50 is not None and r_heat_50 is not None
-    assert r_heat_50 > r_same_50 + 0.5
+    r_same_50 = b_same.at(50)["theta"]
+    r_kappa_50 = b_kappa.at(50)["theta"]
+    assert r_same_50 is not None and r_kappa_50 is not None
+    assert r_kappa_50 > r_same_50 + 0.5
     assert base.steps_simulated == 20
 
     # Forked sequence starts at step cur_k + 1 and holds tail
-    assert b_seq.at(21)["valve"] == pytest.approx(20.0)
-    assert b_seq.at(22)["valve"] == pytest.approx(60.0)
-    assert b_seq.at(23)["valve"] == pytest.approx(100.0)
-    assert b_seq.at(30)["valve"] == pytest.approx(100.0)
+    assert b_seq.at(21)["iota"] == pytest.approx(20.0)
+    assert b_seq.at(22)["iota"] == pytest.approx(60.0)
+    assert b_seq.at(23)["iota"] == pytest.approx(100.0)
+    assert b_seq.at(30)["iota"] == pytest.approx(100.0)
 
     # Exact equivalence between fork at k=20 and a single piecewise-callable rollout from k=0
     piecewise = m.rollout(
         {
-            "heat": lambda k: 0 if k <= 20 else 1,
-            "valve": lambda k: 0.0 if k <= 20 else 100.0,
-            "outdoor": 40.0,
+            "kappa": lambda k: 0 if k <= 20 else 1,
+            "iota": lambda k: 0.0 if k <= 20 else 100.0,
+            "omega": 40.0,
         }
     )
     for k in (0, 10, 20, 25, 40, 50):
-        assert b_heat.at(k)["room"] == pytest.approx(piecewise.at(k)["room"], abs=1e-12)
-        assert b_heat.epistemic_uncertainty(k)["room"] == pytest.approx(
-            piecewise.epistemic_uncertainty(k)["room"], abs=1e-12
+        assert b_kappa.at(k)["theta"] == pytest.approx(piecewise.at(k)["theta"], abs=1e-12)
+        assert b_kappa.epistemic_uncertainty(k)["theta"] == pytest.approx(
+            piecewise.epistemic_uncertainty(k)["theta"], abs=1e-12
         )
 
     # Forked callable receives 1-indexed steps relative to fork point
-    assert b_call.at(30)["room"] is not None
+    assert b_call.at(30)["theta"] is not None
 
     # Stale invalidation propagates to forked cursors after observe()
-    m.observe(t_end, {"room": 68.0, "outdoor": 45.0, "heat": 0.0, "valve": 0.0, "target": 70.0})
+    m.observe(t_end, {"theta": 68.0, "omega": 45.0, "kappa": 0.0, "iota": 0.0, "target": 70.0})
     with pytest.raises(RuntimeError, match="rollout cursor is stale"):
-        b_heat.at(55)
+        b_kappa.at(55)
     with pytest.raises(RuntimeError, match="rollout cursor is stale"):
-        b_same.fork({"heat": 1})
+        b_same.fork({"kappa": 1})
 
 
 def test_rollout_batch_matches_individual_forks_and_phase_schedules() -> None:
     """rollout_batch evaluates K candidates in one pass matching individual forks
     for both full (K, H, d) trajectories and piecewise-constant phase schedules."""
-    m, _, _ = _train_hvac_system(360, backend="numpy")
+    m, _, _ = _train_controlled_plant(360, backend="numpy")
     d = len(m.base.binary)
-    jr = m.registry["room"]
-    jh = m.registry["heat"]
-    jv = m.registry["valve"]
-    jo = m.registry["outdoor"]
+    jr = m.registry["theta"]
+    jh = m.registry["kappa"]
+    jv = m.registry["iota"]
+    jo = m.registry["omega"]
 
     # Advance base cursor to prefix cur_k = 12
-    base = m.rollout({"heat": 0, "valve": 0.0, "outdoor": 42.0})
+    base = m.rollout({"kappa": 0, "iota": 0.0, "omega": 42.0})
     base.at(12)
     assert base.steps_simulated == 12
 
@@ -480,7 +481,7 @@ def test_rollout_batch_matches_individual_forks_and_phase_schedules() -> None:
     hold_traj[0, :, jh] = [0.0, 0.0, 0.0]
     hold_traj[0, :, jv] = [0.0, 0.0, 0.0]
     hold_traj[0, :, jo] = [42.0, 42.0, 42.0]
-    # Candidate 1: heat on then off
+    # Candidate 1: kappa on then off
     hold_traj[1, :, jh] = [1.0, 1.0, 0.0]
     hold_traj[1, :, jv] = [80.0, 40.0, 0.0]
     hold_traj[1, :, jo] = [42.0, 42.0, 42.0]
@@ -499,12 +500,12 @@ def test_rollout_batch_matches_individual_forks_and_phase_schedules() -> None:
         h_seq = np.repeat(hold_traj[b, :, jh], phase_steps).tolist()
         v_seq = np.repeat(hold_traj[b, :, jv], phase_steps).tolist()
         o_seq = np.repeat(hold_traj[b, :, jo], phase_steps).tolist()
-        forked = base.fork({"heat": h_seq, "valve": v_seq, "outdoor": o_seq})
+        forked = base.fork({"kappa": h_seq, "iota": v_seq, "omega": o_seq})
         for s in range(21):
             t_k = 12 + s
-            assert x_paths[b, s, jr] == pytest.approx(forked.at(t_k)["room"], abs=1e-11)
+            assert x_paths[b, s, jr] == pytest.approx(forked.at(t_k)["theta"], abs=1e-11)
             assert e_paths[b, s, jr] == pytest.approx(
-                forked.epistemic_uncertainty(t_k)["room"], abs=1e-11
+                forked.epistemic_uncertainty(t_k)["theta"], abs=1e-11
             )
     assert x_paths[2, -1, jr] > x_paths[0, -1, jr] + 0.5
 
@@ -513,47 +514,47 @@ def test_linearize_analytical_jacobian_matches_finite_differences() -> None:
     """Analytical A, B, c from linearize() match central finite differences of the 1-step
     fusion rollout dynamics across scale-matched states, different-scale states, and controls."""
     m = CoupledForecaster(capacity=8, backend="numpy")
-    m.register("room_a", "real", role="state")
-    m.register("room_b", "real", role="state")
-    m.register("press", "real", role="state")  # far scale from room_a/room_b
-    m.register("outdoor", "real", role="exogenous")
-    m.register("heat", "binary", role="control")
-    m.register("valve", "real", role="control")
+    m.register("theta_a", "real", role="state")
+    m.register("theta_b", "real", role="state")
+    m.register("press", "real", role="state")  # far scale from theta_a/theta_b
+    m.register("omega", "real", role="exogenous")
+    m.register("kappa", "binary", role="control")
+    m.register("iota", "real", role="control")
     m.register("target", "real", role="sink")
 
     rng = np.random.default_rng(143)
     ra, rb, pr = 68.0, 66.0, 1010.0
     for t in range(360):
         outd = 44.0 + 6.0 * math.sin(2.0 * math.pi * t / 180.0)
-        heat = int((t // 18) % 2)
-        valve = 50.0 + 40.0 * math.sin(2.0 * math.pi * t / 45.0)
+        kappa = int((t // 18) % 2)
+        iota = 50.0 + 40.0 * math.sin(2.0 * math.pi * t / 45.0)
         ra += (
-            0.08 * heat
-            + 0.0007 * valve
+            0.08 * kappa
+            + 0.0007 * iota
             + 0.015 * (rb - ra)
             + 0.004 * (outd - ra)
             + float(rng.normal(0.0, 0.004))
         )
         rb += 0.02 * (ra - rb) + 0.005 * (outd - rb) + float(rng.normal(0.0, 0.004))
-        pr += 0.003 * valve - 0.02 * (pr - 1010.0) + float(rng.normal(0.0, 0.01))
+        pr += 0.003 * iota - 0.02 * (pr - 1010.0) + float(rng.normal(0.0, 0.01))
         m.observe(
             t,
             {
-                "room_a": round(ra, 3),
-                "room_b": round(rb, 3),
+                "theta_a": round(ra, 3),
+                "theta_b": round(rb, 3),
                 "press": round(pr, 3),
-                "outdoor": round(outd, 3),
-                "heat": float(heat),
-                "valve": round(valve, 2),
+                "omega": round(outd, 3),
+                "kappa": float(kappa),
+                "iota": round(iota, 2),
                 "target": 70.0,
             },
         )
 
-    hold_pt = {"heat": 1.0, "valve": 60.0}
+    hold_pt = {"kappa": 1.0, "iota": 60.0}
     lin = m.linearize(hold=hold_pt)
     assert isinstance(lin, LinearDynamics)
-    assert lin.state_names == ("room_a", "room_b", "press")
-    assert lin.control_names == ("heat", "valve")
+    assert lin.state_names == ("theta_a", "theta_b", "press")
+    assert lin.control_names == ("kappa", "iota")
     assert lin.A.shape == (3, 3)
     assert lin.B.shape == (3, 2)
     assert lin.c.shape == (3,)
@@ -626,54 +627,54 @@ def test_linearize_analytical_jacobian_matches_finite_differences() -> None:
     np.testing.assert_array_equal(ir[0], lin.B)
     np.testing.assert_allclose(ir[2], lin.A @ lin.A @ lin.B, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(sr, np.cumsum(ir, axis=0), rtol=1e-12, atol=1e-12)
-    # Positive heating sensitivity on room_a
+    # Positive kappa_on sensitivity on theta_a
     assert lin.B[0, 0] > 0.0
     assert sr[-1, 0, 0] > lin.B[0, 0]
 
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
-def test_wave_a_numpy_numba_parity() -> None:
+def test_disturbance_inference_numpy_numba_parity() -> None:
     """Exact NumPy vs Numba parity across disturbance inference, selective learning gating,
     learn= mapping, epistemic uncertainty, Rollout.fork(), rollout_batch(), and linearize()."""
-    m_np, room_np, t = _train_hvac_system(300, backend="numpy")
-    m_nb, room_nb, _ = _train_hvac_system(300, backend="numba")
-    assert room_np == room_nb
-    room = room_np
+    m_np, theta_np, t = _train_controlled_plant(300, backend="numpy")
+    m_nb, theta_nb, _ = _train_controlled_plant(300, backend="numba")
+    assert theta_np == theta_nb
+    theta = theta_np
     rng = np.random.default_rng(888)
     first_active: list[int | None] = [None, None]
 
     # 1. Sustained disturbance + recovery + explicit learn mapping
     for k in range(60):
-        outdoor = 45.0
-        heat = int((t // 15) % 2)
+        omega = 45.0
+        kappa = int((t // 15) % 2)
         drift = -0.18 if k < 25 else 0.0
-        room += 0.09 * heat + 0.006 * (outdoor - room) + drift + float(rng.normal(0.0, 0.003))
+        theta += 0.09 * kappa + 0.006 * (omega - theta) + drift + float(rng.normal(0.0, 0.003))
         obs = {
-            "room": round(room, 3),
-            "outdoor": outdoor,
-            "heat": float(heat),
-            "valve": 20.0,
+            "theta": round(theta, 3),
+            "omega": omega,
+            "kappa": float(kappa),
+            "iota": 20.0,
             "target": 70.0,
         }
         learn_arg: bool | dict[str, bool | float]
         if 45 <= k < 52:
             learn_arg = False
         elif k >= 52:
-            learn_arg = {"room": 0.4, "outdoor": False}
+            learn_arg = {"theta": 0.4, "omega": False}
         else:
             learn_arg = True
         m_np.observe(t, obs, learn=learn_arg)
         m_nb.observe(t, obs, learn=learn_arg)
         t += 1
         for bi, mod in enumerate((m_np, m_nb)):
-            est_k = mod.disturbances()["room"]
+            est_k = mod.disturbances()["theta"]
             if first_active[bi] is None and est_k is not None and est_k.active:
                 first_active[bi] = k
 
         if k == 20:
             # Mid-disturbance parity check
-            e_np = m_np.disturbances()["room"]
-            e_nb = m_nb.disturbances()["room"]
+            e_np = m_np.disturbances()["theta"]
+            e_nb = m_nb.disturbances()["theta"]
             assert e_np is not None and e_nb is not None
             assert e_np.active and e_nb.active
             assert e_np.probability == pytest.approx(e_nb.probability, rel=1e-6, abs=1e-9)
@@ -696,26 +697,26 @@ def test_wave_a_numpy_numba_parity() -> None:
     np.testing.assert_array_equal(m_np.fusion.dist_count, m_nb.fusion.dist_count)
 
     # 2. Epistemic uncertainty + fork parity
-    r_np = m_np.rollout({"heat": 0, "valve": 0.0, "outdoor": 40.0})
-    r_nb = m_nb.rollout({"heat": 0, "valve": 0.0, "outdoor": 40.0})
+    r_np = m_np.rollout({"kappa": 0, "iota": 0.0, "omega": 40.0})
+    r_nb = m_nb.rollout({"kappa": 0, "iota": 0.0, "omega": 40.0})
     r_np.at(15)
     r_nb.at(15)
-    f_np = r_np.fork({"heat": 1, "valve": 180.0, "outdoor": 40.0})
-    f_nb = r_nb.fork({"heat": 1, "valve": 180.0, "outdoor": 40.0})
+    f_np = r_np.fork({"kappa": 1, "iota": 180.0, "omega": 40.0})
+    f_nb = r_nb.fork({"kappa": 1, "iota": 180.0, "omega": 40.0})
     for tq in (0.0, 10.0, 15.0, 22.5, 45.0):
-        assert f_np.at(tq)["room"] == pytest.approx(f_nb.at(tq)["room"], rel=1e-6, abs=1e-9)
-        assert f_np.epistemic_uncertainty(tq)["room"] == pytest.approx(
-            f_nb.epistemic_uncertainty(tq)["room"], rel=1e-6, abs=1e-9
+        assert f_np.at(tq)["theta"] == pytest.approx(f_nb.at(tq)["theta"], rel=1e-6, abs=1e-9)
+        assert f_np.epistemic_uncertainty(tq)["theta"] == pytest.approx(
+            f_nb.epistemic_uncertainty(tq)["theta"], rel=1e-6, abs=1e-9
         )
-        assert f_np.uncertainty(tq)["room"] == pytest.approx(
-            f_nb.uncertainty(tq)["room"], rel=1e-6, abs=1e-9
+        assert f_np.uncertainty(tq)["theta"] == pytest.approx(
+            f_nb.uncertainty(tq)["theta"], rel=1e-6, abs=1e-9
         )
 
     # 3. rollout_batch parity (with phase_steps)
     d = len(m_np.base.binary)
-    jh = m_np.registry["heat"]
-    jv = m_np.registry["valve"]
-    jo = m_np.registry["outdoor"]
+    jh = m_np.registry["kappa"]
+    jv = m_np.registry["iota"]
+    jo = m_np.registry["omega"]
     hmask = np.zeros((2, d), dtype=bool)
     hmask[:, [jh, jv, jo]] = True
     htraj = np.full((2, 2, d), np.nan, dtype=np.float64)
@@ -731,8 +732,8 @@ def test_wave_a_numpy_numba_parity() -> None:
     np.testing.assert_allclose(ep_np, ep_nb, rtol=1e-6, atol=1e-9, equal_nan=True)
 
     # 4. linearize parity
-    l_np = m_np.linearize({"heat": 1, "valve": 80.0})
-    l_nb = m_nb.linearize({"heat": 1, "valve": 80.0})
+    l_np = m_np.linearize({"kappa": 1, "iota": 80.0})
+    l_nb = m_nb.linearize({"kappa": 1, "iota": 80.0})
     np.testing.assert_allclose(l_np.A, l_nb.A, rtol=1e-6, atol=1e-9)
     np.testing.assert_allclose(l_np.B, l_nb.B, rtol=1e-6, atol=1e-9)
     np.testing.assert_allclose(l_np.c, l_nb.c, rtol=1e-6, atol=1e-9)
@@ -742,18 +743,18 @@ def test_disturbance_gradual_onset_no_frog_boiling() -> None:
     """A moderate 3.5-4 sigma sustained drift must NOT boil dist_scale during onset
     and must cleanly trigger active detection (p >= 0.5) and recover afterward."""
     m = CoupledForecaster(capacity=6, backend="numpy")
-    m.register("room", "real", role="state")
-    m.register("outdoor", "real", role="exogenous")
+    m.register("theta", "real", role="state")
+    m.register("omega", "real", role="exogenous")
 
     rng = np.random.default_rng(2027)
-    room = 20.0
+    theta = 20.0
     # Warm up on realistic noisy observations so dist_scale calibrates naturally
     for t in range(420):
-        outdoor = 20.0 + 4.0 * math.sin(2.0 * math.pi * t / 180.0)
-        room += 0.02 * (outdoor - room) + float(rng.normal(0.0, 0.025))
-        m.observe(t, {"room": round(room, 4), "outdoor": round(outdoor, 4)})
+        omega = 20.0 + 4.0 * math.sin(2.0 * math.pi * t / 180.0)
+        theta += 0.02 * (omega - theta) + float(rng.normal(0.0, 0.025))
+        m.observe(t, {"theta": round(theta, 4), "omega": round(omega, 4)})
 
-    d_pre = m.disturbances()["room"]
+    d_pre = m.disturbances()["theta"]
     assert d_pre is not None and not d_pre.active
     base_scale = d_pre.innovation_scale
     assert base_scale > 0.01
@@ -764,10 +765,10 @@ def test_disturbance_gradual_onset_no_frog_boiling() -> None:
     peak_p = 0.0
     t = 420
     for k in range(20):
-        outdoor = 20.0 + 4.0 * math.sin(2.0 * math.pi * t / 180.0)
-        room += 0.02 * (outdoor - room) + drift + float(rng.normal(0.0, 0.005))
-        m.observe(t, {"room": round(room, 4), "outdoor": round(outdoor, 4)})
-        est = m.disturbances()["room"]
+        omega = 20.0 + 4.0 * math.sin(2.0 * math.pi * t / 180.0)
+        theta += 0.02 * (omega - theta) + drift + float(rng.normal(0.0, 0.005))
+        m.observe(t, {"theta": round(theta, 4), "omega": round(omega, 4)})
+        est = m.disturbances()["theta"]
         assert est is not None
         if est.probability > peak_p:
             peak_p = est.probability
@@ -775,7 +776,7 @@ def test_disturbance_gradual_onset_no_frog_boiling() -> None:
             detected_in = k + 1
         t += 1
 
-    d_mid = m.disturbances()["room"]
+    d_mid = m.disturbances()["theta"]
     assert d_mid is not None
     assert detected_in is not None and detected_in <= 10
     assert peak_p >= 0.85
@@ -784,11 +785,11 @@ def test_disturbance_gradual_onset_no_frog_boiling() -> None:
 
     # Clean recovery once drift ceases
     for _ in range(25):
-        outdoor = 20.0 + 4.0 * math.sin(2.0 * math.pi * t / 180.0)
-        room += 0.02 * (outdoor - room) + float(rng.normal(0.0, 0.01))
-        m.observe(t, {"room": round(room, 4), "outdoor": round(outdoor, 4)})
+        omega = 20.0 + 4.0 * math.sin(2.0 * math.pi * t / 180.0)
+        theta += 0.02 * (omega - theta) + float(rng.normal(0.0, 0.01))
+        m.observe(t, {"theta": round(theta, 4), "omega": round(omega, 4)})
         t += 1
-    d_rec = m.disturbances()["room"]
+    d_rec = m.disturbances()["theta"]
     assert d_rec is not None and not d_rec.active and d_rec.probability < 0.25
 
 
@@ -993,7 +994,7 @@ def test_disturbance_steady_collinear_novel_control_jump_no_false_alarm(backend:
         ambient = 45.0 + 8.0 * math.sin(2.0 * math.pi * t_dn / 180.0)
         noise = rng_dn.normal(0.0, 0.004, size=n_states)
         states_dn = states_dn + 0.10 + 0.006 * (ambient - states_dn) + noise
-        states_dn[0] -= 0.12  # turning c0 off removes +0.12 heating effect
+        states_dn[0] -= 0.12  # turning c0 off removes +0.12 kappa_on effect
         obs_dn: dict[str, float] = {
             f"s{i}": round(float(states_dn[i]), 4) for i in range(n_states)
         }
@@ -1040,11 +1041,11 @@ def test_disturbance_27ch_cycling_controls_post_cycle_onset_freeze_and_recovery(
     m = CoupledForecaster(capacity=32, backend=backend)
     for i in range(n_states):
         m.register(f"s{i}", "real", role="state")
-    m.register("outdoor", "real", role="exogenous")
-    m.register("solar", "real", role="exogenous")
-    for name in ("h1", "h2", "blower", *(f"d{i}" for i in range(n_states))):
+    m.register("omega", "real", role="exogenous")
+    m.register("drive", "real", role="exogenous")
+    for name in ("h1", "h2", "chi", *(f"d{i}" for i in range(n_states))):
         m.register(name, "binary", role="control")
-    for name in ("duct_open", *(f"af{i}" for i in range(n_states)), "valve"):
+    for name in ("duct_open", *(f"af{i}" for i in range(n_states)), "iota"):
         m.register(name, "real", role="control")
     for i in range(n_states):
         m.register(f"t{i}", "real", role="sink")
@@ -1058,41 +1059,41 @@ def test_disturbance_27ch_cycling_controls_post_cycle_onset_freeze_and_recovery(
         *,
         h1: int,
         h2: int,
-        blower: int,
+        chi: int,
         open_mask: tuple[int, ...],
         drift0: float = 0.0,
     ) -> dict[str, float]:
         nonlocal states
-        outdoor = 35.0 + 4.0 * math.sin(2.0 * math.pi * t / 240.0)
-        solar = max(0.0, math.sin(2.0 * math.pi * t / 360.0))
+        omega = 35.0 + 4.0 * math.sin(2.0 * math.pi * t / 240.0)
+        drive = max(0.0, math.sin(2.0 * math.pi * t / 360.0))
         n_open = sum(open_mask)
-        duct_open = (n_open / n_states) if blower else 0.0
-        valve = 65.0 * h1 + 35.0 * h2
+        duct_open = (n_open / n_states) if chi else 0.0
+        iota = 65.0 * h1 + 35.0 * h2
         noise = rng.normal(0.0, 0.008, size=n_states)
         next_s = states.copy()
         for i in range(n_states):
-            af_i = (open_mask[i] / n_open) if (blower and n_open > 0) else 0.0
-            q_hvac = (0.14 * h1 + 0.06 * h2) * af_i
+            af_i = (open_mask[i] / n_open) if (chi and n_open > 0) else 0.0
+            q_plant = (0.14 * h1 + 0.06 * h2) * af_i
             next_s[i] = (
                 states[i]
-                + 0.004 * (outdoor - states[i])
-                + 0.005 * solar
-                + q_hvac
+                + 0.004 * (omega - states[i])
+                + 0.005 * drive
+                + q_plant
                 + (drift0 if i == 0 else 0.0)
                 + float(noise[i])
             )
         states = next_s
         obs: dict[str, float] = {f"s{i}": round(float(states[i]), 4) for i in range(n_states)}
-        obs["outdoor"] = round(outdoor, 4)
-        obs["solar"] = round(solar, 4)
+        obs["omega"] = round(omega, 4)
+        obs["drive"] = round(drive, 4)
         obs["h1"] = float(h1)
         obs["h2"] = float(h2)
-        obs["blower"] = float(blower)
+        obs["chi"] = float(chi)
         obs["duct_open"] = duct_open
-        obs["valve"] = valve
+        obs["iota"] = iota
         for i in range(n_states):
             obs[f"d{i}"] = float(open_mask[i])
-            obs[f"af{i}"] = (open_mask[i] / n_open) if (blower and n_open > 0) else 0.0
+            obs[f"af{i}"] = (open_mask[i] / n_open) if (chi and n_open > 0) else 0.0
             obs[f"t{i}"] = 66.0
         return obs
 
@@ -1109,11 +1110,11 @@ def test_disturbance_27ch_cycling_controls_post_cycle_onset_freeze_and_recovery(
             open_mask = tuple(1 if ((i + cyc) % 2 == 0 or i == 0) else 0 for i in range(n_states))
         else:
             open_mask = (1, 1, 1, 1, 1)
-        m.observe(t, _step(t, h1=on, h2=h2_on, blower=on, open_mask=open_mask))
+        m.observe(t, _step(t, h1=on, h2=h2_on, chi=on, open_mask=open_mask))
         t += 1
 
     # Transition OFF at tick 610 (cycle just ended -> residual blag/dz active for next 10-12 ticks)
-    m.observe(t, _step(t, h1=0, h2=0, blower=0, open_mask=(1, 1, 1, 1, 1)))
+    m.observe(t, _step(t, h1=0, h2=0, chi=0, open_mask=(1, 1, 1, 1, 1)))
     t += 1
 
     d_pre = m.disturbances()
@@ -1128,7 +1129,7 @@ def test_disturbance_27ch_cycling_controls_post_cycle_onset_freeze_and_recovery(
     detected_in: int | None = None
     frozen_rw: np.ndarray | None = None
     for k in range(30):
-        m.observe(t, _step(t, h1=0, h2=0, blower=0, open_mask=(1, 1, 1, 1, 1), drift0=drift))
+        m.observe(t, _step(t, h1=0, h2=0, chi=0, open_mask=(1, 1, 1, 1, 1), drift0=drift))
         t += 1
         est0 = m.disturbances()["s0"]
         assert est0 is not None
@@ -1157,7 +1158,7 @@ def test_disturbance_27ch_cycling_controls_post_cycle_onset_freeze_and_recovery(
 
     # 3. Disturbance ends -> clears cleanly back to active=False
     for _ in range(30):
-        m.observe(t, _step(t, h1=0, h2=0, blower=0, open_mask=(1, 1, 1, 1, 1), drift0=0.0))
+        m.observe(t, _step(t, h1=0, h2=0, chi=0, open_mask=(1, 1, 1, 1, 1), drift0=0.0))
         t += 1
 
     est0_rec = m.disturbances()["s0"]
@@ -1167,42 +1168,42 @@ def test_disturbance_27ch_cycling_controls_post_cycle_onset_freeze_and_recovery(
 
 
 # ---------------------------------------------------------------------------
-# Wave 2: signed CUSUM, dither rejection, rate tolerance, post-gap re-anchoring,
+# signed CUSUM, dither rejection, rate tolerance, post-gap re-anchoring,
 # and prior-gain-scaled epistemic uncertainty on rare / unvisited controls.
 # ---------------------------------------------------------------------------
 
 
-def _wave2_plant(
+def _cusum_plant(
     backend: str, *, seed: int = 31, lsb: float | None = None, minutes: int = 720
 ) -> tuple[CoupledForecaster, Callable[[int], dict[str, float]]]:
     """Slow state coupled to a fast control-actuated state that swings ~50 units per cycle."""
     m = CoupledForecaster(capacity=8, backend=backend)
-    m.register("room", "real", role="state")
-    m.register("supply", "real", role="state")
-    m.register("outdoor", "real", role="exogenous")
-    m.register("heat", "binary", role="control")
+    m.register("theta", "real", role="state")
+    m.register("beta", "real", role="state")
+    m.register("omega", "real", role="exogenous")
+    m.register("kappa", "binary", role="control")
     rng = np.random.default_rng(seed)
-    st = {"room": 68.0, "supply": 66.0}
+    st = {"theta": 68.0, "beta": 66.0}
 
     def quant(x: float) -> float:
         return round(x / lsb) * lsb if lsb else round(x, 3)
 
     def step(t: int) -> dict[str, float]:
-        outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 360.0)
-        heat = 1 if (t // 15) % 3 == 0 else 0
-        st["supply"] += (st["room"] - 2.0 + 50.0 * heat - st["supply"]) / 4.0 + float(
+        omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 360.0)
+        kappa = 1 if (t // 15) % 3 == 0 else 0
+        st["beta"] += (st["theta"] - 2.0 + 50.0 * kappa - st["beta"]) / 4.0 + float(
             rng.normal(0.0, 0.05)
         )
-        st["room"] += (
-            0.004 * (st["supply"] - st["room"])
-            + 0.004 * (outdoor - st["room"])
+        st["theta"] += (
+            0.004 * (st["beta"] - st["theta"])
+            + 0.004 * (omega - st["theta"])
             + float(rng.normal(0.0, 0.003))
         )
         return {
-            "room": quant(st["room"]),
-            "supply": round(st["supply"], 2),
-            "outdoor": round(outdoor, 2),
-            "heat": float(heat),
+            "theta": quant(st["theta"]),
+            "beta": round(st["beta"], 2),
+            "omega": round(omega, 2),
+            "kappa": float(kappa),
         }
 
     for t in range(minutes):
@@ -1211,17 +1212,17 @@ def _wave2_plant(
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba"])
-def test_wave2_fast_cycling_channel_rate_tolerance(backend: str) -> None:
+def test_fast_cycling_channel_rate_tolerance(backend: str) -> None:
     """A fast actuated channel whose rate swings with every control cycle must not look
-    disturbed: the predicted-rate-relative tolerance keeps its posterior low (Wave 1
+    disturbed: the predicted-rate-relative tolerance keeps its posterior low (previously
     peaked near 0.3 here)."""
     if backend == "numba" and not HAS_NUMBA:
         pytest.skip("numba not installed")
-    m, step = _wave2_plant(backend, seed=2)
+    m, step = _cusum_plant(backend, seed=2)
     peak = 0.0
     for t in range(720, 720 + 1440):
         m.observe(t, step(t))
-        est = m.disturbances()["supply"]
+        est = m.disturbances()["beta"]
         assert est is not None
         assert not est.active
         peak = max(peak, est.probability)
@@ -1229,14 +1230,14 @@ def test_wave2_fast_cycling_channel_rate_tolerance(backend: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba"])
-def test_wave2_quantization_dither_zero_false_alarm(backend: str) -> None:
+def test_quantization_dither_zero_false_alarm(backend: str) -> None:
     """A quiet state straddling a quantization boundary flips by exactly one LSB and back.
     Revisiting a recently held level is resolution dither, not a disturbance: 0% false
-    alarms (Wave 1 raised 26 active ticks with p -> 0.99 on this stream)."""
+    alarms (the earlier filter raised 26 active ticks with p -> 0.99 on this stream)."""
     if backend == "numba" and not HAS_NUMBA:
         pytest.skip("numba not installed")
     lsb = 0.18
-    m, step = _wave2_plant(backend, lsb=lsb)
+    m, step = _cusum_plant(backend, lsb=lsb)
     rng = np.random.default_rng(7)
     level = round(70.0 / lsb) * lsb + lsb / 2.0 + 0.02
     flips = 0
@@ -1247,9 +1248,9 @@ def test_wave2_quantization_dither_zero_false_alarm(backend: str) -> None:
         q = round((level + float(rng.normal(0.0, 0.012))) / lsb) * lsb
         flips += int(prev is not None and q != prev)
         prev = q
-        obs["room"] = q
+        obs["theta"] = q
         m.observe(t, obs)
-        est = m.disturbances()["room"]
+        est = m.disturbances()["theta"]
         assert est is not None
         assert not est.active
         peak = max(peak, est.probability)
@@ -1258,15 +1259,15 @@ def test_wave2_quantization_dither_zero_false_alarm(backend: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba"])
-def test_wave2_post_gap_ring_reanchor_and_no_false_alarm(backend: str) -> None:
+def test_post_gap_ring_reanchor_and_no_false_alarm(backend: str) -> None:
     """After a 720-tick silence the stale extrapolated ring entries are re-anchored to the
     returning observation (no fake 10-tick velocity) and the flat channel stays calm."""
     if backend == "numba" and not HAS_NUMBA:
         pytest.skip("numba not installed")
-    m, step = _wave2_plant(backend, lsb=0.5)
+    m, step = _cusum_plant(backend, lsb=0.5)
     fus = m.fusion
     assert fus is not None
-    j = m.registry["room"]
+    j = m.registry["theta"]
     last_seen = int(fus.last_time[j])
     t = 720
     for _ in range(720):
@@ -1282,16 +1283,16 @@ def test_wave2_post_gap_ring_reanchor_and_no_false_alarm(backend: str) -> None:
     ]
     assert stale  # the gap really left extrapolated slots behind
     for sl in stale:
-        assert fus.ring[sl, j] == obs["room"]
+        assert fus.ring[sl, j] == obs["theta"]
     assert fus.dist_cusum_pos[j] == 0.0 and fus.dist_cusum_neg[j] == 0.0
     for _ in range(60):
         t += 1
         m.observe(t, step(t))
-        est = m.disturbances()["room"]
+        est = m.disturbances()["theta"]
         assert est is not None and not est.active
 
 
-def _wave2_epistemic_rollout(
+def _epistemic_rollout_plant(
     fire_prob: float, backend: str
 ) -> dict[str, tuple[float, float]]:
     """Two binary controls: ``u1`` cycles every period, ``u2`` joins on a fraction of cycles.
@@ -1352,15 +1353,15 @@ def _wave2_epistemic_rollout(
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba"])
-def test_wave2_epistemic_calibrated_on_unvisited_and_rare_controls(backend: str) -> None:
+def test_epistemic_calibrated_on_unvisited_and_rare_controls(backend: str) -> None:
     """Unvisited (0%) and rare (~12% of cycles) control combinations get epistemic std within
-    0.5x-2.5x of the real 30-tick error (Wave 1: 21x / 10x under-estimated), the routinely
+    0.5x-2.5x of the real 30-tick error (previously: 21x / 10x under-estimated), the routinely
     visited hold stays tight, and a frequently visited combination adds no inflation."""
     if backend == "numba" and not HAS_NUMBA:
         pytest.skip("numba not installed")
-    never = _wave2_epistemic_rollout(0.0, backend)
-    rare = _wave2_epistemic_rollout(0.12, backend)
-    often = _wave2_epistemic_rollout(1.0, backend)
+    never = _epistemic_rollout_plant(0.0, backend)
+    rare = _epistemic_rollout_plant(0.12, backend)
+    often = _epistemic_rollout_plant(1.0, backend)
     for res in (never, rare):
         err, epi = res["u1+u2"]
         assert 0.5 * err <= epi <= 2.5 * err
@@ -1373,10 +1374,10 @@ def test_wave2_epistemic_calibrated_on_unvisited_and_rare_controls(backend: str)
 
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
-def test_wave2_numpy_numba_cusum_state_bit_identical() -> None:
+def test_numpy_numba_cusum_state_bit_identical() -> None:
     """Signed CUSUM statistics and their reference are bit-identical across backends."""
-    m_np, step_np = _wave2_plant("numpy", lsb=0.18, minutes=900)
-    m_nb, step_nb = _wave2_plant("numba", lsb=0.18, minutes=900)
+    m_np, step_np = _cusum_plant("numpy", lsb=0.18, minutes=900)
+    m_nb, step_nb = _cusum_plant("numba", lsb=0.18, minutes=900)
     a, b = m_np.fusion, m_nb.fusion
     assert a is not None and b is not None
     for name in ("dist_cusum_pos", "dist_cusum_neg", "dist_bias", "dist_prob", "dist_scale"):
@@ -1386,10 +1387,10 @@ def test_wave2_numpy_numba_cusum_state_bit_identical() -> None:
     del step_np, step_nb
 
 
-def test_wave2_pre_cusum_checkpoint_loads_with_zero_defaults(tmp_path: Path) -> None:
+def test_pre_cusum_checkpoint_loads_with_zero_defaults(tmp_path: Path) -> None:
     """Checkpoints written before the signed CUSUM fields existed load with zeroed
     statistics and keep forecasting identically."""
-    m, step = _wave2_plant("numpy", lsb=0.18, minutes=600)
+    m, step = _cusum_plant("numpy", lsb=0.18, minutes=600)
     full = tmp_path / "full.npz"
     m.save(full)
     with np.load(full, allow_pickle=False) as z:

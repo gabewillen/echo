@@ -256,15 +256,15 @@ def test_coupled_multiscale_ewma_retire_checkpoint_and_parity(tmp_path: Path) ->
 def test_error_residuals_uncertainty_silent_and_open_window_anomaly() -> None:
     """model.error(delta_t) returns signed residuals, rolling normal MAE, and
     self-calibrated z-scores purely from tracked state, handles silent sensors
-    honestly, and flags abnormal cooling (open-window style) cleanly."""
+    honestly, and flags an abnormal decay step cleanly."""
     m = CoupledForecaster(4)
-    m.register("room", "real")
-    m.register("outdoor", "real")
-    m.register("heat", "binary")
+    m.register("theta", "real")
+    m.register("omega", "real")
+    m.register("kappa", "binary")
 
     # Cold / empty state
-    assert m.error(20)["room"] is None
-    assert m.error(9999)["room"] is None
+    assert m.error(20)["theta"] is None
+    assert m.error(9999)["theta"] is None
     with pytest.raises(ValueError, match="unsupported horizon"):
         m.error(-1)
     with pytest.raises(ValueError, match="unsupported horizon"):
@@ -273,20 +273,20 @@ def test_error_residuals_uncertainty_silent_and_open_window_anomaly() -> None:
         m.error(20, "made_up")
 
     rng = np.random.default_rng(7)
-    room = 70.0
+    theta = 70.0
     for t in range(300):
-        outdoor = 35.0 + 3.0 * np.sin(2.0 * np.pi * t / 1440.0)
-        heat = 1 if room < 69.8 else (0 if room > 70.2 else int(t % 20 < 4))
-        room += (0.08 if heat else -0.02) + rng.normal(0.0, 0.01)
-        m.observe(t, {"room": round(room, 3), "outdoor": round(outdoor, 2), "heat": float(heat)})
+        omega = 35.0 + 3.0 * np.sin(2.0 * np.pi * t / 1440.0)
+        kappa = 1 if theta < 69.8 else (0 if theta > 70.2 else int(t % 20 < 4))
+        theta += (0.08 if kappa else -0.02) + rng.normal(0.0, 0.01)
+        m.observe(t, {"theta": round(theta, 3), "omega": round(omega, 2), "kappa": float(kappa)})
 
     # Purity check: error() does not mutate state
     before_last = m.base.state.last.copy()
     before_risk = m.extra.risk.copy()
-    e0 = m.error(0)["room"]
-    e15 = m.error(15)["room"]
-    e20 = m.error(20)["room"]
-    e20_base = m.error(20, arm="base")["room"]
+    e0 = m.error(0)["theta"]
+    e15 = m.error(15)["theta"]
+    e20 = m.error(20)["theta"]
+    e20_base = m.error(20, arm="base")["theta"]
     assert np.array_equal(before_last, m.base.state.last, equal_nan=True)
     assert np.array_equal(before_risk, m.extra.risk)
 
@@ -303,19 +303,19 @@ def test_error_residuals_uncertainty_silent_and_open_window_anomaly() -> None:
     assert e20.residual == pytest.approx(expected_res, abs=1e-12)
 
     # Silent sensor: residual & z_score become None, while uncertainty remains available
-    m.observe(300, {"outdoor": 35.0, "heat": 0.0})
-    e_sil_20 = m.error(20)["room"]
+    m.observe(300, {"omega": 35.0, "kappa": 0.0})
+    e_sil_20 = m.error(20)["theta"]
     assert e_sil_20 is not None
     assert e_sil_20.residual is None and e_sil_20.z_score is None and e_sil_20.uncertainty > 0.0
-    e_sil_0 = m.error(0)["room"]
+    e_sil_0 = m.error(0)["theta"]
     assert e_sil_0 is not None
     assert e_sil_0.residual is None and e_sil_0.z_score is None and e_sil_0.uncertainty > 0.0
 
-    # Open-window anomaly: sudden abnormal cooling (-0.25/min for 15 ticks)
+    # Step anomaly: sudden abnormal decay (-0.25/min for 15 ticks)
     for k in range(15):
-        room -= 0.25
-        m.observe(301 + k, {"room": round(room, 3), "outdoor": 35.0, "heat": 1.0})
-    e_win = m.error(20)["room"]
+        theta -= 0.25
+        m.observe(301 + k, {"theta": round(theta, 3), "omega": 35.0, "kappa": 1.0})
+    e_win = m.error(20)["theta"]
     assert e_win is not None and e_win.residual is not None and e_win.z_score is not None
     assert e_win.residual < -2.0
     assert e_win.z_score < -4.0
@@ -330,29 +330,30 @@ def test_error_residuals_uncertainty_silent_and_open_window_anomaly() -> None:
 
 
 def test_predict_from_real_mixed_and_trajectory_counterfactuals() -> None:
-    """predict_from() and time_to() accept real channels (e.g. outdoor temp,
-    UV index), mixed real+binary holds, and step-by-step future trajectories
+    """predict_from() and time_to() accept real channels (e.g. omega level,
+    drive input), mixed real+binary holds, and step-by-step future trajectories
     purely without mutating model state."""
     m = CoupledForecaster(6)
-    m.register("room", "real")
-    m.register("outdoor", "real")
-    m.register("uv", "real")
-    m.register("heat", "binary")
+    m.register("theta", "real")
+    m.register("omega", "real")
+    m.register("drv", "real")
+    m.register("kappa", "binary")
 
     rng = np.random.default_rng(19)
-    room = 70.0
+    theta = 70.0
     for t in range(600):
-        outdoor = 40.0 + 18.0 * np.sin(2.0 * np.pi * t / 360.0)
-        uv = max(0.0, 8.0 * np.sin(2.0 * np.pi * (t - 60) / 360.0))
-        heat = 1 if room < 69.0 else (0 if room > 71.0 else int((t // 15) % 2))
-        room += 0.09 * heat + 0.004 * (outdoor - room) + 0.015 * uv + float(rng.normal(0.0, 0.005))
+        omega = 40.0 + 18.0 * np.sin(2.0 * np.pi * t / 360.0)
+        drv = max(0.0, 8.0 * np.sin(2.0 * np.pi * (t - 60) / 360.0))
+        kappa = 1 if theta < 69.0 else (0 if theta > 71.0 else int((t // 15) % 2))
+        noise = float(rng.normal(0.0, 0.005))
+        theta += 0.09 * kappa + 0.004 * (omega - theta) + 0.015 * drv + noise
         m.observe(
             t,
             {
-                "room": round(room, 3),
-                "outdoor": round(outdoor, 2),
-                "uv": round(uv, 2),
-                "heat": float(heat),
+                "theta": round(theta, 3),
+                "omega": round(omega, 2),
+                "drv": round(drv, 2),
+                "kappa": float(kappa),
             },
         )
 
@@ -360,33 +361,33 @@ def test_predict_from_real_mixed_and_trajectory_counterfactuals() -> None:
     before_ring = m.fusion.ring.copy()
     before_rw = m.fusion.rate_weights.copy()
 
-    # 1. Real-only scalar hold: cold outdoor (15F) cools room below warm outdoor (75F)
-    cold = m.predict_from({"outdoor": 15.0})["room"]
-    warm = m.predict_from({"outdoor": 75.0})["room"]
-    assert cold is not None and warm is not None
-    assert dict(cold)[120] < dict(warm)[120] - 0.5
+    # 1. Real-only scalar hold: low omega (15) pulls theta below high omega (75)
+    low_o = m.predict_from({"omega": 15.0})["theta"]
+    high_o = m.predict_from({"omega": 75.0})["theta"]
+    assert low_o is not None and high_o is not None
+    assert dict(low_o)[120] < dict(high_o)[120] - 0.5
 
-    # 2. Real-only scalar hold on UV index: clouds (uv=0) cooler than bright sun (uv=8)
-    cloudy = m.predict_from({"uv": 0.0})["room"]
-    sunny = m.predict_from({"uv": 8.0})["room"]
-    assert cloudy is not None and sunny is not None
-    assert dict(cloudy)[120] < dict(sunny)[120] - 0.2
+    # 2. Real-only scalar hold on drive input: low drive (drv=0) lower than high drive (drv=8)
+    low_drive = m.predict_from({"drv": 0.0})["theta"]
+    high_drive = m.predict_from({"drv": 8.0})["theta"]
+    assert low_drive is not None and high_drive is not None
+    assert dict(low_drive)[120] < dict(high_drive)[120] - 0.2
 
     # 3. Held channel itself reflects the counterfactual value in its returned path
-    held_out = m.predict_from({"outdoor": 15.0})["outdoor"]
+    held_out = m.predict_from({"omega": 15.0})["omega"]
     assert held_out is not None and dict(held_out)[60] == pytest.approx(15.0)
 
-    # 4. Mixed real + binary + time-varying trajectory (cold front + heat off vs on)
-    cold_front = [45.0 - 0.1 * k for k in range(240)]
-    path_off = m.predict_from({"outdoor": cold_front, "uv": 0.0, "heat": 0})["room"]
-    path_on = m.predict_from({"outdoor": cold_front, "uv": 0.0, "heat": 1})["room"]
+    # 4. Mixed real + binary + time-varying trajectory (exogenous drop + kappa off vs on)
+    exo_drop = [45.0 - 0.1 * k for k in range(240)]
+    path_off = m.predict_from({"omega": exo_drop, "drv": 0.0, "kappa": 0})["theta"]
+    path_on = m.predict_from({"omega": exo_drop, "drv": 0.0, "kappa": 1})["theta"]
     assert path_off is not None and path_on is not None
     assert dict(path_off)[120] < dict(path_on)[120] - 0.5
 
     # 5. time_to() works seamlessly with real + mixed counterfactuals
     anchor = dict(path_off)[0]
-    eta_cool = m.time_to({"outdoor": 10.0, "uv": 0.0, "heat": 0}, "room", anchor - 1.0, "below")
-    assert math.isfinite(eta_cool) and eta_cool > 0.0
+    eta_rho = m.time_to({"omega": 10.0, "drv": 0.0, "kappa": 0}, "theta", anchor - 1.0, "below")
+    assert math.isfinite(eta_rho) and eta_rho > 0.0
 
     # 6. Purity: nothing inside fusion or base was mutated
     assert np.array_equal(before_xhat, m.fusion.xhat, equal_nan=True)
@@ -413,13 +414,13 @@ def test_coupled_forecaster_predict_from_is_pure_and_time_to() -> None:
     path = m.predict_from({"u": 0})["x"]
     assert path is not None and path[0] == (0, m.predict(0)["x"])
     assert [t for t, _ in path] == [0] + [int(v) for v in LAGS]
-    cool = m.predict_from({"u": 1})["x"]
-    assert cool is not None and path is not None and cool[3][1] < path[3][1]  # held-on cools here
+    rho = m.predict_from({"u": 1})["x"]
+    assert rho is not None and path is not None and rho[3][1] < path[3][1]  # held-on lowers it here
     anchor = point(m.predict(0), "x")
     assert m.time_to({}, "x", anchor + 5.0, "above") == math.inf
     assert m.time_to({"u": 1}, "x", anchor + 5.0, "above") == math.inf
     eta_warm = m.time_to({"u": 0}, "x", anchor + 5.0, "above")
-    assert math.isfinite(eta_warm) and eta_warm > 0.0  # held u=0 warms at +0.05/min
+    assert math.isfinite(eta_warm) and eta_warm > 0.0  # held u=0 raises at +0.05/min
     assert m.time_to({"u": 0}, "x", anchor, "below") == 0.0
     eta = m.time_to({"u": 1}, "x", anchor - 0.3, "below")
     assert math.isfinite(eta) and eta > 0.0
@@ -526,10 +527,10 @@ def test_compact_ram_and_checkpoints(tmp_path: Path) -> None:
     m = CoupledForecaster(32)
     assert m.extra.precision.shape == (6, n_context(32), n_context(32))
     assert m.state_bytes < 18 * 1024 * 1024  # ~15.9 MiB (was 82.7 MiB originally)
-    m.register("room", "real")
-    m.register("heat", "binary")
+    m.register("theta", "real")
+    m.register("kappa", "binary")
     for t in range(30):
-        m.observe(t, {"room": 70.0 + 0.02 * t, "heat": int(t % 2)})
+        m.observe(t, {"theta": 70.0 + 0.02 * t, "kappa": int(t % 2)})
     ck = tmp_path / "compact.npz"
     m.save(ck)
     with np.load(ck, allow_pickle=False) as z:
@@ -723,32 +724,33 @@ def test_coupled_autogrow_bit_identical_preservation_and_in_flight_maturation(
 
     def _make_warm() -> CoupledForecaster:
         mod = CoupledForecaster(capacity=4, backend=backend)
-        mod.register("room", "real", role="state")
-        mod.register("heat", "binary", role="control")
-        mod.register("outdoor", "real", role="exogenous")
+        mod.register("theta", "real", role="state")
+        mod.register("kappa", "binary", role="control")
+        mod.register("omega", "real", role="exogenous")
         mod.register("target", "real", role="sink")
         rng = np.random.default_rng(31)
-        room = 68.0
+        theta = 68.0
         for t in range(150):
-            outdoor = 38.0 + 8.0 * float(np.sin(2.0 * np.pi * t / 240.0))
+            omega = 38.0 + 8.0 * float(np.sin(2.0 * np.pi * t / 240.0))
             target = 70.0 if (t // 50) % 2 == 1 else 66.0
-            heat = 1 if room < target - 0.3 else (0 if room > target + 0.3 else int((t // 15) % 2))
-            room += 0.08 * heat + 0.003 * (outdoor - room) + float(rng.normal(0.0, 0.008))
+            dither = int((t // 15) % 2)
+            kappa = 1 if theta < target - 0.3 else (0 if theta > target + 0.3 else dither)
+            theta += 0.08 * kappa + 0.003 * (omega - theta) + float(rng.normal(0.0, 0.008))
             obs: dict[str, float | None] = {
-                "outdoor": round(outdoor, 3),
-                "heat": float(heat),
+                "omega": round(omega, 3),
+                "kappa": float(kappa),
                 "target": target,
             }
-            # Brief silence on room right before grow so fusion.phi_acc & dt_acc are non-zero!
+            # Brief silence on theta right before grow so fusion.phi_acc & dt_acc are non-zero!
             if t < 147:
-                obs["room"] = round(room, 3)
+                obs["theta"] = round(theta, 3)
             mod.observe(t, obs)
         return mod
 
     m = _make_warm()
     twin = _make_warm()
-    assert int(m.fusion.dt_acc[m.registry["room"]]) == 3
-    assert bool(np.any(m.fusion.phi_acc[m.registry["room"]] != 0.0))
+    assert int(m.fusion.dt_acc[m.registry["theta"]]) == 3
+    assert bool(np.any(m.fusion.phi_acc[m.registry["theta"]] != 0.0))
 
     horizons = (0, 10, 20, 40, 120, 240, 480)
     pred_before = {(dt, arm): m.predict(dt, arm) for dt in horizons for arm in ("base", "coupled")}
@@ -757,17 +759,17 @@ def test_coupled_autogrow_bit_identical_preservation_and_in_flight_maturation(
     }
     holds: tuple[dict[str, float], ...] = (
         {},
-        {"heat": 1.0},
-        {"heat": 0.0},
-        {"outdoor": 25.0},
-        {"heat": 0.0, "target": 72.0},
+        {"kappa": 1.0},
+        {"kappa": 0.0},
+        {"omega": 25.0},
+        {"kappa": 0.0, "target": 72.0},
     )
     pf_before = [m.predict_from(h) for h in holds]
 
     # Register 3 new channels -> forces 4 -> 8 auto-grow across base, extra, fusion!
-    m.register("bedroom", "real", role="state")
-    m.register("damper", "real", role="control")
-    m.register("solar", "real", role="exogenous")
+    m.register("epsilon", "real", role="state")
+    m.register("upsilon", "real", role="control")
+    m.register("drive", "real", role="exogenous")
 
     assert len(m.base.binary) == 8
     assert m.base.config["capacity"] == 8
@@ -786,12 +788,12 @@ def test_coupled_autogrow_bit_identical_preservation_and_in_flight_maturation(
         after = m.predict(dt, arm)
         for ch, val in snap.items():
             assert after[ch] == val
-        assert after["bedroom"] is None
+        assert after["epsilon"] is None
     for (dt, arm), snap in err_before.items():
         after_err = m.error(dt, arm)
         for ch, fe in snap.items():
             assert after_err[ch] == fe
-        assert after_err["bedroom"] is None
+        assert after_err["epsilon"] is None
     for hold, snap in zip(holds, pf_before, strict=True):
         after_pf = m.predict_from(hold)
         for ch, path in snap.items():
@@ -799,16 +801,16 @@ def test_coupled_autogrow_bit_identical_preservation_and_in_flight_maturation(
 
     # In-flight horizons + non-zero phi_acc mature bit-identically against ungrown twin
     rng_cont = np.random.default_rng(99)
-    room_val = point(m.predict(0), "room")
+    theta_val = point(m.predict(0), "theta")
     for t in range(150, 210):
-        outdoor = 38.0 + 8.0 * float(np.sin(2.0 * np.pi * t / 240.0))
+        omega = 38.0 + 8.0 * float(np.sin(2.0 * np.pi * t / 240.0))
         target = 70.0 if (t // 50) % 2 == 1 else 66.0
-        heat = 1 if room_val < target else 0
-        room_val += 0.08 * heat + 0.003 * (outdoor - room_val) + float(rng_cont.normal(0.0, 0.008))
+        kappa = 1 if theta_val < target else 0
+        theta_val += 0.08 * kappa + 0.003 * (omega - theta_val) + float(rng_cont.normal(0.0, 0.008))
         obs_c: dict[str, float | None] = {
-            "room": round(room_val, 3),
-            "outdoor": round(outdoor, 3),
-            "heat": float(heat),
+            "theta": round(theta_val, 3),
+            "omega": round(omega, 3),
+            "kappa": float(kappa),
             "target": target,
         }
         m.observe(t, obs_c)
@@ -818,12 +820,12 @@ def test_coupled_autogrow_bit_identical_preservation_and_in_flight_maturation(
         for dt in horizons:
             p_grown = m.predict(dt, arm)
             p_twin = twin.predict(dt, arm)
-            for ch in ("room", "heat", "outdoor", "target"):
+            for ch in ("theta", "kappa", "omega", "target"):
                 assert p_grown[ch] == p_twin[ch]
     for hold in holds:
         pf_grown = m.predict_from(hold)
         pf_twin = twin.predict_from(hold)
-        for ch in ("room", "heat", "outdoor", "target"):
+        for ch in ("theta", "kappa", "omega", "target"):
             assert pf_grown[ch] == pf_twin[ch]
 
 
@@ -832,39 +834,39 @@ def test_coupled_autogrow_scale_past_32_to_64_and_save_load(tmp_path: Path) -> N
     (55 channels total) stays finite, preserves roles, matures horizons cleanly,
     and round-trips bit-identically through save()/load()."""
     m = CoupledForecaster(capacity=4)
-    m.register("living_temp", "real", role="state")
-    m.register("outdoor_temp", "real", role="exogenous")
-    m.register("furnace_heat", "binary", role="control")
-    m.register("thermostat_target", "real", role="sink")
+    m.register("gamma_val", "real", role="state")
+    m.register("omega_val", "real", role="exogenous")
+    m.register("nu_kappa", "binary", role="control")
+    m.register("trigger_target", "real", role="sink")
 
     rng = np.random.default_rng(7)
-    living = 68.0
+    gamma = 68.0
     for t in range(60):
-        outdoor = 42.0 + 4.0 * float(np.sin(t / 40.0))
-        heat = 1 if living < 69.0 else 0
-        living += (0.06 if heat else -0.02) + float(rng.normal(0.0, 0.01))
+        omega = 42.0 + 4.0 * float(np.sin(t / 40.0))
+        kappa = 1 if gamma < 69.0 else 0
+        gamma += (0.06 if kappa else -0.02) + float(rng.normal(0.0, 0.01))
         m.observe(
             t,
             {
-                "living_temp": round(living, 3),
-                "outdoor_temp": round(outdoor, 2),
-                "furnace_heat": float(heat),
-                "thermostat_target": 70.0,
+                "gamma_val": round(gamma, 3),
+                "omega_val": round(omega, 2),
+                "nu_kappa": float(kappa),
+                "trigger_target": 70.0,
             },
         )
 
     # Register 51 additional channels (55 total) -> crosses 4->8->16->32->48->64
     expected_roles: dict[str, str] = {
-        "living_temp": "state",
-        "outdoor_temp": "exogenous",
-        "furnace_heat": "control",
-        "thermostat_target": "sink",
+        "gamma_val": "state",
+        "omega_val": "exogenous",
+        "nu_kappa": "control",
+        "trigger_target": "sink",
     }
     for i in range(51):
         if i % 4 == 0:
-            name, kind, role = f"room_{i}_temp", "real", "state"
+            name, kind, role = f"theta_{i}_val", "real", "state"
         elif i % 4 == 1:
-            name, kind, role = f"zone_{i}_damper", "binary", "control"
+            name, kind, role = f"zone_{i}_upsilon", "binary", "control"
         elif i % 4 == 2:
             name, kind, role = f"ext_{i}_sensor", "real", "exogenous"
         else:
@@ -885,20 +887,20 @@ def test_coupled_autogrow_scale_past_32_to_64_and_save_load(tmp_path: Path) -> N
         if t == 110:
             m.register("late_bthome_sensor", "real", role="state")
             expected_roles["late_bthome_sensor"] = "state"
-        outdoor = 42.0 + 4.0 * float(np.sin(t / 40.0))
-        heat = 1 if living < 69.0 else 0
-        living += (0.06 if heat else -0.02) + float(rng.normal(0.0, 0.01))
+        omega = 42.0 + 4.0 * float(np.sin(t / 40.0))
+        kappa = 1 if gamma < 69.0 else 0
+        gamma += (0.06 if kappa else -0.02) + float(rng.normal(0.0, 0.01))
         obs: dict[str, float | None] = {
-            "living_temp": round(living, 3),
-            "outdoor_temp": round(outdoor, 2),
-            "furnace_heat": float(heat),
-            "thermostat_target": 70.0,
+            "gamma_val": round(gamma, 3),
+            "omega_val": round(omega, 2),
+            "nu_kappa": float(kappa),
+            "trigger_target": 70.0,
         }
         for i in range(51):
             if i % 4 == 0:
-                obs[f"room_{i}_temp"] = round(67.0 + 0.05 * i + 0.3 * float(np.sin(t / 25.0)), 3)
+                obs[f"theta_{i}_val"] = round(67.0 + 0.05 * i + 0.3 * float(np.sin(t / 25.0)), 3)
             elif i % 4 == 1:
-                obs[f"zone_{i}_damper"] = float((t + i) % 2)
+                obs[f"zone_{i}_upsilon"] = float((t + i) % 2)
             elif i % 4 == 2:
                 obs[f"ext_{i}_sensor"] = round(40.0 + 0.1 * i + float(np.cos(t / 30.0)), 3)
             else:
@@ -916,8 +918,8 @@ def test_coupled_autogrow_scale_past_32_to_64_and_save_load(tmp_path: Path) -> N
         preds = m.predict(dt)
         for ch, val in preds.items():
             assert val is not None and np.isfinite(val), f"non-finite {ch} at dt={dt}"
-    assert int(m.extra.counts[0, m.registry["living_temp"]]) > 0
-    assert int(m.extra.counts[0, m.registry["room_0_temp"]]) > 0
+    assert int(m.extra.counts[0, m.registry["gamma_val"]]) > 0
+    assert int(m.extra.counts[0, m.registry["theta_0_val"]]) > 0
     assert int(m.extra.counts[0, m.registry["late_bthome_sensor"]]) > 0
 
     # Save / load round-trip after multi-step auto-grow
@@ -930,7 +932,7 @@ def test_coupled_autogrow_scale_past_32_to_64_and_save_load(tmp_path: Path) -> N
     for arm in ("base", "coupled"):
         for dt in (0, 10, 40, 240, 480):
             assert loaded.predict(dt, arm) == m.predict(dt, arm)
-    assert loaded.predict_from({"furnace_heat": 1}) == m.predict_from({"furnace_heat": 1})
+    assert loaded.predict_from({"nu_kappa": 1}) == m.predict_from({"nu_kappa": 1})
     assert loaded.predict_from({}) == m.predict_from({})
 
 
@@ -1056,7 +1058,7 @@ def test_coupled_max_capacity_atomic_and_roundtrip(tmp_path: Path) -> None:
 
 
 def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> None:
-    """Wave 1 Fix 1: fast-swinging intermittently actuated ROLE_STATE channels
+    """fast-swinging intermittently actuated ROLE_STATE channels
     must not be censored by admit() or rate_cap_n, remain non-frozen after long
     idle stretches, obey plan() hard_max bounds, preserve 1-tick spike rejection,
     keep uncoupled random walks shrunk, and match NumPy<->Numba."""
@@ -1068,7 +1070,7 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
         m.register("fast", "real", role="state")
         m.register("indep", "real", role="state")
         m.register("u_drive", "binary", role="control")
-        m.register("u_aux", "binary", role="control")
+        m.register("u_psi", "binary", role="control")
 
     rng = np.random.default_rng(2026)
     slow = 68.0
@@ -1077,9 +1079,9 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
     for t in range(1600):
         # Intermittent active bursts followed by a 500-tick idle stretch at the end
         if t < 1100 and (t % 90) < 18:
-            u_drive, u_aux = 1.0, 1.0
+            u_drive, u_psi = 1.0, 1.0
         else:
-            u_drive, u_aux = 0.0, 0.0
+            u_drive, u_psi = 0.0, 0.0
         fast += 0.35 * ((116.0 if u_drive > 0.5 else slow) - fast)
         slow += 0.015 * (fast - slow) + 0.003 * (65.0 - slow)
         indep += float(rng.normal(0.0, 0.12))
@@ -1088,7 +1090,7 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
             "fast": round(fast, 3),
             "indep": round(indep, 3),
             "u_drive": u_drive,
-            "u_aux": u_aux,
+            "u_psi": u_psi,
         }
         for m in models.values():
             m.observe(t, obs)
@@ -1108,15 +1110,15 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
 
     # Fast channel remained largely unclipped and stayed responsive after 500m idle
     assert int(m_np.extra.clipped[jf]) < 40
-    r_on_np = m_np.rollout({"u_drive": 1.0, "u_aux": 1.0}).at(20)["fast"]
-    r_off_np = m_np.rollout({"u_drive": 0.0, "u_aux": 0.0}).at(20)["fast"]
-    r_on_nb = m_nb.rollout({"u_drive": 1.0, "u_aux": 1.0}).at(20)["fast"]
+    r_on_np = m_np.rollout({"u_drive": 1.0, "u_psi": 1.0}).at(20)["fast"]
+    r_off_np = m_np.rollout({"u_drive": 0.0, "u_psi": 0.0}).at(20)["fast"]
+    r_on_nb = m_nb.rollout({"u_drive": 1.0, "u_psi": 1.0}).at(20)["fast"]
     assert r_on_np is not None and r_off_np is not None and r_on_nb is not None
     assert r_on_np == pytest.approx(r_on_nb, abs=1e-9)
     assert r_on_np - r_off_np > 25.0
 
     # Linearization B matrix for fast channel is strictly non-zero
-    lin = m_np.linearize(hold={"u_drive": 1.0, "u_aux": 1.0})
+    lin = m_np.linearize(hold={"u_drive": 1.0, "u_psi": 1.0})
     fi = lin.state_names.index("fast")
     ui = lin.control_names.index("u_drive")
     assert abs(float(lin.B[fi, ui])) > 0.1
@@ -1131,9 +1133,9 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
         },
         {
             "u_drive": ControlSpec(values=(0.0, 1.0), effort_cost=0.05),
-            "u_aux": ControlSpec(values=(0.0, 1.0)),
+            "u_psi": ControlSpec(values=(0.0, 1.0)),
         },
-        feasible_fn=lambda u: u["u_aux"] >= u["u_drive"],
+        feasible_fn=lambda u: u["u_psi"] >= u["u_drive"],
         horizon=25,
     )
     pred_max = max(float(pl.rollout.at(k)["fast"] or 0.0) for k in range(1, 26))
@@ -1142,8 +1144,8 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
     assert "state:fast:hard_max" in pl.binding_constraints
 
     # Uncoupled random walk stays tightly shrunk under counterfactual control changes
-    indep_on = m_np.rollout({"u_drive": 1.0, "u_aux": 1.0}).at(30)["indep"]
-    indep_off = m_np.rollout({"u_drive": 0.0, "u_aux": 0.0}).at(30)["indep"]
+    indep_on = m_np.rollout({"u_drive": 1.0, "u_psi": 1.0}).at(30)["indep"]
+    indep_off = m_np.rollout({"u_drive": 0.0, "u_psi": 0.0}).at(30)["indep"]
     assert indep_on is not None and indep_off is not None
     assert abs(indep_on - indep_off) < 0.25
     assert abs(indep_on - float(m_np.fusion.xhat[ji])) < 0.25
@@ -1156,7 +1158,7 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
         last_before = float(m_nb.base.state.last[jf])
         m_nb.observe(
             t_sp,
-            {"slow": slow, "fast": bad_val, "indep": indep, "u_drive": 1.0, "u_aux": 1.0},
+            {"slow": slow, "fast": bad_val, "indep": indep, "u_drive": 1.0, "u_psi": 1.0},
         )
         assert int(m_nb.extra.rejected_extreme[jf]) == rej_before + 1
         assert float(m_nb.base.state.last[jf]) == last_before
@@ -1164,14 +1166,14 @@ def test_fast_actuated_state_not_censored_and_obeys_hard_max_with_parity() -> No
         assert abs(cur_f - anchor_f) < 10.0
         m_nb.observe(
             t_sp + 1,
-            {"slow": slow, "fast": anchor_f, "indep": indep, "u_drive": 0.0, "u_aux": 0.0},
+            {"slow": slow, "fast": anchor_f, "indep": indep, "u_drive": 0.0, "u_psi": 0.0},
         )
     with pytest.raises(ValueError, match="invalid observation"):
         m_nb.observe(1606, {"fast": float("nan")})
 
 
 def test_moderate_1tick_spike_inside_range_clipped_during_active_ramp() -> None:
-    """Wave 1 review Fix 3: a moderate 1-tick sensor spike inside [low, high]
+    """a moderate 1-tick sensor spike inside [low, high]
     that jumps >1.35x the previous ramp step must be clipped during an active
     control ramp across both NumPy and Numba backends."""
     models = {bk: CoupledForecaster(capacity=8, backend=bk) for bk in ("numpy", "numba")}
@@ -1208,7 +1210,7 @@ def test_moderate_1tick_spike_inside_range_clipped_during_active_ramp() -> None:
 
 
 def test_duty_cycled_small_range_channel_rejects_75_100_glitch() -> None:
-    """Wave 1 review Fix 2: a duty-cycled [0.0, 0.85] channel with mad63=0.425
+    """a duty-cycled [0.0, 0.85] channel with mad63=0.425
     rejects 100% of 75..100 glitches (both corroborated and uncorroborated) and
     keeps base.high <= 0.85 across NumPy and Numba."""
     for corroborated in (False, True):
@@ -1242,7 +1244,7 @@ def test_duty_cycled_small_range_channel_rejects_75_100_glitch() -> None:
 
 
 def test_uncoupled_random_walks_stay_shrunk_across_seeds() -> None:
-    """Wave 1 review Fix 1: _compute_trust ctrl_trust stays 0.0 across 10 seeds of
+    """_compute_trust ctrl_trust stays 0.0 across 10 seeds of
     both quiet-stretch i.i.d. random walks and AR(1)-velocity random walks."""
     from echo.fusion import _compute_trust  # pyright: ignore[reportPrivateUsage]
 
@@ -1309,7 +1311,7 @@ def test_uncoupled_random_walks_stay_shrunk_across_seeds() -> None:
 
 
 def test_novel_control_after_idle_does_not_freeze_rls_on_fast_channel() -> None:
-    """Wave 1 review Fix 4: activating a novel control u2=1.0 after 300 idle ticks
+    """activating a novel control u2=1.0 after 300 idle ticks
     on a fast-actuated channel keeps dist_prob < 0.5 and learns u2 cleanly across
     NumPy and Numba."""
     models = {bk: CoupledForecaster(capacity=6, backend=bk) for bk in ("numpy", "numba")}
@@ -1354,7 +1356,7 @@ def test_novel_control_after_idle_does_not_freeze_rls_on_fast_channel() -> None:
 
 
 def test_admit_scale_invariant_absurd_cap_and_zero_baseline_ramp() -> None:
-    """Wave 1 Fix 2: small-unit channels reject multi-tick ~800x scale glitches
+    """small-unit channels reject multi-tick ~800x scale glitches
     cleanly without poisoning base.high, while zero-baseline ramps (0 -> 800)
     admit cleanly across both NumPy and Numba backends."""
     models = {bk: CoupledForecaster(capacity=4, backend=bk) for bk in ("numpy", "numba")}
@@ -1407,36 +1409,36 @@ def test_admit_scale_invariant_absurd_cap_and_zero_baseline_ramp() -> None:
 def test_multi_control_fast_channel_bootstrap_rollout_not_clipped(backend: str) -> None:
     """A fast state driven jointly by three always-coincident controls, started after an idle
     stretch, must roll out the combined response: the rate cap sums the per-control gains
-    instead of scaling only the largest share (Wave 1 reached 94% of truth here)."""
+    instead of scaling only the largest share (the previous version reached 94% of truth here)."""
     import echo._fast as acceleration
 
     if backend == "numba" and not acceleration.available():
         pytest.skip("numba backend unavailable")
     rng = np.random.default_rng(7)
     m = CoupledForecaster(capacity=8, backend=backend)
-    m.register("room", "real", role="state")
-    m.register("supply", "real", role="state")
-    m.register("heat", "binary", role="control")
-    m.register("fan", "binary", role="control")
-    m.register("aux", "binary", role="control")
-    room, sup = 68.0, 66.0
+    m.register("theta", "real", role="state")
+    m.register("beta", "real", role="state")
+    m.register("kappa", "binary", role="control")
+    m.register("mu", "binary", role="control")
+    m.register("psi", "binary", role="control")
+    theta, sup = 68.0, 66.0
     idle = 240
     for t in range(3000):
         on = t >= idle and ((t - idle) // 20) % 3 == 0
         sup += (66.0 + 50.0 * on - sup) / 4.0 + float(rng.normal(0.0, 0.05))
-        room += (sup - room) * 0.004 - (room - 60.0) * 0.002 + float(rng.normal(0.0, 0.01))
+        theta += (sup - theta) * 0.004 - (theta - 60.0) * 0.002 + float(rng.normal(0.0, 0.01))
         m.observe(
             t,
             {
-                "room": round(room, 2),
-                "supply": round(sup, 3),
-                "heat": float(on),
-                "fan": float(on),
-                "aux": float(on),
+                "theta": round(theta, 2),
+                "beta": round(sup, 3),
+                "kappa": float(on),
+                "mu": float(on),
+                "psi": float(on),
             },
         )
-    on20 = m.rollout({"heat": 1.0, "fan": 1.0, "aux": 1.0}).at(20.0)["supply"]
-    off20 = m.rollout({"heat": 0.0, "fan": 0.0, "aux": 0.0}).at(20.0)["supply"]
+    on20 = m.rollout({"kappa": 1.0, "mu": 1.0, "psi": 1.0}).at(20.0)["beta"]
+    off20 = m.rollout({"kappa": 0.0, "mu": 0.0, "psi": 0.0}).at(20.0)["beta"]
     assert on20 is not None and off20 is not None
     s_on = s_off = sup
     for _ in range(20):

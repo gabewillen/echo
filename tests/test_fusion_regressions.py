@@ -17,32 +17,32 @@ HAS_NUMBA = acceleration.available()
 
 
 def _train_gapped(backend: str, gap: int) -> CoupledForecaster:
-    """Train an HVAC-style system whose ``room`` channel has observation gaps of ``gap`` ticks."""
+    """Train a controlled system whose ``theta`` channel has observation gaps of ``gap`` ticks."""
     m = CoupledForecaster(capacity=8, backend=backend)
-    m.register("room", "real", role="state")
-    m.register("outdoor", "real", role="exogenous")
-    m.register("heat", "binary", role="control")
-    m.register("valve", "real", role="control")
+    m.register("theta", "real", role="state")
+    m.register("omega", "real", role="exogenous")
+    m.register("kappa", "binary", role="control")
+    m.register("iota", "real", role="control")
     m.register("target", "real", role="sink")
     rng = np.random.default_rng(31)
-    room = 68.0
+    theta = 68.0
     for t in range(900):
-        outdoor = 45 + 8 * math.sin(2 * math.pi * t / 180)
-        heat = int((t // 20) % 2)
-        valve = 60.0 if (t // 30) % 2 else 0.0
+        omega = 45 + 8 * math.sin(2 * math.pi * t / 180)
+        kappa = int((t // 20) % 2)
+        iota = 60.0 if (t // 30) % 2 else 0.0
         drift = -0.18 if 500 <= t < 540 else 0.0
-        room += 0.09 * heat + 0.0006 * valve + 0.006 * (outdoor - room) + drift
-        room += float(rng.normal(0, 0.003))
+        theta += 0.09 * kappa + 0.0006 * iota + 0.006 * (omega - theta) + drift
+        theta += float(rng.normal(0, 0.003))
         obs: dict[str, float | None] = {
-            "room": round(room, 3),
-            "outdoor": round(outdoor, 3),
-            "heat": float(heat),
-            "valve": valve,
+            "theta": round(theta, 3),
+            "omega": round(omega, 3),
+            "kappa": float(kappa),
+            "iota": iota,
             "target": 70.0,
         }
         if t % 17 < gap - 1:  # drop gap-1 consecutive samples -> dt == gap
-            obs["room"] = None
-        learn: dict[str, float] | bool = {"room": 0.5} if 300 <= t < 350 else True
+            obs["theta"] = None
+        learn: dict[str, float] | bool = {"theta": 0.5} if 300 <= t < 350 else True
         m.observe(t, obs, learn=learn)
     return m
 
@@ -64,7 +64,7 @@ def test_numba_numpy_state_bit_identical_with_observation_gaps(gap: int) -> None
 
 
 @pytest.fixture(scope="module")
-def hvac_numpy() -> CoupledForecaster:
+def plant_numpy() -> CoupledForecaster:
     return _train_gapped("numpy", 2)
 
 
@@ -92,9 +92,9 @@ def test_numba_rls_kernel_nan_learn_weight_is_noop() -> None:
     assert np.array_equal(w, w0) and np.array_equal(p, p0)
 
 
-def test_fusion_step_nan_learn_weight_matches_frozen(hvac_numpy: CoupledForecaster) -> None:
-    b = hvac_numpy.base
-    f = hvac_numpy.fusion
+def test_fusion_step_nan_learn_weight_matches_frozen(plant_numpy: CoupledForecaster) -> None:
+    b = plant_numpy.base
+    f = plant_numpy.fusion
     assert f is not None
     d = len(b.binary)
     safe = np.where(np.isfinite(f.last_obs), f.last_obs + 0.05, np.nan)
@@ -124,32 +124,32 @@ def test_fusion_step_nan_learn_weight_matches_frozen(hvac_numpy: CoupledForecast
 # ---- hold= ndarray, sample() non-finite ---------------------------------------
 
 
-def test_hold_accepts_1d_ndarray(hvac_numpy: CoupledForecaster) -> None:
+def test_hold_accepts_1d_ndarray(plant_numpy: CoupledForecaster) -> None:
     seq = [1.0, 0.0, 1.0]
-    r_list = hvac_numpy.rollout(hold={"heat": seq, "valve": [10.0, 20.0]})
-    r_arr = hvac_numpy.rollout(hold={"heat": np.array(seq), "valve": np.array([10, 20])})
+    r_list = plant_numpy.rollout(hold={"kappa": seq, "iota": [10.0, 20.0]})
+    r_arr = plant_numpy.rollout(hold={"kappa": np.array(seq), "iota": np.array([10, 20])})
     assert np.array_equal(_vec(r_list.at(12)), _vec(r_arr.at(12)), equal_nan=True)
     with pytest.raises(ValueError, match="1-D"):
-        hvac_numpy.rollout(hold={"valve": np.ones((2, 2))})
+        plant_numpy.rollout(hold={"iota": np.ones((2, 2))})
 
 
 def test_sample_maps_nonfinite_to_none() -> None:
     m = CoupledForecaster(capacity=4, backend="numpy")
-    m.register("room", "real", role="state")
-    m.register("valve", "real", role="control")
+    m.register("theta", "real", role="state")
+    m.register("iota", "real", role="control")
     for t in range(5):
-        m.observe(t, {"room": 20.0 + 0.1 * t})
-    r = m.rollout(hold={"valve": lambda k: 5.0})
-    assert r.at(0)["valve"] is None
+        m.observe(t, {"theta": 20.0 + 0.1 * t})
+    r = m.rollout(hold={"iota": lambda k: 5.0})
+    assert r.at(0)["iota"] is None
     out = r.sample([0, 0.5])
-    assert out["valve"] == [(0, None), (0.5, None)]
+    assert out["iota"] == [(0, None), (0.5, None)]
 
 
 # ---- lazy epistemic (numpy rollout) ------------------------------------------
 
 
 def test_numpy_rollout_skips_epistemic_until_requested(
-    hvac_numpy: CoupledForecaster, monkeypatch: pytest.MonkeyPatch
+    plant_numpy: CoupledForecaster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = 0
     real = fs._propagate_epi_numpy  # pyright: ignore[reportPrivateUsage]
@@ -160,11 +160,11 @@ def test_numpy_rollout_skips_epistemic_until_requested(
         real(*args)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(fs, "_propagate_epi_numpy", counting)
-    r = hvac_numpy.rollout(hold={"heat": 1.0})
+    r = plant_numpy.rollout(hold={"kappa": 1.0})
     r.at(50)
     r.sample([10, 60.5])
-    r.time_to("room", 1e6, "above", max_steps=120)
-    r.fork(hold={"heat": 0.0}).at(150)
+    r.time_to("theta", 1e6, "above", max_steps=120)
+    r.fork(hold={"kappa": 0.0}).at(150)
     assert calls == 0
     r.epistemic_uncertainty(10)
     assert calls > 0
@@ -175,8 +175,8 @@ def _eager(r: fs.Rollout) -> fs.Rollout:
     return r
 
 
-def test_lazy_epistemic_bit_identical_to_eager(hvac_numpy: CoupledForecaster) -> None:
-    m = hvac_numpy
+def test_lazy_epistemic_bit_identical_to_eager(plant_numpy: CoupledForecaster) -> None:
+    m = plant_numpy
 
     def scenario(eager: bool) -> list[np.ndarray]:
         def mk(hold: dict[str, fs.HoldValue]) -> fs.Rollout:
@@ -184,16 +184,16 @@ def test_lazy_epistemic_bit_identical_to_eager(hvac_numpy: CoupledForecaster) ->
             return _eager(r) if eager else r
 
         out: list[np.ndarray] = []
-        r = mk({"heat": 1.0, "valve": [10.0, 20.0, 30.0]})
+        r = mk({"kappa": 1.0, "iota": [10.0, 20.0, 30.0]})
         out.append(_vec(r.at(150)))
         out.append(_vec(r.epistemic_uncertainty(100)))
         out.append(_vec(r.uncertainty(250.5)))
         # fork chains, including zero-length forks with new holds
-        g = mk({"heat": 0.0})
+        g = mk({"kappa": 0.0})
         g.at(40)
-        p = g.fork(hold={"heat": 1.0})
+        p = g.fork(hold={"kappa": 1.0})
         c = p.fork()
-        c2 = c.fork(hold={"valve": 50.0})
+        c2 = c.fork(hold={"iota": 50.0})
         p.at(80)
         c2.at(90)
         out.append(_vec(c2.epistemic_uncertainty(120)))
@@ -201,20 +201,20 @@ def test_lazy_epistemic_bit_identical_to_eager(hvac_numpy: CoupledForecaster) ->
         out.append(_vec(p.epistemic_uncertainty(85)))
         out.append(_vec(g.epistemic_uncertainty(45)))
         # batch from a forked cursor at the fork point and after time_to
-        g2 = mk({"heat": 0.0})
+        g2 = mk({"kappa": 0.0})
         g2.at(30)
-        q = g2.fork(hold={"valve": 25.0})
+        q = g2.fork(hold={"iota": 25.0})
         traj = np.zeros((2, 25, len(m.base.binary)))
-        traj[1, :, m.base.registry["heat"]] = 1.0
+        traj[1, :, m.base.registry["kappa"]] = 1.0
         mask = np.zeros(len(m.base.binary), dtype=bool)
-        mask[m.base.registry["heat"]] = True
+        mask[m.base.registry["kappa"]] = True
         out.extend(q.batch(mask, traj))
-        g2.time_to("room", 1e6, "above", max_steps=200)
+        g2.time_to("theta", 1e6, "above", max_steps=200)
         out.extend(g2.batch(mask, traj))
         # callable child of a lazy parent
-        h = mk({"heat": 1.0})
+        h = mk({"kappa": 1.0})
         h.at(20)
-        hc = h.fork(hold={"heat": lambda k: float(k % 3 == 0)})
+        hc = h.fork(hold={"kappa": lambda k: float(k % 3 == 0)})
         out.append(_vec(hc.epistemic_uncertainty(60)))
         out.append(_vec(h.epistemic_uncertainty(40)))
         return out

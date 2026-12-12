@@ -235,17 +235,17 @@ def test_growth_schedule_field_accounting_and_ensemble_autogrow(tmp_path: Path) 
     assert capacities == [1, 2, 4, 8, 16, 32, 48, 64, 80, 96]
 
     m = EnsembleForecaster(capacity=4)
-    m.register("room", "real", role="state")
-    m.register("outdoor", "real", role="exogenous")
-    m.register("heat", "binary", role="control")
+    m.register("theta", "real", role="state")
+    m.register("omega", "real", role="exogenous")
+    m.register("kappa", "binary", role="control")
     m.register("target", "real", role="sink")
     for t in range(150):
         m.observe(
             t,
             {
-                "room": 68.0 + 0.03 * t + 0.5 * np.sin(t / 12.0),
-                "outdoor": 40.0 + 3.0 * np.cos(t / 20.0),
-                "heat": float((t // 15) % 2),
+                "theta": 68.0 + 0.03 * t + 0.5 * np.sin(t / 12.0),
+                "omega": 40.0 + 3.0 * np.cos(t / 20.0),
+                "kappa": float((t // 15) % 2),
                 "target": 70.0 if t >= 75 else 66.0,
             },
         )
@@ -272,8 +272,8 @@ def test_growth_schedule_field_accounting_and_ensemble_autogrow(tmp_path: Path) 
     }
 
     # Register 3 new channels -> forces 4 -> 8 auto-grow
-    m.register("late_room", "real", role="state")
-    m.register("late_valve", "real", role="control")
+    m.register("late_theta", "real", role="state")
+    m.register("late_iota", "real", role="control")
     m.register("late_win", "binary", role="exogenous")
     assert len(m.binary) == 8
     assert m.config["capacity"] == 8
@@ -282,7 +282,7 @@ def test_growth_schedule_field_accounting_and_ensemble_autogrow(tmp_path: Path) 
         after = m.predict(dt, arm)
         for ch, val in snap.items():
             assert after[ch] == val
-        assert after["late_room"] is None
+        assert after["late_theta"] is None
 
     # Save / load round-trip after grow
     ck = tmp_path / "grown_ens.npz"
@@ -297,19 +297,19 @@ def test_growth_schedule_field_accounting_and_ensemble_autogrow(tmp_path: Path) 
     # Both original and reloaded continue learning identically with late channels
     for t in range(150, 170):
         obs: dict[str, float | None] = {
-            "room": 72.5 + 0.02 * (t - 150),
-            "outdoor": 41.0,
-            "heat": float(t % 2),
+            "theta": 72.5 + 0.02 * (t - 150),
+            "omega": 41.0,
+            "kappa": float(t % 2),
             "target": 70.0,
-            "late_room": 65.0 + 0.1 * (t - 150),
-            "late_valve": 50.0,
+            "late_theta": 65.0 + 0.1 * (t - 150),
+            "late_iota": 50.0,
             "late_win": 0.0,
         }
         m.observe(t, obs)
         loaded.observe(t, obs)
     for dt in (0, 10, 40, 240):
         assert loaded.predict(dt) == m.predict(dt)
-        assert point(loaded.predict(dt), "late_room") is not None
+        assert point(loaded.predict(dt), "late_theta") is not None
 
 
 def test_max_capacity_caps_auto_grow_and_roundtrips(tmp_path: Path) -> None:

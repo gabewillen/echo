@@ -756,8 +756,8 @@ inline void step(
                     } else {
                         s.dist_drift[rj] = kDistDriftDecay * d_hat;
                     }
-                    // Anti-frog-boiling: freeze the noise scale while a disturbance is believed
-                    // or a CUSUM excursion builds toward alarm.
+                    // Freeze the noise scale while a disturbance is believed or a CUSUM excursion
+                    // builds toward alarm, so a slow ramp cannot inflate the scale and hide itself.
                     if (p_new < 0.5 && c_max < 0.5 * kDistCusumAlarm && lw_caller > 0.0) {
                         const double sc_in =
                             (abs_innov <= 6.0 * sigma0) ? abs_innov : (6.0 * sigma0);

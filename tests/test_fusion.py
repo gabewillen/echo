@@ -12,7 +12,7 @@ import pytest
 from echo import CoupledForecaster, FusionState
 
 
-def _trained_two_room_model(minutes: int = 360) -> CoupledForecaster:
+def _trained_two_theta_model(minutes: int = 360) -> CoupledForecaster:
     """Two coupled real channels + one binary actuator driving ``x`` upward when on."""
     m = CoupledForecaster(6)
     m.register("x", "real")
@@ -30,7 +30,7 @@ def _trained_two_room_model(minutes: int = 360) -> CoupledForecaster:
 
 
 def test_fusion_state_attached_and_live_predict_zero_exact() -> None:
-    m = _trained_two_room_model(120)
+    m = _trained_two_theta_model(120)
     assert isinstance(m.fusion, FusionState)
     prev_x = m.predict(0.0)["x"]
     prev_y = m.predict(0.0)["y"]
@@ -48,8 +48,8 @@ def test_fusion_state_attached_and_live_predict_zero_exact() -> None:
 def test_fusion_propagates_silent_channel_by_binary_actuator() -> None:
     """When ``x`` goes silent, ``predict(0)``, ``predict(40)``, and ``predict_from``
     propagate in the learned direction of the live binary actuator ``u``."""
-    base_hi = _trained_two_room_model(360)
-    base_lo = _trained_two_room_model(360)
+    base_hi = _trained_two_theta_model(360)
+    base_lo = _trained_two_theta_model(360)
     start_x = base_hi.predict(0.0)["x"]
     assert start_x is not None
 
@@ -123,8 +123,8 @@ def test_fusion_single_channel_outage_stays_bounded() -> None:
 def test_admit_age_aware_recovery_and_spike_rejection() -> None:
     """After a multi-hour outage, legitimate drift is admitted immediately (0-min lag),
     while an extreme post-outage spike is still rejected."""
-    m = _trained_two_room_model(300)
-    # 240-minute outage on x while u=1 heats the room
+    m = _trained_two_theta_model(300)
+    # 240-minute outage on x while u=1 kappas the theta
     for t in range(300, 540):
         m.observe(t, {"y": 66.5, "u": 1})
     # Extreme spike on return must be rejected
@@ -140,7 +140,7 @@ def test_admit_age_aware_recovery_and_spike_rejection() -> None:
 
 def test_fusion_retire_clears_target_and_predictor_columns() -> None:
     d = 6
-    m = _trained_two_room_model(200)
+    m = _trained_two_theta_model(200)
     jy = m.registry["y"]
     ju = m.registry["u"]
     m.retire("y")
@@ -155,7 +155,7 @@ def test_fusion_retire_clears_target_and_predictor_columns() -> None:
 
 
 def test_fusion_checkpoint_v4_roundtrip_and_v3_v2_migration(tmp_path: Path) -> None:
-    m = _trained_two_room_model(240)
+    m = _trained_two_theta_model(240)
     # Put x into an active outage before saving
     for t in range(240, 280):
         m.observe(t, {"y": 66.5, "u": 1})
@@ -214,7 +214,7 @@ def test_fusion_checkpoint_v4_roundtrip_and_v3_v2_migration(tmp_path: Path) -> N
 
 def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> None:
     """Earlier v3 checkpoints lacking optional adaptive fusion stat arrays load cleanly."""
-    m = _trained_two_room_model(240)
+    m = _trained_two_theta_model(240)
     for t in range(240, 260):
         m.observe(t, {"y": 66.5, "u": 1})
     p_full = tmp_path / "v4_full.npz"
@@ -276,7 +276,7 @@ def test_fusion_asymmetric_physical_floor_prevents_blowout() -> None:
     its observed physical floor during an extended idle-regime outage."""
     m = CoupledForecaster(6)
     m.register("floor_sig", "real")
-    m.register("aux", "real")
+    m.register("psi", "real")
     m.register("occ", "binary")
     rng = np.random.default_rng(7)
     val = 420.0
@@ -286,15 +286,15 @@ def test_fusion_asymmetric_physical_floor_prevents_blowout() -> None:
         target = 1250.0 if occ else 410.0
         val += 0.08 * (target - val) + rng.normal(0.0, 2.0)
         val = max(410.0, val)
-        aux = 20.0 + 0.004 * (val - 410.0) + rng.normal(0.0, 0.05)
-        m.observe(t, {"floor_sig": round(val, 2), "aux": round(aux, 3), "occ": occ})
+        psi = 20.0 + 0.004 * (val - 410.0) + rng.normal(0.0, 0.05)
+        m.observe(t, {"floor_sig": round(val, 2), "psi": round(psi, 3), "occ": occ})
 
     lo_obs = float(m.base.state.low[m.registry["floor_sig"]])
     sc_obs = float(m.base.state.scale[m.registry["floor_sig"]])
-    # Long idle outage: occ=0 and aux slightly cool -> naive symmetric clamp would dive to lo - 4*sc
+    # Long idle outage: occ=0 and psi slightly rho -> naive symmetric clamp would dive to lo - 4*sc
     min_pred = float("inf")
     for t in range(1800, 2400):
-        m.observe(t, {"aux": 19.6, "occ": 0})
+        m.observe(t, {"psi": 19.6, "occ": 0})
         p = m.predict(0.0)["floor_sig"]
         assert p is not None and np.isfinite(p)
         min_pred = min(min_pred, p)

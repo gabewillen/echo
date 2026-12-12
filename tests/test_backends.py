@@ -231,26 +231,26 @@ def test_coupled_real_predict_from_backend_parity() -> None:
     """Real, mixed, and trajectory predict_from() rollouts match across backends."""
     models = {bk: CoupledForecaster(6, backend=bk) for bk in ("numpy", "numba")}
     for m in models.values():
-        m.register("room", "real")
-        m.register("outdoor", "real")
-        m.register("heat", "binary")
+        m.register("theta", "real")
+        m.register("omega", "real")
+        m.register("kappa", "binary")
     rng = np.random.default_rng(31)
-    room = 70.0
+    theta = 70.0
     for t in range(260):
-        outdoor = 42.0 + 12.0 * np.sin(2.0 * np.pi * t / 180.0)
-        heat = int((t // 20) % 2)
-        room += 0.06 * heat + 0.004 * (outdoor - room) + float(rng.normal(0.0, 0.005))
-        obs = {"room": round(room, 3), "outdoor": round(outdoor, 2), "heat": float(heat)}
+        omega = 42.0 + 12.0 * np.sin(2.0 * np.pi * t / 180.0)
+        kappa = int((t // 20) % 2)
+        theta += 0.06 * kappa + 0.004 * (omega - theta) + float(rng.normal(0.0, 0.005))
+        obs = {"theta": round(theta, 3), "omega": round(omega, 2), "kappa": float(kappa)}
         for m in models.values():
             m.observe(t, obs)
 
     holds: list[dict[str, float | list[float]]] = [
-        {"outdoor": 20.0},
-        {"outdoor": [40.0 - 0.1 * k for k in range(120)], "heat": 0.0},
+        {"omega": 20.0},
+        {"omega": [40.0 - 0.1 * k for k in range(120)], "kappa": 0.0},
     ]
     for hold in holds:
-        p_np = models["numpy"].predict_from(hold)["room"]
-        p_nb = models["numba"].predict_from(hold)["room"]
+        p_np = models["numpy"].predict_from(hold)["theta"]
+        p_nb = models["numba"].predict_from(hold)["theta"]
         assert p_np is not None and p_nb is not None
         for (ta, va), (tb, vb) in zip(p_np, p_nb, strict=True):
             assert ta == tb

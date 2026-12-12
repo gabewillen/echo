@@ -45,8 +45,8 @@ uv run basedpyright src tests       # strict (0 errors)
 from echo import CoupledForecaster
 
 model = CoupledForecaster()
-model.register("zone_a", "real")
-model.register("damper_a", "binary")
+model.register("x_a", "real")
+model.register("u_a", "binary")
 
 for step, report in pluck_steps():  # consecutive integer steps (e.g. minutes, 10m, 15m, 1h)
     model.observe(step, report)
@@ -54,8 +54,8 @@ for step, report in pluck_steps():  # consecutive integer steps (e.g. minutes, 1
 model.predict(0)    # live reading or fused estimate when a channel is silent
 model.predict(120)  # {name: value | None} 120 steps ahead
 model.error(20)     # {name: ForecastError(residual, uncertainty, z_score) | None}
-path = model.predict_from({"damper_a": 1})["zone_a"]  # pure what-if path
-eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)  # steps or inf
+path = model.predict_from({"u_a": 1})["x_a"]  # pure what-if path
+eta = model.time_to({"u_a": 1}, "x_a", 40.0)  # steps or inf
 ```
 
 ## Benchmarks

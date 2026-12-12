@@ -22,13 +22,13 @@ Quickstart::
     from echo import CoupledForecaster
 
     model = CoupledForecaster()
-    model.register("zone_a", "real")
-    model.register("damper_a", "binary")
+    model.register("x_a", "real")
+    model.register("u_a", "binary")
     for minute, report in stream.pluck_minutes():
         model.observe(minute, report)      # learns, minute by minute
     soon = model.predict(120)              # {name: value | None}
-    path = model.predict_from({"damper_a": 1})["zone_a"]   # pure what-if
-    eta = model.time_to({"damper_a": 1}, "zone_a", 40.0)   # minutes or inf
+    path = model.predict_from({"u_a": 1})["x_a"]   # pure what-if
+    eta = model.time_to({"u_a": 1}, "x_a", 40.0)   # minutes or inf
 
 Failures are explicit: integer minutes must arrive consecutively, unknown
 names raise ``KeyError``, malformed values raise ``ValueError``, and cold

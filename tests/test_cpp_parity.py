@@ -752,9 +752,9 @@ def test_cpp_error_parity(c_api: ctypes.CDLL) -> None:
 
 def test_cpp_predict_from_and_time_to_parity(c_api: ctypes.CDLL) -> None:
     py = CoupledForecaster(6, backend="numpy")
-    py.register("room", "real")
-    py.register("outdoor", "real")
-    py.register("heat", "binary")
+    py.register("theta", "real")
+    py.register("omega", "real")
+    py.register("kappa", "binary")
 
     cpp = _CppCoupled(c_api, capacity=6)
     try:
@@ -762,16 +762,16 @@ def test_cpp_predict_from_and_time_to_parity(c_api: ctypes.CDLL) -> None:
         cpp.register(1, "real")
         cpp.register(2, "binary")
         rng = np.random.default_rng(31)
-        room = 70.0
+        theta = 70.0
         nan = float("nan")
         for t in range(260):
-            outdoor = 42.0 + 12.0 * math.sin(2.0 * math.pi * t / 180.0)
-            heat = int((t // 20) % 2)
-            room += 0.06 * heat + 0.004 * (outdoor - room) + float(rng.normal(0.0, 0.005))
+            omega = 42.0 + 12.0 * math.sin(2.0 * math.pi * t / 180.0)
+            kappa = int((t // 20) % 2)
+            theta += 0.06 * kappa + 0.004 * (omega - theta) + float(rng.normal(0.0, 0.005))
             py.observe(
-                t, {"room": round(room, 3), "outdoor": round(outdoor, 2), "heat": float(heat)}
+                t, {"theta": round(theta, 3), "omega": round(omega, 2), "kappa": float(kappa)}
             )
-            cpp.observe(t, [round(room, 3), round(outdoor, 2), float(heat), nan, nan, nan])
+            cpp.observe(t, [round(theta, 3), round(omega, 2), float(kappa), nan, nan, nan])
 
         traj = [40.0 - 0.1 * k for k in range(120)]
         cases: list[
@@ -779,12 +779,12 @@ def test_cpp_predict_from_and_time_to_parity(c_api: ctypes.CDLL) -> None:
         ] = [
             ({}, {}, False),
             ({}, {}, True),
-            ({"heat": 1.0}, {2: 1.0}, False),
-            ({"outdoor": 20.0}, {1: 20.0}, False),
-            ({"outdoor": traj, "heat": 0.0}, {1: traj, 2: 0.0}, False),
+            ({"kappa": 1.0}, {2: 1.0}, False),
+            ({"omega": 20.0}, {1: 20.0}, False),
+            ({"omega": traj, "kappa": 0.0}, {1: traj, 2: 0.0}, False),
         ]
         for py_hold, cpp_hold, resp in cases:
-            p_py = py.predict_from(py_hold, response=resp)["room"]
+            p_py = py.predict_from(py_hold, response=resp)["theta"]
             p_cpp = cpp.predict_from(cpp_hold, response=resp)[0]
             assert p_py is not None and p_cpp is not None
             for (ta, va), (tb, vb) in zip(p_py, p_cpp, strict=True):
@@ -792,14 +792,14 @@ def test_cpp_predict_from_and_time_to_parity(c_api: ctypes.CDLL) -> None:
                 assert vb == pytest.approx(va, rel=1e-6, abs=1e-9)
 
         # time_to crossing and inf
-        t_py = py.time_to({"heat": 1.0}, "room", room + 0.5, direction="above")
-        t_cpp = cpp.time_to({2: 1.0}, 0, room + 0.5, direction="above")
+        t_py = py.time_to({"kappa": 1.0}, "theta", theta + 0.5, direction="above")
+        t_cpp = cpp.time_to({2: 1.0}, 0, theta + 0.5, direction="above")
         if math.isinf(t_py):
             assert math.isinf(t_cpp)
         else:
             assert t_cpp == pytest.approx(t_py, rel=1e-6, abs=1e-9)
 
-        t_inf_py = py.time_to({"heat": 0.0}, "room", 999.0, direction="above")
+        t_inf_py = py.time_to({"kappa": 0.0}, "theta", 999.0, direction="above")
         t_inf_cpp = cpp.time_to({2: 0.0}, 0, 999.0, direction="above")
         assert math.isinf(t_inf_py) and math.isinf(t_inf_cpp)
     finally:
@@ -1014,9 +1014,9 @@ def test_cpp_anytime_rollout_cursor_parity(c_api: ctypes.CDLL) -> None:
     """Exact Python vs C++20 parity for lazy RolloutCursor: at(t) including fractional
     and t > 480, 1-tick time_to & steady-state inf, multi-age uncertainty(t), and stale check."""
     py = CoupledForecaster(6, backend="numpy")
-    py.register("room", "real")
-    py.register("outdoor", "real")
-    py.register("heat", "binary")
+    py.register("theta", "real")
+    py.register("omega", "real")
+    py.register("kappa", "binary")
 
     cpp = _CppCoupled(c_api, capacity=6)
     try:
@@ -1024,62 +1024,62 @@ def test_cpp_anytime_rollout_cursor_parity(c_api: ctypes.CDLL) -> None:
         cpp.register(1, "real")
         cpp.register(2, "binary")
         rng = np.random.default_rng(41)
-        room = 68.0
+        theta = 68.0
         nan = float("nan")
         for t in range(420):
-            outdoor = 42.0 + 12.0 * math.sin(2.0 * math.pi * t / 180.0)
-            heat = int((t // 20) % 2)
-            room += 0.07 * heat + 0.005 * (outdoor - room) + float(rng.normal(0.0, 0.004))
+            omega = 42.0 + 12.0 * math.sin(2.0 * math.pi * t / 180.0)
+            kappa = int((t // 20) % 2)
+            theta += 0.07 * kappa + 0.005 * (omega - theta) + float(rng.normal(0.0, 0.004))
             py.observe(
-                t, {"room": round(room, 3), "outdoor": round(outdoor, 2), "heat": float(heat)}
+                t, {"theta": round(theta, 3), "omega": round(omega, 2), "kappa": float(kappa)}
             )
-            cpp.observe(t, [round(room, 3), round(outdoor, 2), float(heat), nan, nan, nan])
+            cpp.observe(t, [round(theta, 3), round(omega, 2), float(kappa), nan, nan, nan])
 
         # 1. Lazy RolloutCursor: 0 steps up front, fractional t, t > 480, sequence hold
         seq = [35.0, 38.0, 42.0, 45.0]
-        r_py = py.rollout({"heat": 1.0, "outdoor": seq})
+        r_py = py.rollout({"kappa": 1.0, "omega": seq})
         r_cpp = cpp.rollout({2: 1.0, 1: seq})
         try:
             assert r_py.steps_simulated == 0 and r_cpp.steps_simulated == 0
             for t_q in (0.0, 1.0, 2.5, 12.4, 60.0, 480.0, 1000.0, 1500.5, 12.4):
                 p_py = r_py.at(t_q)
                 p_cpp = r_cpp.at(t_q)
-                for idx, name in ((0, "room"), (1, "outdoor")):
+                for idx, name in ((0, "theta"), (1, "omega")):
                     val_py = p_py[name]
                     assert val_py is not None
                     assert p_cpp[idx] == pytest.approx(val_py, rel=1e-6, abs=1e-9)
-                assert p_py["heat"] is None and math.isnan(p_cpp[2])
+                assert p_py["kappa"] is None and math.isnan(p_cpp[2])
 
             # Multi-age shadow uncertainty(t) parity (epistemic=False/True & epistemic_uncertainty)
             for t_u in (0.0, 5.0, 12.4, 15.0, 30.0, 45.0, 135.0, 300.0, 1000.0):
                 for epi_flag in (False, True):
                     u_py = r_py.uncertainty(t_u, epistemic=epi_flag)
                     u_cpp = r_cpp.uncertainty(t_u, epistemic=epi_flag)
-                    for idx, name in ((0, "room"), (1, "outdoor")):
+                    for idx, name in ((0, "theta"), (1, "omega")):
                         uv = u_py[name]
                         if uv is None:
                             assert math.isnan(u_cpp[idx])
                         else:
                             assert u_cpp[idx] == pytest.approx(uv, rel=1e-6, abs=1e-9)
-                    assert u_py["heat"] is None and math.isnan(u_cpp[2])
+                    assert u_py["kappa"] is None and math.isnan(u_cpp[2])
 
                 e_py = r_py.epistemic_uncertainty(t_u)
                 e_cpp = r_cpp.epistemic_uncertainty(t_u)
-                for idx, name in ((0, "room"), (1, "outdoor")):
+                for idx, name in ((0, "theta"), (1, "omega")):
                     ev = e_py[name]
                     assert ev is not None
                     assert e_cpp[idx] == pytest.approx(ev, rel=1e-6, abs=1e-9)
-                assert e_py["heat"] is None and math.isnan(e_cpp[2])
+                assert e_py["kappa"] is None and math.isnan(e_cpp[2])
         finally:
             r_cpp.close()
 
         # 2. Early-exit 1-tick crossing time_to & steady-state inf parity
-        anchor = py.predict(0.0)["room"]
+        anchor = py.predict(0.0)["theta"]
         assert anchor is not None
-        r_tt_py = py.rollout({"heat": 1.0, "outdoor": 55.0})
+        r_tt_py = py.rollout({"kappa": 1.0, "omega": 55.0})
         r_tt_cpp = cpp.rollout({2: 1.0, 1: 55.0})
         try:
-            eta_py = r_tt_py.time_to("room", anchor + 0.4, "above")
+            eta_py = r_tt_py.time_to("theta", anchor + 0.4, "above")
             eta_cpp = r_tt_cpp.time_to(0, anchor + 0.4, "above")
             assert math.isfinite(eta_py) and math.isfinite(eta_cpp)
             assert eta_cpp == pytest.approx(eta_py, rel=1e-6, abs=1e-9)
@@ -1087,10 +1087,10 @@ def test_cpp_anytime_rollout_cursor_parity(c_api: ctypes.CDLL) -> None:
         finally:
             r_tt_cpp.close()
 
-        r_inf_py = py.rollout({"heat": 0.0, "outdoor": 35.0})
+        r_inf_py = py.rollout({"kappa": 0.0, "omega": 35.0})
         r_inf_cpp = cpp.rollout({2: 0.0, 1: 35.0})
         try:
-            eta_inf_py = r_inf_py.time_to("room", anchor + 50.0, "above")
+            eta_inf_py = r_inf_py.time_to("theta", anchor + 50.0, "above")
             eta_inf_cpp = r_inf_cpp.time_to(0, anchor + 50.0, "above")
             assert math.isinf(eta_inf_py) and math.isinf(eta_inf_cpp)
         finally:
@@ -1099,8 +1099,8 @@ def test_cpp_anytime_rollout_cursor_parity(c_api: ctypes.CDLL) -> None:
         # 3. Stale cursor detection after observe()
         r_stale = cpp.rollout({2: 1.0})
         try:
-            py.observe(420, {"room": round(room, 3), "outdoor": 42.0, "heat": 1.0})
-            cpp.observe(420, [round(room, 3), 42.0, 1.0, nan, nan, nan])
+            py.observe(420, {"theta": round(theta, 3), "omega": 42.0, "kappa": 1.0})
+            cpp.observe(420, [round(theta, 3), 42.0, 1.0, nan, nan, nan])
             rc_at, _ = r_stale.at_rc(5.0)
             rc_tt, _ = r_stale.time_to_rc(0, 75.0, "above")
             rc_unc, _ = r_stale.uncertainty_rc(10.0)
@@ -1109,12 +1109,12 @@ def test_cpp_anytime_rollout_cursor_parity(c_api: ctypes.CDLL) -> None:
             r_stale.close()
 
         # 4. Silent tick uncertainty(0) parity
-        py.observe(421, {"outdoor": 42.0, "heat": 1.0})
+        py.observe(421, {"omega": 42.0, "kappa": 1.0})
         cpp.observe(421, [nan, 42.0, 1.0, nan, nan, nan])
         r_sil_py = py.rollout({})
         r_sil_cpp = cpp.rollout({})
         try:
-            u0_py = r_sil_py.uncertainty(0.0)["room"]
+            u0_py = r_sil_py.uncertainty(0.0)["theta"]
             u0_cpp = r_sil_cpp.uncertainty(0.0)[0]
             assert u0_py is not None
             assert u0_cpp == pytest.approx(u0_py, rel=1e-6, abs=1e-9)
@@ -1267,11 +1267,11 @@ def test_cpp_causal_roles_parity(c_api: ctypes.CDLL) -> None:
 
     # 2. CoupledForecaster causal roles parity (state, real control, real+binary exo, sink)
     py = CoupledForecaster(6, backend="numpy")
-    py.register("room", "real", role="state")
-    py.register("valve", "real", role="control")
-    py.register("outdoor", "real", role="exogenous")
-    py.register("occupied", "binary", role="exogenous")
-    py.register("setpoint", "real", role="sink")
+    py.register("theta", "real", role="state")
+    py.register("iota", "real", role="control")
+    py.register("omega", "real", role="exogenous")
+    py.register("flag", "binary", role="exogenous")
+    py.register("sink_ref", "real", role="sink")
 
     cpp = _CppCoupled(c_api, capacity=6)
     try:
@@ -1282,24 +1282,24 @@ def test_cpp_causal_roles_parity(c_api: ctypes.CDLL) -> None:
         cpp.register(4, "real", role="sink")
 
         rng = np.random.default_rng(101)
-        room = 70.0
+        theta = 70.0
         nan = float("nan")
         for t in range(320):
-            valve = 0.85 if ((t // 20) % 2 == 1) else 0.10
-            outdoor = 42.0 + 10.0 * math.sin(2.0 * math.pi * t / 144.0)
+            iota = 0.85 if ((t // 20) % 2 == 1) else 0.10
+            omega = 42.0 + 10.0 * math.sin(2.0 * math.pi * t / 144.0)
             occ = float((t // 30) % 2)
-            room += 0.08 * valve + 0.004 * (outdoor - room) + 0.02 * occ
-            room += float(rng.normal(0.0, 0.004))
-            setpoint = 1e15 if t == 140 else (72.0 if t >= 100 else 68.0)
+            theta += 0.08 * iota + 0.004 * (omega - theta) + 0.02 * occ
+            theta += float(rng.normal(0.0, 0.004))
+            sink_ref = 1e15 if t == 140 else (72.0 if t >= 100 else 68.0)
             obs_py: dict[str, float | None] = {
-                "room": round(room, 3),
-                "valve": valve,
-                "outdoor": round(outdoor, 2),
-                "occupied": occ,
-                "setpoint": setpoint,
+                "theta": round(theta, 3),
+                "iota": iota,
+                "omega": round(omega, 2),
+                "flag": occ,
+                "sink_ref": sink_ref,
             }
             py.observe(t, obs_py)
-            cpp.observe(t, [round(room, 3), valve, round(outdoor, 2), occ, setpoint, nan])
+            cpp.observe(t, [round(theta, 3), iota, round(omega, 2), occ, sink_ref, nan])
 
         xhat_cpp, rej_cpp, _, _, _ = cpp.stats()
         assert int(rej_cpp[4]) == int(py.extra.rejected_extreme[4]) >= 1
@@ -1310,30 +1310,30 @@ def test_cpp_causal_roles_parity(c_api: ctypes.CDLL) -> None:
                 p_py = py.predict(dt, arm)
                 p_cpp = cpp.predict(dt, arm)
                 for idx, name in (
-                    (0, "room"),
-                    (1, "valve"),
-                    (2, "outdoor"),
-                    (3, "occupied"),
-                    (4, "setpoint"),
+                    (0, "theta"),
+                    (1, "iota"),
+                    (2, "omega"),
+                    (3, "flag"),
+                    (4, "sink_ref"),
                 ):
                     val_py = p_py[name]
                     assert val_py is not None
                     assert p_cpp[idx] == pytest.approx(val_py, rel=1e-6, abs=1e-8)
 
         # Rollout parity holding modulating real control & verifying exogenous invariance
-        r_py = py.rollout({"valve": 1.0})
+        r_py = py.rollout({"iota": 1.0})
         r_cpp = cpp.rollout({1: 1.0})
         try:
             for t_q in (0.0, 10.0, 60.0, 180.0):
                 at_py = r_py.at(t_q)
                 at_cpp = r_cpp.at(t_q)
-                for idx, name in ((0, "room"), (1, "valve"), (2, "outdoor"), (4, "setpoint")):
+                for idx, name in ((0, "theta"), (1, "iota"), (2, "omega"), (4, "sink_ref")):
                     val_py = at_py[name]
                     assert val_py is not None
                     assert at_cpp[idx] == pytest.approx(val_py, rel=1e-6, abs=1e-8)
                 u_py = r_py.uncertainty(t_q, epistemic=True)
                 u_cpp = r_cpp.uncertainty(t_q, epistemic=True)
-                for idx, name in ((0, "room"), (1, "valve"), (2, "outdoor"), (4, "setpoint")):
+                for idx, name in ((0, "theta"), (1, "iota"), (2, "omega"), (4, "sink_ref")):
                     uv = u_py[name]
                     if uv is None:
                         assert math.isnan(u_cpp[idx])
@@ -1343,13 +1343,13 @@ def test_cpp_causal_roles_parity(c_api: ctypes.CDLL) -> None:
             r_cpp.close()
 
         # Silent real control tick: error(0.0) uncertainty == 0.0 and skill(0.0) == None/NaN
-        py.observe(320, {"room": round(room, 3), "outdoor": 42.0, "occupied": 0.0})
-        cpp.observe(320, [round(room, 3), nan, 42.0, 0.0, nan, nan])
-        e0_py = py.error(0.0, "coupled")["valve"]
+        py.observe(320, {"theta": round(theta, 3), "omega": 42.0, "flag": 0.0})
+        cpp.observe(320, [round(theta, 3), nan, 42.0, 0.0, nan, nan])
+        e0_py = py.error(0.0, "coupled")["iota"]
         v0, hr0, _, unc0, _ = cpp.error(0.0, "coupled")[1]
         assert e0_py is not None and v0 and not hr0
         assert unc0 == pytest.approx(e0_py.uncertainty, rel=1e-9, abs=1e-12) == 0.0
-        assert py.skill(0.0, arm="coupled")["valve"] is None
+        assert py.skill(0.0, arm="coupled")["iota"] is None
         assert math.isnan(cpp.skill(0.0, arm="coupled")[1])
     finally:
         cpp.close()
@@ -1359,9 +1359,9 @@ def test_cpp_rollout_clone_batch_and_epistemic_parity(c_api: ctypes.CDLL) -> Non
     """Exact Python vs C++20 parity for Rollout.clone()/fork(), Rollout.batch(),
     and control-conditioned epistemic_uncertainty(t)."""
     py = CoupledForecaster(6, backend="numpy")
-    py.register("room", "real", role="state")
-    py.register("valve", "real", role="control")
-    py.register("outdoor", "real", role="exogenous")
+    py.register("theta", "real", role="state")
+    py.register("iota", "real", role="control")
+    py.register("omega", "real", role="exogenous")
 
     cpp = _CppCoupled(c_api, capacity=6)
     try:
@@ -1370,19 +1370,19 @@ def test_cpp_rollout_clone_batch_and_epistemic_parity(c_api: ctypes.CDLL) -> Non
         cpp.register(2, "real", role="exogenous")
 
         rng = np.random.default_rng(55)
-        room = 70.0
+        theta = 70.0
         nan = float("nan")
         for t in range(300):
-            # Keep valve in [0.0, 0.2] during training so valve=1.0 is out-of-distribution
-            valve = 0.2 if ((t // 15) % 2 == 1) else 0.0
-            outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 120.0)
-            room += 0.10 * valve + 0.005 * (outdoor - room) + float(rng.normal(0.0, 0.003))
-            py.observe(t, {"room": round(room, 3), "valve": valve, "outdoor": round(outdoor, 2)})
-            cpp.observe(t, [round(room, 3), valve, round(outdoor, 2), nan, nan, nan])
+            # Keep iota in [0.0, 0.2] during training so iota=1.0 is out-of-distribution
+            iota = 0.2 if ((t // 15) % 2 == 1) else 0.0
+            omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 120.0)
+            theta += 0.10 * iota + 0.005 * (omega - theta) + float(rng.normal(0.0, 0.003))
+            py.observe(t, {"theta": round(theta, 3), "iota": iota, "omega": round(omega, 2)})
+            cpp.observe(t, [round(theta, 3), iota, round(omega, 2), nan, nan, nan])
 
         # 1. clone() with same hold and with swapped hold after advancing prefix cur_k = 12
         seq0 = [0.0, 0.1, 0.2]
-        r_py = py.rollout({"valve": seq0})
+        r_py = py.rollout({"iota": seq0})
         r_cpp = cpp.rollout({1: seq0})
         r_clone_cpp: _CppRollout | None = None
         r_fork_cpp: _CppRollout | None = None
@@ -1395,12 +1395,12 @@ def test_cpp_rollout_clone_batch_and_epistemic_parity(c_api: ctypes.CDLL) -> Non
             r_clone_cpp = r_cpp.clone()
             assert r_clone_py.steps_simulated == r_clone_cpp.steps_simulated == 12
 
-            r_fork_py = r_py.fork({"valve": 0.9})
+            r_fork_py = r_py.fork({"iota": 0.9})
             r_fork_cpp = r_cpp.clone({1: 0.9})
             assert r_fork_py.steps_simulated == r_fork_cpp.steps_simulated == 12
 
             for t_q in (12.0, 18.5, 40.0):
-                for idx, name in ((0, "room"), (1, "valve"), (2, "outdoor")):
+                for idx, name in ((0, "theta"), (1, "iota"), (2, "omega")):
                     vc_py = r_clone_py.at(t_q)[name]
                     vf_py = r_fork_py.at(t_q)[name]
                     assert vc_py is not None and vf_py is not None
@@ -1429,7 +1429,7 @@ def test_cpp_rollout_clone_batch_and_epistemic_parity(c_api: ctypes.CDLL) -> Non
             np.testing.assert_allclose(px_cpp[:, :, :3], px_py[:, :, :3], rtol=1e-6, atol=1e-8)
             np.testing.assert_allclose(pe_cpp[:, :, :3], pe_py[:, :, :3], rtol=1e-6, atol=1e-8)
 
-            # Epistemic uncertainty is strictly larger on unvisited valve=1.0 than visited valve=0.0
+            # Epistemic uncertainty is strictly larger on unvisited iota=1.0 than visited iota=0.0
             assert float(pe_cpp[2, -1, 0]) > float(pe_cpp[0, -1, 0]) * 1.5
 
             # 2D per-candidate mask from fresh cursor
@@ -1468,9 +1468,9 @@ def test_cpp_disturbance_inference_and_learn_gating_parity(c_api: ctypes.CDLL) -
     """Exact Python vs C++20 parity for sticky 0/1 disturbance inference,
     include_disturbance rollout propagation, and learn= selective learning gating."""
     py = CoupledForecaster(6, backend="numpy")
-    py.register("room", "real", role="state")
-    py.register("heat", "binary", role="control")
-    py.register("outdoor", "real", role="exogenous")
+    py.register("theta", "real", role="state")
+    py.register("kappa", "binary", role="control")
+    py.register("omega", "real", role="exogenous")
 
     cpp = _CppCoupled(c_api, capacity=6)
     try:
@@ -1479,17 +1479,17 @@ def test_cpp_disturbance_inference_and_learn_gating_parity(c_api: ctypes.CDLL) -
         cpp.register(2, "real", role="exogenous")
 
         rng = np.random.default_rng(73)
-        room = 70.0
+        theta = 70.0
         nan = float("nan")
         # Phase 1: clean training
         for t in range(260):
-            heat = float((t // 20) % 2)
-            outdoor = 45.0 + 4.0 * math.sin(2.0 * math.pi * t / 144.0)
-            room += 0.08 * heat + 0.003 * (outdoor - room) + float(rng.normal(0.0, 0.003))
-            py.observe(t, {"room": round(room, 3), "heat": heat, "outdoor": round(outdoor, 2)})
-            cpp.observe(t, [round(room, 3), heat, round(outdoor, 2), nan, nan, nan])
+            kappa = float((t // 20) % 2)
+            omega = 45.0 + 4.0 * math.sin(2.0 * math.pi * t / 144.0)
+            theta += 0.08 * kappa + 0.003 * (omega - theta) + float(rng.normal(0.0, 0.003))
+            py.observe(t, {"theta": round(theta, 3), "kappa": kappa, "omega": round(omega, 2)})
+            cpp.observe(t, [round(theta, 3), kappa, round(omega, 2), nan, nan, nan])
 
-        d_clean_py = py.disturbances()["room"]
+        d_clean_py = py.disturbances()["theta"]
         d_clean_cpp = cpp.disturbances()[0]
         assert d_clean_py is not None and d_clean_cpp[0]
         assert not d_clean_py.active and not d_clean_cpp[3]
@@ -1499,13 +1499,13 @@ def test_cpp_disturbance_inference_and_learn_gating_parity(c_api: ctypes.CDLL) -
 
         # Phase 2: inject persistent unmodeled negative drift disturbance (e.g. open window)
         for t in range(260, 290):
-            heat = float((t // 20) % 2)
-            outdoor = 45.0 + 4.0 * math.sin(2.0 * math.pi * t / 144.0)
-            room += 0.08 * heat + 0.003 * (outdoor - room) - 0.18 + float(rng.normal(0.0, 0.003))
-            py.observe(t, {"room": round(room, 3), "heat": heat, "outdoor": round(outdoor, 2)})
-            cpp.observe(t, [round(room, 3), heat, round(outdoor, 2), nan, nan, nan])
+            kappa = float((t // 20) % 2)
+            omega = 45.0 + 4.0 * math.sin(2.0 * math.pi * t / 144.0)
+            theta += 0.08 * kappa + 0.003 * (omega - theta) - 0.18 + float(rng.normal(0.0, 0.003))
+            py.observe(t, {"theta": round(theta, 3), "kappa": kappa, "omega": round(omega, 2)})
+            cpp.observe(t, [round(theta, 3), kappa, round(omega, 2), nan, nan, nan])
 
-        d_on_py = py.disturbances()["room"]
+        d_on_py = py.disturbances()["theta"]
         d_on_cpp = cpp.disturbances()[0]
         assert d_on_py is not None and d_on_cpp[0]
         assert d_on_py.active and d_on_cpp[3]
@@ -1516,11 +1516,11 @@ def test_cpp_disturbance_inference_and_learn_gating_parity(c_api: ctypes.CDLL) -
 
         # Rollout parity with include_disturbance=True vs False
         for inc_d in (True, False):
-            r_py = py.rollout({"heat": 0.0}, include_disturbance=inc_d)
+            r_py = py.rollout({"kappa": 0.0}, include_disturbance=inc_d)
             r_cpp = cpp.rollout({1: 0.0}, include_disturbance=inc_d)
             try:
                 for t_q in (0.0, 10.0, 30.0):
-                    v_py = r_py.at(t_q)["room"]
+                    v_py = r_py.at(t_q)["theta"]
                     assert v_py is not None
                     assert r_cpp.at(t_q)[0] == pytest.approx(v_py, rel=1e-6, abs=1e-8)
             finally:
@@ -1528,31 +1528,31 @@ def test_cpp_disturbance_inference_and_learn_gating_parity(c_api: ctypes.CDLL) -
 
         # Phase 3: explicit learn=False and fractional per-channel learn weights parity
         for t in range(290, 310):
-            heat = float((t // 20) % 2)
-            outdoor = 45.0 + 4.0 * math.sin(2.0 * math.pi * t / 144.0)
-            room += 0.08 * heat + 0.003 * (outdoor - room) + float(rng.normal(0.0, 0.003))
+            kappa = float((t // 20) % 2)
+            omega = 45.0 + 4.0 * math.sin(2.0 * math.pi * t / 144.0)
+            theta += 0.08 * kappa + 0.003 * (omega - theta) + float(rng.normal(0.0, 0.003))
             obs_py2: dict[str, float | None] = {
-                "room": round(room, 3),
-                "heat": heat,
-                "outdoor": round(outdoor, 2),
+                "theta": round(theta, 3),
+                "kappa": kappa,
+                "omega": round(omega, 2),
             }
-            row = [round(room, 3), heat, round(outdoor, 2), nan, nan, nan]
+            row = [round(theta, 3), kappa, round(omega, 2), nan, nan, nan]
             if t < 300:
                 py.observe(t, obs_py2, learn=False)
                 cpp.observe(t, row, learn_weights=[0.0] * 6)
             else:
-                py.observe(t, obs_py2, learn={"room": 0.35, "outdoor": 0.8})
+                py.observe(t, obs_py2, learn={"theta": 0.35, "omega": 0.8})
                 cpp.observe(t, row, learn_weights=[0.35, 1.0, 0.8, 1.0, 1.0, 1.0])
 
         for dt in (0.0, 10.0, 40.0, 240.0):
             p_py = py.predict(dt, "coupled")
             p_cpp = cpp.predict(dt, "coupled")
-            for idx, name in ((0, "room"), (2, "outdoor")):
+            for idx, name in ((0, "theta"), (2, "omega")):
                 val_py = p_py[name]
                 assert val_py is not None
                 assert p_cpp[idx] == pytest.approx(val_py, rel=1e-6, abs=1e-8)
 
-        d_end_py = py.disturbances()["room"]
+        d_end_py = py.disturbances()["theta"]
         d_end_cpp = cpp.disturbances()[0]
         assert d_end_py is not None and d_end_cpp[0]
         assert d_end_cpp[1] == pytest.approx(d_end_py.probability, rel=1e-5, abs=1e-7)
@@ -1761,8 +1761,8 @@ def test_zero_initialized_exogenous_dynamic_range_cpp_parity(c_api: ctypes.CDLL)
         cpp.close()
 
 
-def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.CDLL) -> None:
-    """Wave 1 parity: Python (NumPy & Numba) and C++20 match on fast-swinging actuated
+def test_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.CDLL) -> None:
+    """Parity: Python (NumPy & Numba) and C++20 match on fast-swinging actuated
     state ramps, post-idle active-control trust, scale-invariant absurd_cap, and
     zero-baseline sunrise ramps."""
     cap = 8
@@ -1776,7 +1776,7 @@ def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ct
             (2, "small_sig", "real", "state"),
             (3, "zero_ramp", "real", "exogenous"),
             (4, "u_drive", "binary", "control"),
-            (5, "u_aux", "binary", "control"),
+            (5, "u_psi", "binary", "control"),
         ]
         for slot, name, kind, role in schema:
             py_np.register(name, kind, role=role)
@@ -1791,9 +1791,9 @@ def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ct
         for t in range(1100):
             # Active bursts in t < 700, then 400-tick idle stretch at the end
             if t < 700 and (t % 80) < 16:
-                u_drive, u_aux = 1.0, 1.0
+                u_drive, u_psi = 1.0, 1.0
             else:
-                u_drive, u_aux = 0.0, 0.0
+                u_drive, u_psi = 0.0, 0.0
             fast += 0.35 * ((116.0 if u_drive > 0.5 else slow) - fast)
             slow += 0.015 * (fast - slow) + 0.003 * (65.0 - slow)
             if 250 <= t < 290:
@@ -1816,7 +1816,7 @@ def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ct
                 "small_sig": round(small_v, 4),
                 "zero_ramp": zero_v,
                 "u_drive": u_drive,
-                "u_aux": u_aux,
+                "u_psi": u_psi,
             }
             vec = [
                 obs["slow"],
@@ -1824,7 +1824,7 @@ def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ct
                 obs["small_sig"],
                 obs["zero_ramp"],
                 obs["u_drive"],
-                obs["u_aux"],
+                obs["u_psi"],
                 math.nan,
                 math.nan,
             ]
@@ -1851,9 +1851,9 @@ def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ct
                 assert p_cpp[slot] == pytest.approx(v_np, rel=1e-6, abs=1e-6)
 
         # 3. Counterfactual rollout parity after 400-tick idle stretch (active-control trust!)
-        r_on_np = py_np.rollout({"u_drive": 1.0, "u_aux": 1.0})
-        r_off_np = py_np.rollout({"u_drive": 0.0, "u_aux": 0.0})
-        r_on_nb = py_nb.rollout({"u_drive": 1.0, "u_aux": 1.0})
+        r_on_np = py_np.rollout({"u_drive": 1.0, "u_psi": 1.0})
+        r_off_np = py_np.rollout({"u_drive": 0.0, "u_psi": 0.0})
+        r_on_nb = py_nb.rollout({"u_drive": 1.0, "u_psi": 1.0})
         r_on_cpp = cpp.rollout({4: 1.0, 5: 1.0})
         r_off_cpp = cpp.rollout({4: 0.0, 5: 0.0})
         try:
@@ -1879,8 +1879,8 @@ def test_wave1_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ct
         cpp.close()
 
 
-def test_wave1_review_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
-    """Wave 1 review fixes parity across Python (NumPy & Numba) and C++20:
+def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
+    """Actuated-channel fixes parity across Python (NumPy & Numba) and C++20:
     1) quiet-stretch uncoupled random walk stays shrunk;
     2) duty-cycled [0.0, 0.85] channel rejects 75..100 glitches;
     3) moderate 1-tick spike during active control ramp is clipped;
@@ -2033,8 +2033,8 @@ def test_wave1_review_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
 
 
 
-def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> None:
-    """Bit-exact Python vs C++20 parity across the Wave 2 disturbance path (relative rate
+def test_cpp_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> None:
+    """Bit-exact Python vs C++20 parity across the CUSUM/dither/gap disturbance path (relative rate
     tolerance, signed CUSUM onset assist and reference, revisit-dither rejection, post-gap
     ring re-anchoring) and prior-gain-scaled epistemic inflation on an unvisited control."""
     import echo._fast as acceleration
@@ -2042,11 +2042,11 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
     backends = ["numpy"] + (["numba"] if acceleration.available() else [])
     models = [CoupledForecaster(6, backend=b) for b in backends]
     for mod in models:
-        mod.register("room", "real", role="state")
-        mod.register("supply", "real", role="state")
-        mod.register("outdoor", "real", role="exogenous")
-        mod.register("heat", "binary", role="control")
-        mod.register("boost", "binary", role="control")
+        mod.register("theta", "real", role="state")
+        mod.register("beta", "real", role="state")
+        mod.register("omega", "real", role="exogenous")
+        mod.register("kappa", "binary", role="control")
+        mod.register("xi", "binary", role="control")
     py = models[0]
 
     cpp = _CppCoupled(c_api, capacity=6)
@@ -2059,26 +2059,26 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
         nan = float("nan")
         rng = np.random.default_rng(2024)
         lsb = 0.18
-        room, sup = 68.0, 66.0
+        theta, sup = 68.0, 66.0
 
-        def feed(t: int, room_obs: float | None, drift: float = 0.0) -> None:
-            nonlocal room, sup
-            outdoor = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 360.0)
-            heat = 1.0 if (t // 15) % 3 == 0 else 0.0
-            sup += (room - 2.0 + 50.0 * heat - sup) / 4.0 + float(rng.normal(0.0, 0.05))
-            room += 0.004 * (sup - room) + 0.004 * (outdoor - room) + drift
-            room += float(rng.normal(0.0, 0.003))
-            r_obs = round(room / lsb) * lsb if room_obs is None else room_obs
-            row = [r_obs, round(sup, 2), round(outdoor, 2), heat, 0.0, nan]
+        def feed(t: int, theta_obs: float | None, drift: float = 0.0) -> None:
+            nonlocal theta, sup
+            omega = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 360.0)
+            kappa = 1.0 if (t // 15) % 3 == 0 else 0.0
+            sup += (theta - 2.0 + 50.0 * kappa - sup) / 4.0 + float(rng.normal(0.0, 0.05))
+            theta += 0.004 * (sup - theta) + 0.004 * (omega - theta) + drift
+            theta += float(rng.normal(0.0, 0.003))
+            r_obs = round(theta / lsb) * lsb if theta_obs is None else theta_obs
+            row = [r_obs, round(sup, 2), round(omega, 2), kappa, 0.0, nan]
             for mod in models:
                 mod.observe(
                     t,
                     {
-                        "room": r_obs,
-                        "supply": row[1],
-                        "outdoor": row[2],
-                        "heat": heat,
-                        "boost": 0.0,
+                        "theta": r_obs,
+                        "beta": row[1],
+                        "omega": row[2],
+                        "kappa": kappa,
+                        "xi": 0.0,
                     },
                 )
             cpp.observe(t, row)
@@ -2088,9 +2088,9 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
             d_cpp = cpp.disturbances()
             for other in models[1:]:
                 d_o = other.disturbances()
-                for name in ("room", "supply"):
+                for name in ("theta", "beta"):
                     assert d_o[name] == d_py[name]
-            for idx, name in ((0, "room"), (1, "supply")):
+            for idx, name in ((0, "theta"), (1, "beta")):
                 est = d_py[name]
                 assert est is not None and d_cpp[idx][0]
                 assert d_cpp[idx][1] == est.probability
@@ -2128,16 +2128,16 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
             t += 1
         check_dist()
 
-        # Epistemic inflation along the never-excited "boost" control
+        # Epistemic inflation along the never-excited "xi" control
         for hold_py, hold_cpp in (
-            ({"heat": 1.0, "boost": 0.0}, {3: 1.0, 4: 0.0}),
-            ({"heat": 1.0, "boost": 1.0}, {3: 1.0, 4: 1.0}),
+            ({"kappa": 1.0, "xi": 0.0}, {3: 1.0, 4: 0.0}),
+            ({"kappa": 1.0, "xi": 1.0}, {3: 1.0, 4: 1.0}),
         ):
             r_py = py.rollout(hold_py)
             r_cpp = cpp.rollout(hold_cpp)
             try:
                 for t_q in (5.0, 15.0, 30.0):
-                    for idx, name in ((0, "room"), (1, "supply")):
+                    for idx, name in ((0, "theta"), (1, "beta")):
                         v_py = r_py.at(t_q)[name]
                         e_py = r_py.epistemic_uncertainty(t_q)[name]
                         assert v_py is not None and e_py is not None
@@ -2146,7 +2146,7 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
             finally:
                 r_cpp.close()
         # Fork / clone / batch carry the epistemic prior exactly (fork after an 8-step prefix)
-        r_base_py = [mod.rollout({"heat": 1.0, "boost": 0.0}) for mod in models]
+        r_base_py = [mod.rollout({"kappa": 1.0, "xi": 0.0}) for mod in models]
         r_base_cpp = cpp.rollout({3: 1.0, 4: 0.0})
         r_fork_cpp: _CppRollout | None = None
         r_clone_cpp: _CppRollout | None = None
@@ -2154,12 +2154,12 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
             for r in r_base_py:
                 _ = r.at(8.0)
             _ = r_base_cpp.at(8.0)
-            forks_py = [r.fork({"heat": 1.0, "boost": 1.0}) for r in r_base_py]
+            forks_py = [r.fork({"kappa": 1.0, "xi": 1.0}) for r in r_base_py]
             clones_py = [r.clone() for r in r_base_py]
             r_fork_cpp = r_base_cpp.clone({3: 1.0, 4: 1.0})
             r_clone_cpp = r_base_cpp.clone()
             for t_q in (8.0, 15.0, 30.0):
-                for idx, name in ((0, "room"), (1, "supply")):
+                for idx, name in ((0, "theta"), (1, "beta")):
                     ef = forks_py[0].epistemic_uncertainty(t_q)[name]
                     ec = clones_py[0].epistemic_uncertainty(t_q)[name]
                     vf = forks_py[0].at(t_q)[name]
@@ -2170,11 +2170,11 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
                     assert r_fork_cpp.at(t_q)[idx] == vf
                     assert r_fork_cpp.epistemic_uncertainty(t_q)[idx] == ef
                     assert r_clone_cpp.epistemic_uncertainty(t_q)[idx] == ec
-            ef_sup = forks_py[0].epistemic_uncertainty(30.0)["supply"]
-            ec_sup = clones_py[0].epistemic_uncertainty(30.0)["supply"]
+            ef_sup = forks_py[0].epistemic_uncertainty(30.0)["beta"]
+            ec_sup = clones_py[0].epistemic_uncertainty(30.0)["beta"]
             assert ef_sup is not None and ec_sup is not None
             assert ef_sup > ec_sup
-            # batch(): candidate 0 keeps boost off, candidate 1 switches the unvisited boost on
+            # batch(): candidate 0 keeps xi off, candidate 1 switches the unvisited xi on
             mask = np.array([False, False, False, True, True, False], dtype=bool)
             traj = np.zeros((2, 30, 6), dtype=np.float64)
             traj[:, :, 3] = 1.0
@@ -2200,8 +2200,8 @@ def test_cpp_wave2_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> 
             if r_clone_cpp is not None:
                 r_clone_cpp.close()
 
-        e_vis = py.rollout({"heat": 1.0, "boost": 0.0}).epistemic_uncertainty(30.0)["supply"]
-        e_new = py.rollout({"heat": 1.0, "boost": 1.0}).epistemic_uncertainty(30.0)["supply"]
+        e_vis = py.rollout({"kappa": 1.0, "xi": 0.0}).epistemic_uncertainty(30.0)["beta"]
+        e_new = py.rollout({"kappa": 1.0, "xi": 1.0}).epistemic_uncertainty(30.0)["beta"]
         assert e_vis is not None and e_new is not None
         assert e_new > 1.5 * e_vis
     finally:

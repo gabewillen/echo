@@ -485,12 +485,12 @@ void test_anytime_rollout_cursor_and_skill() {
     CHECK(m.register_channel(1, echo::ChannelKind::Real) == echo::Status::Ok);
     CHECK(m.register_channel(2, echo::ChannelKind::Binary) == echo::Status::Ok);
 
-    double room = 68.0;
+    double theta = 68.0;
     for (std::int64_t t = 0; t < 420; ++t) {
-        const double outdoor = 42.0 + 10.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 96.0);
-        const double heat = static_cast<double>((t / 20) % 2);
-        room += 0.07 * heat + 0.005 * (outdoor - room);
-        const std::array<double, 4> obs = {room, outdoor, heat, echo::numeric::kNan};
+        const double omega = 42.0 + 10.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 96.0);
+        const double kappa = static_cast<double>((t / 20) % 2);
+        theta += 0.07 * kappa + 0.005 * (omega - theta);
+        const std::array<double, 4> obs = {theta, omega, kappa, echo::numeric::kNan};
         CHECK(m.observe(t, obs) == echo::Status::Ok);
     }
 
@@ -643,7 +643,7 @@ void test_anytime_rollout_cursor_and_skill() {
     CHECK(m.effective_horizon(eh, 1.0) == echo::Status::InvalidArgument);
 
     // 6. Stale cursor detection after observe() and after retire()
-    const std::array<double, 4> next_obs = {room + 0.02, 42.0, 1.0, echo::numeric::kNan};
+    const std::array<double, 4> next_obs = {theta + 0.02, 42.0, 1.0, echo::numeric::kNan};
     CHECK(m.observe(420, next_obs) == echo::Status::Ok);
     CHECK(cursor.is_stale(m.hot().ens));
     CHECK(cursor.eval(10.0, v0) == echo::Status::StaleCursor);
@@ -729,15 +729,15 @@ void test_causal_roles_isolation_and_real_control() {
     CHECK_NEAR(p0[3], 68.0, 1e-12); // Sink admitted immediately
 
     // Feed 260 ticks with identical State/Control/Exogenous and wildly diverging Sink
-    double room = 70.0;
+    double theta = 70.0;
     for (std::int64_t t = 1; t < 260; ++t) {
-        const double valve = ((t / 20) % 2 == 0) ? 0.1 : 0.9;
-        const double outdoor = 42.0 + 10.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
-        room += 0.08 * valve + 0.004 * (outdoor - room);
-        const double sink1 = 65.0 + 0.2 * (room - 70.0);
+        const double iota = ((t / 20) % 2 == 0) ? 0.1 : 0.9;
+        const double omega = 42.0 + 10.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
+        theta += 0.08 * iota + 0.004 * (omega - theta);
+        const double sink1 = 65.0 + 0.2 * (theta - 70.0);
         const double sink2 = (t == 150) ? 1e15 : (200.0 + 30.0 * std::sin(static_cast<double>(t) / 7.0));
-        CHECK(m1.observe(t, std::array<double, 4>{room, valve, outdoor, sink1}) == echo::Status::Ok);
-        CHECK(m2.observe(t, std::array<double, 4>{room, valve, outdoor, sink2}) == echo::Status::Ok);
+        CHECK(m1.observe(t, std::array<double, 4>{theta, iota, omega, sink1}) == echo::Status::Ok);
+        CHECK(m2.observe(t, std::array<double, 4>{theta, iota, omega, sink2}) == echo::Status::Ok);
     }
     // Sink absurd sentinel 1e15 must have been rejected
     CHECK(m2.hot().cpl.rejected_extreme[3] >= 1);
@@ -775,13 +775,13 @@ void test_rollout_clone_fork_batch_and_epistemic() {
     CHECK(m.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::Control) == echo::Status::Ok);
     CHECK(m.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
 
-    // Train with valve staying in [0.0, 0.2] so valve = 1.0 is genuinely out-of-distribution
-    double room = 70.0;
+    // Train with iota staying in [0.0, 0.2] so iota = 1.0 is genuinely out-of-distribution
+    double theta = 70.0;
     for (std::int64_t t = 0; t < 300; ++t) {
-        const double valve = ((t / 15) % 2 == 0) ? 0.0 : 0.2;
-        const double outdoor = 45.0 + 8.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 120.0);
-        room += 0.10 * valve + 0.005 * (outdoor - room);
-        CHECK(m.observe(t, std::array<double, 4>{room, valve, outdoor, echo::numeric::kNan}) == echo::Status::Ok);
+        const double iota = ((t / 15) % 2 == 0) ? 0.0 : 0.2;
+        const double omega = 45.0 + 8.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 120.0);
+        theta += 0.10 * iota + 0.005 * (omega - theta);
+        CHECK(m.observe(t, std::array<double, 4>{theta, iota, omega, echo::numeric::kNan}) == echo::Status::Ok);
     }
 
     // 1. clone() and fork() preserve already-simulated prefix and match full piecewise trajectory
@@ -853,7 +853,7 @@ void test_rollout_clone_fork_batch_and_epistemic() {
         CHECK_NEAR(out_epi[off + 0u], ve[0], 0.0);
     }
 
-    // 3. Control-conditioned epistemic uncertainty: unvisited valve=1.0 > visited valve=0.1
+    // 3. Control-conditioned epistemic uncertainty: unvisited iota=1.0 > visited iota=0.1
     const double epi_visited = out_epi[(0u * (STEPS + 1u) + STEPS) * D + 0u];
     const double epi_unvisited = out_epi[(2u * (STEPS + 1u) + STEPS) * D + 0u];
     CHECK(epi_unvisited > epi_visited * 1.5);
@@ -868,12 +868,12 @@ void test_disturbance_inference_and_learning_gating() {
     CHECK(m.register_channel(1, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
     CHECK(m.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
 
-    double room = 70.0;
+    double theta = 70.0;
     for (std::int64_t t = 0; t < 260; ++t) {
-        const double heat = static_cast<double>((t / 20) % 2);
-        const double outdoor = 45.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
-        room += 0.08 * heat + 0.003 * (outdoor - room);
-        CHECK(m.observe(t, std::array<double, 4>{room, heat, outdoor, echo::numeric::kNan}) == echo::Status::Ok);
+        const double kappa = static_cast<double>((t / 20) % 2);
+        const double omega = 45.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
+        theta += 0.08 * kappa + 0.003 * (omega - theta);
+        CHECK(m.observe(t, std::array<double, 4>{theta, kappa, omega, echo::numeric::kNan}) == echo::Status::Ok);
     }
 
     std::array<echo::DisturbanceEstimate, 4> d_clean{};
@@ -886,10 +886,10 @@ void test_disturbance_inference_and_learning_gating() {
 
     // Inject persistent unmodeled negative drift (e.g. open window)
     for (std::int64_t t = 260; t < 290; ++t) {
-        const double heat = static_cast<double>((t / 20) % 2);
-        const double outdoor = 45.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
-        room += 0.08 * heat + 0.003 * (outdoor - room) - 0.18;
-        CHECK(m.observe(t, std::array<double, 4>{room, heat, outdoor, echo::numeric::kNan}) == echo::Status::Ok);
+        const double kappa = static_cast<double>((t / 20) % 2);
+        const double omega = 45.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
+        theta += 0.08 * kappa + 0.003 * (omega - theta) - 0.18;
+        CHECK(m.observe(t, std::array<double, 4>{theta, kappa, omega, echo::numeric::kNan}) == echo::Status::Ok);
     }
 
     std::array<echo::DisturbanceEstimate, 4> d_dist{};
@@ -914,9 +914,9 @@ void test_disturbance_inference_and_learning_gating() {
     const auto saved_eq_w = m.hot().fus.eq_weights[0];
     const auto saved_cpl_w = m.hot().cpl.weights[0][0];
     const std::array<double, 4> zero_lw = {0.0, 0.0, 0.0, 0.0};
-    const double next_room = room - 0.2;
-    CHECK(m.observe(290, std::array<double, 4>{next_room, 0.0, 45.0, echo::numeric::kNan}, nullptr, zero_lw) == echo::Status::Ok);
-    CHECK_NEAR(m.hot().fus.xhat[0], next_room, 1e-12);
+    const double next_theta = theta - 0.2;
+    CHECK(m.observe(290, std::array<double, 4>{next_theta, 0.0, 45.0, echo::numeric::kNan}, nullptr, zero_lw) == echo::Status::Ok);
+    CHECK_NEAR(m.hot().fus.xhat[0], next_theta, 1e-12);
     for (std::size_t k = 0; k < saved_rate_w.size(); ++k) {
         CHECK_NEAR(m.hot().fus.rate_weights[0][k], saved_rate_w[k], 0.0);
     }
@@ -1171,32 +1171,32 @@ void test_disturbance_27ch_cycling_controls_post_cycle() {
         return 0.012 * (u1 - u2);
     };
 
-    auto step = [&](std::int64_t t, int h1, int h2, int blower, const std::array<int, 5>& open_m, double drift0) {
-        const double outdoor = 35.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 240.0);
-        const double solar = std::max(0.0, std::sin(2.0 * echo::kPi * static_cast<double>(t) / 360.0));
+    auto step = [&](std::int64_t t, int h1, int h2, int chi, const std::array<int, 5>& open_m, double drift0) {
+        const double omega = 35.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 240.0);
+        const double drive = std::max(0.0, std::sin(2.0 * echo::kPi * static_cast<double>(t) / 360.0));
         int n_open = 0;
         for (int v : open_m) n_open += v;
-        const double duct_open = blower ? (static_cast<double>(n_open) / 5.0) : 0.0;
-        const double valve = 65.0 * static_cast<double>(h1) + 35.0 * static_cast<double>(h2);
+        const double duct_open = chi ? (static_cast<double>(n_open) / 5.0) : 0.0;
+        const double iota = 65.0 * static_cast<double>(h1) + 35.0 * static_cast<double>(h2);
         for (std::size_t i = 0; i < 5u; ++i) {
-            const double af_i = (blower && n_open > 0) ? (static_cast<double>(open_m[i]) / static_cast<double>(n_open)) : 0.0;
-            const double q_hvac = (0.14 * static_cast<double>(h1) + 0.06 * static_cast<double>(h2)) * af_i;
-            states[i] += 0.004 * (outdoor - states[i]) + 0.005 * solar + q_hvac + (i == 0u ? drift0 : 0.0) + next_noise();
+            const double af_i = (chi && n_open > 0) ? (static_cast<double>(open_m[i]) / static_cast<double>(n_open)) : 0.0;
+            const double q_plant = (0.14 * static_cast<double>(h1) + 0.06 * static_cast<double>(h2)) * af_i;
+            states[i] += 0.004 * (omega - states[i]) + 0.005 * drive + q_plant + (i == 0u ? drift0 : 0.0) + next_noise();
         }
         std::array<double, 32> row{};
         row.fill(echo::numeric::kNan);
         for (std::size_t i = 0; i < 5u; ++i) row[i] = states[i];
-        row[5] = outdoor;
-        row[6] = solar;
+        row[5] = omega;
+        row[6] = drive;
         row[7] = static_cast<double>(h1);
         row[8] = static_cast<double>(h2);
-        row[9] = static_cast<double>(blower);
+        row[9] = static_cast<double>(chi);
         for (std::size_t i = 0; i < 5u; ++i) row[10u + i] = static_cast<double>(open_m[i]);
         row[15] = duct_open;
         for (std::size_t i = 0; i < 5u; ++i) {
-            row[16u + i] = (blower && n_open > 0) ? (static_cast<double>(open_m[i]) / static_cast<double>(n_open)) : 0.0;
+            row[16u + i] = (chi && n_open > 0) ? (static_cast<double>(open_m[i]) / static_cast<double>(n_open)) : 0.0;
         }
-        row[21] = valve;
+        row[21] = iota;
         for (std::size_t i = 0; i < 5u; ++i) row[22u + i] = 66.0;
         CHECK(m.observe(t, row) == echo::Status::Ok);
     };
@@ -1330,7 +1330,7 @@ void test_zero_initialized_exogenous_dynamic_range_scaling() {
     CHECK(max_dev < 0.05);
 }
 
-void test_wave1_fast_actuated_and_scale_invariant_absurd_cap() {
+void test_fast_actuated_and_scale_invariant_absurd_cap() {
     echo::coupled::CoupledForecaster<kCfg16> m(
         g_hot16, g_rings16, echo::RamHistoryStore<kCfg16>(g_hist16), &g_scratch
     );
@@ -1389,7 +1389,7 @@ void test_wave1_fast_actuated_and_scale_invariant_absurd_cap() {
     CHECK(out_on[1] - out_off[1] > 20.0);
 }
 
-void test_wave1_review_fixes_native() {
+void test_actuated_channel_fixes_native() {
     echo::coupled::CoupledForecaster<kCfg16> m(
         g_hot16, g_rings16, echo::RamHistoryStore<kCfg16>(g_hist16), &g_scratch
     );
@@ -1545,9 +1545,9 @@ void print_arena_sizes() {
 
 } // namespace
 
-// Wave 2: signed CUSUM onset assist, episode-end reset, post-gap ring re-anchoring, and the
+// signed CUSUM onset assist, episode-end reset, post-gap ring re-anchoring, and the
 // v4 checkpoint carrying the CUSUM state (v3 images are rejected: the payload is a raw image).
-void test_wave2_cusum_reanchor_and_v4_checkpoint() {
+void test_cusum_reanchor_and_v4_checkpoint() {
     echo::coupled::CoupledForecaster<kCfg4> m(
         g_hot4, g_rings4, echo::RamHistoryStore<kCfg4>(g_hist4), &g_scratch
     );
@@ -1557,12 +1557,12 @@ void test_wave2_cusum_reanchor_and_v4_checkpoint() {
     CHECK(m.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
     const std::uint8_t r0 = m.hot().ens.real_slot_map[0];
 
-    double room = 70.0;
+    double theta = 70.0;
     auto feed = [&](std::int64_t t, double drift) {
-        const double heat = static_cast<double>((t / 20) % 2);
-        const double outdoor = 45.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
-        room += 0.08 * heat + 0.003 * (outdoor - room) + drift + 0.002 * std::sin(0.7 * static_cast<double>(t));
-        CHECK(m.observe(t, std::array<double, 4>{room, heat, outdoor, echo::numeric::kNan}) == echo::Status::Ok);
+        const double kappa = static_cast<double>((t / 20) % 2);
+        const double omega = 45.0 + 4.0 * std::sin(2.0 * echo::kPi * static_cast<double>(t) / 144.0);
+        theta += 0.08 * kappa + 0.003 * (omega - theta) + drift + 0.002 * std::sin(0.7 * static_cast<double>(t));
+        CHECK(m.observe(t, std::array<double, 4>{theta, kappa, omega, echo::numeric::kNan}) == echo::Status::Ok);
     };
     for (std::int64_t t = 0; t < 300; ++t) feed(t, 0.0);
     // Sustained drift: the CUSUM accumulates and the posterior turns on
@@ -1615,7 +1615,7 @@ void test_wave2_cusum_reanchor_and_v4_checkpoint() {
             echo::numeric::kNan, echo::numeric::kNan, echo::numeric::kNan, echo::numeric::kNan
         }) == echo::Status::Ok);
     }
-    const double v_back = room;
+    const double v_back = theta;
     CHECK(m.observe(1120, std::array<double, 4>{v_back, 0.0, 45.0, echo::numeric::kNan}) == echo::Status::Ok);
     int stale = 0;
     const auto& fus = m.hot().fus;
@@ -1644,9 +1644,9 @@ int main() {
     test_disturbance_steady_collinear_controls();
     test_disturbance_27ch_cycling_controls_post_cycle();
     test_zero_initialized_exogenous_dynamic_range_scaling();
-    test_wave1_fast_actuated_and_scale_invariant_absurd_cap();
-    test_wave1_review_fixes_native();
-    test_wave2_cusum_reanchor_and_v4_checkpoint();
+    test_fast_actuated_and_scale_invariant_absurd_cap();
+    test_actuated_channel_fixes_native();
+    test_cusum_reanchor_and_v4_checkpoint();
     test_active_ctrl_novelty_excess();
     test_novel_control_regime_change_keeps_learning();
     test_parked_control_fault_detected();

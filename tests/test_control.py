@@ -1,4 +1,4 @@
-"""Tests for Wave B: native constrained receding-horizon trajectory optimizer (plan / optimize)."""
+"""Tests for the native constrained receding-horizon trajectory optimizer (plan / optimize)."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _train_two_zone_system(
     m.register("u1", "binary", role="control")
     m.register("u2", "binary", role="control")
     m.register("u_mod", "real", role="control")
-    m.register("u_aux", "binary", role="control")
+    m.register("u_psi", "binary", role="control")
     m.register("ref", "real", role="sink")
 
     rng = np.random.default_rng(42)
@@ -52,20 +52,20 @@ def _train_two_zone_system(
         u1 = float((t // 15) % 2)
         u2 = float(((t + 7) // 20) % 2)
         u_mod = 80.0 if ((t // 25) % 2 == 1) else (30.0 if ((t // 12) % 2 == 1) else 0.0)
-        u_aux = 1.0 if (u1 > 0.5 or u2 > 0.5) else 0.0
+        u_psi = 1.0 if (u1 > 0.5 or u2 > 0.5) else 0.0
         # Periodic sink reference schedule
         ref = 23.0 if (t % 120) >= 60 else 19.0
         dx1 = (
             0.22 * u1
             + 0.0025 * u_mod
-            + 0.04 * u_aux
+            + 0.04 * u_psi
             + 0.015 * (x2 - x1)
             + 0.012 * (exo - x1)
             + float(rng.normal(0.0, 0.004))
         )
         dx2 = (
             0.20 * u2
-            + 0.04 * u_aux
+            + 0.04 * u_psi
             + 0.015 * (x1 - x2)
             + 0.012 * (exo - x2)
             + float(rng.normal(0.0, 0.004))
@@ -81,7 +81,7 @@ def _train_two_zone_system(
                 "u1": u1,
                 "u2": u2,
                 "u_mod": u_mod,
-                "u_aux": u_aux,
+                "u_psi": u_psi,
                 "ref": ref,
             },
         )
@@ -215,7 +215,7 @@ def test_coupled_tracking_deadband_asymmetric_priority_and_sink_reference() -> N
     assert plan_under_heavy.action["u_pos"] == 1.0
     assert plan_over_heavy.action["u_pos"] == 0.0
 
-    # 4. Priority weights with max_active=1: higher-weight zone wins the shared actuator slot
+    # 4. Priority weights with max_active=1: higher-weight node wins the shared actuator slot
     plan_p1 = m.plan(
         states={
             "x1": StateObjective(target=x1_now + 4.0, weight=20.0),
@@ -367,19 +367,19 @@ def test_actuator_temporal_constraints() -> None:
 
     # 2. min_inactive_cooldown satisfied via delayed start!
     # u_pos inactive for 2 ticks with cooldown=8 -> must stay idle 6 ticks, then activate
-    plan_cool = m.plan(
+    plan_rho = m.plan(
         states={"s": StateObjective(target=s_now + 8.0)},
         controls={"u_pos": ControlSpec(min_inactive_cooldown=8)},
         actuator_state=ActuatorHistory(current={"u_pos": 0.0}, dwell_steps={"u_pos": 2}),
         horizon=25,
         multi_phase=True,
     )
-    assert plan_cool.action["u_pos"] == 0.0
-    assert "control:u_pos:min_inactive_cooldown" in plan_cool.binding_constraints
-    assert len(plan_cool.schedule) >= 2
-    assert plan_cool.schedule[0].controls["u_pos"] == 0.0
-    assert plan_cool.schedule[0].duration >= 6
-    assert any(ph.controls["u_pos"] == 1.0 for ph in plan_cool.schedule[1:])
+    assert plan_rho.action["u_pos"] == 0.0
+    assert "control:u_pos:min_inactive_cooldown" in plan_rho.binding_constraints
+    assert len(plan_rho.schedule) >= 2
+    assert plan_rho.schedule[0].controls["u_pos"] == 0.0
+    assert plan_rho.schedule[0].duration >= 6
+    assert any(ph.controls["u_pos"] == 1.0 for ph in plan_rho.schedule[1:])
 
     # 3. max_active_duration:
     # (a) u_pos active for 8 ticks with max_active_duration=10 & cooldown=20 -> stays on 2 then off
@@ -481,7 +481,7 @@ def test_derived_controls_mutex_max_active_and_feasible_fn() -> None:
     m, cur, _ = _train_two_zone_system(360)
     x1_now, x2_now = cur["x1"], cur["x2"]
 
-    # derived_controls sets u_aux = 1 whenever u1 or u2 is active
+    # derived_controls sets u_psi = 1 whenever u1 or u2 is active
     plan_der = m.plan(
         states={
             "x1": StateObjective(target=x1_now + 4.0),
@@ -489,15 +489,15 @@ def test_derived_controls_mutex_max_active_and_feasible_fn() -> None:
         },
         controls={"u1": ControlSpec(), "u2": ControlSpec()},
         u_current={"u1": 0.0, "u2": 0.0},
-        derived_controls=lambda u: {"u_aux": 1.0 if (u["u1"] > 0.5 or u["u2"] > 0.5) else 0.0},
+        derived_controls=lambda u: {"u_psi": 1.0 if (u["u1"] > 0.5 or u["u2"] > 0.5) else 0.0},
         horizon=20,
     )
     assert plan_der.action["u1"] == 1.0
     assert plan_der.action["u2"] == 1.0
-    assert plan_der.action["u_aux"] == 1.0
+    assert plan_der.action["u_psi"] == 1.0
     for ph in plan_der.schedule:
-        expected_aux = 1.0 if (ph.controls["u1"] > 0.5 or ph.controls["u2"] > 0.5) else 0.0
-        assert ph.controls["u_aux"] == expected_aux
+        expected_psi = 1.0 if (ph.controls["u1"] > 0.5 or ph.controls["u2"] > 0.5) else 0.0
+        assert ph.controls["u_psi"] == expected_psi
 
     # mutex_groups forbids u1 and u2 active simultaneously
     plan_mux = m.plan(
@@ -901,7 +901,7 @@ def test_cycling_pulse_prevents_single_pulse_procrastination() -> None:
     for t in range(360):
         exo = 4.0 + 2.0 * math.sin(2.0 * math.pi * t / 180.0)
         u = 0.0 if t >= 355 else float((t // 4) % 2)
-        # Strong heating (+0.55/step) with meaningful passive cooling (~ -0.24/step)
+        # Strong positive drive (+0.55/step) with meaningful passive decay (~ -0.24/step)
         z += 0.55 * u + 0.015 * (exo - z) + float(rng.normal(0.0, 0.004))
         m.observe(t, {"z": round(z, 4), "exo": round(exo, 4), "u": u})
 
@@ -952,7 +952,7 @@ def test_cycling_pulse_prevents_single_pulse_procrastination() -> None:
 
 @pytest.fixture(scope="module")
 def two_zone() -> tuple[CoupledForecaster, dict[str, float]]:
-    """Shared read-only two-zone model (``plan`` never mutates the forecaster)."""
+    """Shared read-only two-node model (``plan`` never mutates the forecaster)."""
     m, cur, _ = _train_two_zone_system(360)
     return m, cur
 
@@ -1953,7 +1953,7 @@ def test_rollout_lazy_epistemic_parity_and_numba_speedup() -> None:
 
 
 def test_plan_conflicting_future_temporal_constraints_returns_infeasible_plan() -> None:
-    """Wave 1 Fix 3: conflicting future temporal constraints (e.g. max_active_duration
+    """conflicting future temporal constraints (e.g. max_active_duration
     expiring before min_mode_dwell) must return Plan(feasible=False) with positive
     constraint_violation, binding tags, and a valid queryable rollout (no ValueError)."""
     m = CoupledForecaster(capacity=8)
@@ -2004,7 +2004,7 @@ def test_plan_conflicting_future_temporal_constraints_returns_infeasible_plan() 
     val5 = plan_t2.rollout.at(5)["x"]
     assert val5 is not None and math.isfinite(val5)
 
-    # Wave 1 review Fix 5A: even when tracking strongly prefers u=1.0, Tier 2 must
+    # even when tracking strongly prefers u=1.0, Tier 2 must
     # penalize max_active_duration excess so u_mat_safe_u0 strictly beats u_mat_hold
     # and shuts off right at rem_max=3.
     plan_t2_cap = m.plan(
@@ -2022,7 +2022,7 @@ def test_plan_conflicting_future_temporal_constraints_returns_infeasible_plan() 
     assert plan_t2_cap.schedule[1].controls["u"] == 0.0
     assert plan_t2_cap.cost.constraint_violation == pytest.approx(15.0)
 
-    # Wave 1 review Fix 5B: Tier 2 must project out-of-domain u_current onto declared
+    # Tier 2 must project out-of-domain u_current onto declared
     # bounds/values so Plan.action and Plan.schedule never emit out-of-domain controls.
     mc = CoupledForecaster(capacity=4)
     mc.register("x", "real", role="state")
@@ -2057,7 +2057,7 @@ def test_plan_conflicting_future_temporal_constraints_returns_infeasible_plan() 
         assert ph.controls["u"] in (0.0, 10.0, 20.0)
 
     # Mandatory coast_steps after active->inactive and active coast_value during c_rem
-    # (must NOT be double-penalized by rem_cool while tick < c_rem).
+    # (must NOT be double-penalized by rem_rho while tick < c_rem).
     plan_coast = mc.plan(
         {"x": StateObjective(low=71.0, high=73.0)},
         {
@@ -2076,7 +2076,7 @@ def test_plan_conflicting_future_temporal_constraints_returns_infeasible_plan() 
     )
     assert not plan_coast.feasible
     # Compliant coast (10.0 for 3 ticks, then 0.0 for 7 ticks) incurs ONLY feasible_fn=10.0
-    # (zero false rem_cool penalty during c_rem=3!).
+    # (zero false rem_rho penalty during c_rem=3!).
     assert plan_coast.cost.constraint_violation == pytest.approx(10.0)
     assert plan_coast.schedule[0].duration == 3
     assert plan_coast.schedule[0].controls["u"] == pytest.approx(10.0)

@@ -1062,7 +1062,7 @@ def step(
 
                     # Quantization dither: the new value exactly revisits a level held inside the
                     # velocity ring (older than the previous observation), so its rate is an
-                    # artifact of the sensor resolution rather than a sustained excursion.
+                    # artifact of quantization rather than a sustained excursion.
                     revisit = False
                     if vf != float(s.last_obs[j]):
                         tol_rv = 1e-9 * sc_j
@@ -1153,8 +1153,8 @@ def step(
                         ) * d_hat + _DIST_DRIFT_ALPHA * innov
                     else:
                         s.dist_drift[j] = _DIST_DRIFT_DECAY * d_hat
-                    # Anti-frog-boiling: freeze the noise scale while a disturbance is believed or
-                    # a CUSUM excursion builds, so a slow ramp cannot inflate it to hide itself.
+                    # Freeze the noise scale while a disturbance is believed or a CUSUM excursion
+                    # builds, so a slow ramp cannot inflate the scale and hide itself.
                     # A persistent regime change is instead absorbed by the slow CUSUM reference.
                     if p_new < 0.5 and c_max < 0.5 * _DIST_CUSUM_ALARM and lw_caller > 0.0:
                         sc_in = abs_innov if abs_innov <= 6.0 * sigma0 else 6.0 * sigma0

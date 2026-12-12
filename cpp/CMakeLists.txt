@@ -34,5 +34,12 @@ set_target_properties(echo_c_api PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# Host compile of the bare-metal MCU unit (object only): keeps its reader/writer stubs in
+# step with the storage concepts on every build, not only under arm-none-eabi-g++.
+add_library(echo_mcu_compile_check OBJECT tests/mcu_compile_check.cpp)
+target_link_libraries(echo_mcu_compile_check PRIVATE echo_headers)
+target_compile_options(echo_mcu_compile_check PRIVATE ${ECHO_STRICT_FLAGS})
+target_compile_definitions(echo_mcu_compile_check PRIVATE ECHO_MCU_D=4)
+
 enable_testing()
 add_test(NAME test_echo_cpp COMMAND test_echo_cpp)

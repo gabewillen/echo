@@ -38,6 +38,7 @@ struct NullWriter {
 };
 
 struct NullReader {
+    bool rewind() noexcept { return true; }
     bool read(std::span<std::byte> data) noexcept {
         for (auto& b : data) b = std::byte{0};
         return true;

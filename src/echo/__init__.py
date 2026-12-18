@@ -9,37 +9,26 @@ usual offline train/serve loop:
 - **Coupled** - the correction layer that looks at all channels together: an
   online ridge head conditioned on pooled cross-channel context, behind a
   robust admission gate (:class:`CoupledForecaster`).
-- **History-based** - everything is driven by what each channel did over the
-  last 7 days of minute samples plus the largest forecast horizon; state is a
-  bounded ring, never a growing archive.
-- **Online** - the model learns minute by minute as data arrives. There is no
-  pretraining, no replay epochs and no train/serve split: every report both
-  trains the model and feeds the next forecast, so the same API is used live,
-  in replay, or in tests.
+- **History-based** - a bounded ring stores recent values and issued forecasts.
+- **Online** - each observation advances the model by one sample interval.
 
 Quickstart::
 
     from echo import CoupledForecaster
 
     model = CoupledForecaster()
-    model.register("x_a", "real")
-    model.register("u_a", "binary")
-    for minute, report in stream.pluck_minutes():
-        model.observe(minute, report)      # learns, minute by minute
-    soon = model.predict(120)              # {name: value | None}
-    path = model.predict_from({"u_a": 1})["x_a"]   # pure what-if
-    eta = model.time_to({"u_a": 1}, "x_a", 40.0)   # minutes or inf
+    model.register(name="x_a")
+    model.register(name="u_a", kind="binary")
+    for step in range(30):
+        model.observe(timestamp=step, observations={"x_a": 20.0, "u_a": step % 2})
+    soon = model.predict(delta_t=120)
+    path = model.predict_from(hold={"u_a": 1})["x_a"]
+    eta = model.time_to(hold={"u_a": 1}, name="x_a", level=22.0, direction="above")
 
-Failures are explicit: integer minutes must arrive consecutively, unknown
-names raise ``KeyError``, malformed values raise ``ValueError``, and cold
-real channels are unsupported (``None``/``inf`` answers) rather than imputed.
-Checkpoints are versioned compressed npz archives; both classes can also read
-the legacy lab formats (``causal_online_suite`` v1, ``coupled4g`` v6-v8).
-
-Numerical notes: short horizons follow the ensemble blend; bounded encodings
-and optimizer caps are disclosed numerical guards. This library is pure
-in-process computation: it performs no I/O of its own and leaves telemetry to
-embedding services.
+Numerical kernels run in process. Checkpoint calls perform explicit file I/O.
+Use ``record_metrics`` with an application-owned OpenTelemetry meter to count
+public operations. See the Python API contract in README.md for units,
+synchronization, supported checkpoint formats and failure semantics.
 """
 
 from __future__ import annotations
@@ -47,8 +36,10 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 
+from echo._telemetry import record_metrics
 from echo.control import (
     ActuatorHistory,
+    ControlProducts,
     ControlSpec,
     CostBreakdown,
     Phase,
@@ -84,6 +75,7 @@ EchoForecaster = CoupledForecaster
 
 __all__ = [
     "ActuatorHistory",
+    "ControlProducts",
     "ControlSpec",
     "CostBreakdown",
     "EchoForecaster",
@@ -111,6 +103,7 @@ __all__ = [
     "ROLE_SINK",
     "first_passage",
     "plan_control",
+    "record_metrics",
     "rollout_batch",
 ]
 

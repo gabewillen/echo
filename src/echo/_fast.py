@@ -3,7 +3,8 @@
 Design contract:
 
 - Import-time optional: this module is importable without numba installed
-  (`njit is None`); :func:`resolve` maps `"auto"` onto whichever backend exists.
+  (`njit is None`). :func:`resolve` selects the backend and enables Numba
+  disk caching only when acceleration is requested and available.
 - One njit call per minute per layer: the fused kernels mirror the numpy
   kernels in :mod:`echo.ensemble`, :mod:`echo.coupled` and :mod:`echo.fusion`
   operation for operation, and receive state as plain tuples of the canonical
@@ -23,12 +24,154 @@ Design contract:
 
 from __future__ import annotations
 
+import importlib
+from collections.abc import Callable
+from dataclasses import fields
 from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
 
-if TYPE_CHECKING:  # annotations only; runtime imports stay lazy to avoid cycles
+from echo._checkpoint import backend_name
+from echo._fusion_config import (
+    ACT_GUARD,
+    ANALOG_DISTANCE_CAP,
+    AR_FEATURES,
+    AR_HALF_LIFE,
+    AR_LAGS,
+    BIN_LAG_HI,
+    BIN_LAG_LO,
+    BLEND_LOGIT_LIMIT,
+    BLEND_RISK_FRACTION,
+    BLEND_SCALE_FRACTION,
+    BLEND_TEMPERATURE_FLOOR,
+    CONTROL_SWITCH_FLOOR,
+    CONTROL_SWITCH_FRACTION,
+    CPL_PREC_INIT,
+    CTRL_CAP_GAIN,
+    CTRL_NOVELTY_GAIN,
+    CTRL_NOVELTY_HOLD,
+    CTRL_PRIOR_BUDGET,
+    DIST_ACTIVE,
+    DIST_BIAS_ALPHA,
+    DIST_BIAS_CLIP,
+    DIST_CTRL_EPI_GAIN,
+    DIST_CTRL_NOVELTY,
+    DIST_CTRL_VIS_GAIN,
+    DIST_CUSUM_ALARM,
+    DIST_CUSUM_CAP,
+    DIST_CUSUM_SLACK,
+    DIST_CUSUM_Z_CAP,
+    DIST_DRIFT_ALPHA,
+    DIST_DRIFT_DECAY,
+    DIST_DRIFT_MIN_PROB,
+    DIST_FLAT_EQ_MULT,
+    DIST_FLAT_MIN_EQ_SKILL,
+    DIST_FLAT_SPAN_FRAC,
+    DIST_GATE_HI,
+    DIST_GATE_LO,
+    DIST_GATE_WIDTH,
+    DIST_LLR_ACTIVE,
+    DIST_LLR_MIN,
+    DIST_LLR_ONSET,
+    DIST_LOGIT_LIMIT,
+    DIST_P_ONSET,
+    DIST_P_STAY_ON,
+    DIST_PRED_RATE_TOL,
+    DIST_REVISIT_MIN_PROB,
+    DIST_ROLLOUT_MIN_PROB,
+    DIST_SCALE_ALPHA,
+    DIST_SCALE_CLIP,
+    DIST_SCALE_CTRL_FRACTION,
+    DIST_SCALE_FLOOR,
+    DIST_SCALE_SPEED_FRACTION,
+    EPI_NOVELTY_FLOOR,
+    EQ_HALF_LIFE,
+    EQ_LIN_CAP,
+    EQ_PULL,
+    EQ_PULL_MAX,
+    EQ_STAT_ALPHA,
+    EQ_STRIDE,
+    EXO_EXPAND_GAIN,
+    EXO_EXPAND_GATE,
+    FRESH_AGE,
+    FULL_GAIN_INDEX,
+    MAX_EPI_DAMP,
+    MAX_RATE_CAP,
+    MAX_RATE_SCALE,
+    MAX_TRAIN_DT,
+    MEAN_ALPHA,
+    MIN_BOUND_MULT,
+    MIN_DAMP,
+    NO_SCALE_REJECTION_FLOOR,
+    NO_SCALE_REJECTION_GAIN,
+    NO_SCALE_THRESHOLD,
+    NPOOL,
+    POS_BLEND_SPAN,
+    POS_HI_TIGHT,
+    POS_LO_TIGHT,
+    PRECISION_DIAGONAL_CAP,
+    RAMP_CLIP_GAIN,
+    RAMP_STEP_GAIN,
+    RATE_HALF_LIFE,
+    RATE_RIDGE,
+    REF_STEP_FRAC,
+    REFERENCE_MAD_GAIN,
+    REFERENCE_SCALE_FRACTION,
+    REJECTION_DATA_GAIN,
+    REJECTION_MAD_GAIN,
+    REJECTION_REFERENCE_GAIN,
+    REJECTION_SPEED_GAIN,
+    RELATIVE_SCALE_FLOOR,
+    RING_SPAN,
+    ROLE_CONTROL,
+    ROLE_EXOGENOUS,
+    ROLE_SINK,
+    ROLE_STATE,
+    S_FEATURES,
+    SEASONAL_CYCLES,
+    SHADOW_AGE_ALPHA,
+    SHADOW_AGE_COUNT,
+    SHADOW_AGES,
+    SHADOW_ALPHA,
+    SHADOW_FULL_SKILL,
+    SHADOW_HORIZON,
+    SHADOW_LONG_HORIZON,
+    SHADOW_MIN_AGE,
+    SHADOW_SIGMA_SCALE,
+    SHADOW_WARM,
+    SHRINK_GRID,
+    SKILL_BOOST_LO,
+    SPEED_ALPHA,
+    STATIC_PULL_MAX,
+    VEL_LAG,
+    WARM_LABELS,
+)
+from echo._numeric import (
+    F64_MAX,
+    ISSUED_ARMS,
+    ISSUED_SCALE_MASK,
+    LEARNING_LIMIT,
+    MIN_GATE_PACKETS,
+    PRECISION_CAP,
+    RLS_DENOMINATOR_FLOOR,
+    brackets_level,
+    crossing_fraction,
+    equilibrium_support,
+    linear_value,
+    mixed_risk,
+    normalized_delta,
+    normalized_rate,
+    observation_scale,
+    physical_value,
+    sample_median,
+    scale_forecasts,
+    scaled_delta,
+    seasonal_change,
+    unscale_forecast,
+)
+
+if TYPE_CHECKING:
     from echo.coupled import CoupledState
     from echo.ensemble import EnsembleState
     from echo.fusion import FusionState
@@ -38,32 +181,73 @@ try:  # pragma: no cover - import path exercised in environments without numba
 except ImportError:  # pragma: no cover
     njit = None
 
-_PRECISION_CAP = 1e30
-_DIAG_CAP = 1000.0
-_AR_HALF_LIFE = 2880.0
-_CPL_PREC_INIT = 0.1
-_CTRL_NOVELTY_HOLD = 0.04  # twin of echo.fusion._CTRL_NOVELTY_HOLD
-_EPI_NOVELTY_FLOOR = 0.1  # twin of echo.fusion._EPI_NOVELTY_FLOOR
-_CTRL_CAP_GAIN = 5.0  # twin of echo.fusion._CTRL_CAP_GAIN
-_CTRL_NOVELTY_GAIN = 3.0  # twin of echo.fusion._CTRL_NOVELTY_GAIN
-_ROLE_STATE = 0
-_ROLE_CONTROL = 1
-_ROLE_EXOGENOUS = 2
-_ROLE_SINK = 3
-_SHRINK_GRID = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.15], dtype=np.float64)
-"""Numba-side constant twin of echo.coupled._SHRINK_GRID."""
-
 
 def _default_roles(binary: npt.NDArray[np.bool_]) -> npt.NDArray[np.uint8]:
-    return np.where(binary, _ROLE_CONTROL, _ROLE_STATE).astype(np.uint8)
+    return np.where(binary, ROLE_CONTROL, ROLE_STATE).astype(np.uint8)
+
 
 # Type aliases reused for readability; numba specializes on runtime types.
 F = np.float64
 
 
+_FloatArray = npt.NDArray[np.float64]
+_IntArray = npt.NDArray[np.int64]
+_BoolArray = npt.NDArray[np.bool_]
+
+# Fixed order returned by the compiled initializer and used by all rollout kernels.
+type RolloutWorkspace = tuple[
+    _FloatArray,
+    _FloatArray,
+    _IntArray,
+    _IntArray,
+    _IntArray,  # states, ring, timestamps
+    _BoolArray,
+    npt.NDArray[np.uint8],  # binary, roles
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,  # first, scale, low, high
+    _FloatArray,
+    _FloatArray,  # rate and equilibrium weights
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,  # bounds, cap, pull, trust
+    _BoolArray,
+    _BoolArray,
+    _BoolArray,  # has_rate, has_eq, active
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,  # epistemic std, drift, inverse Gram
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,
+    _FloatArray,  # uncertainty parameters
+    _BoolArray,  # cold channels
+    _BoolArray,  # optional (d, d) per-target input mask (or (0, 0) when unrestricted)
+]
+
+_EMPTY_INPUT_MASK: _BoolArray = np.empty((0, 0), dtype=np.bool_)
+
+
+def _pack_state(
+    state: EnsembleState | CoupledState | FusionState,
+) -> tuple[npt.NDArray[np.generic], ...]:
+    """Borrow the state arrays in their declared dataclass order for a single kernel call."""
+    return tuple(getattr(state, field.name) for field in fields(state))
+
+
 def available() -> bool:
     """Whether the numba backend can be used in this environment."""
     return njit is not None
+
+
+# Import builds this list once. The module then freezes it below. Importing
+# _numba_cache after backend selection enables disk caching exactly once, with
+# Python's module loader serializing simultaneous selections.
+_cache_callback_build: list[Callable[[], None]] = []
 
 
 def resolve(backend: str) -> str:
@@ -72,19 +256,43 @@ def resolve(backend: str) -> str:
     ``auto`` picks numba when installed, else numpy. Requesting ``numba``
     without numba installed is an error (install ``echo[numba]``).
     """
+    backend = backend_name(value=backend)
     if backend == "auto":
-        return "numba" if available() else "numpy"
-    if backend not in ("numba", "numpy"):
-        raise ValueError("backend must be one of 'auto', 'numba', 'numpy'")
+        backend = "numba" if available() else "numpy"
     if backend == "numba" and not available():
         raise ValueError("numba backend requested but numba is not installed; install echo[numba]")
+    if backend == "numba":
+        importlib.import_module("echo._numba_cache")
     return backend
 
 
 if njit is not None:  # all kernels below compile lazily on first call
+
+    def _kernel[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+        # Numba creates directories when enabling its cache, even before compilation.
+        dispatcher = njit(cache=False)(function)
+        if dispatcher is not function:  # NUMBA_DISABLE_JIT returns the original function.
+            _cache_callback_build.append(dispatcher.enable_caching)
+        return dispatcher
+
     # ---- shared numeric kernels (mirrors of echo._numeric) --------------
 
-    @njit(cache=True)
+    _scale_forecasts = _kernel(function=scale_forecasts)
+    _unscale_forecast = _kernel(function=unscale_forecast)
+    _observation_scale = _kernel(function=observation_scale)
+    _normalized_delta = _kernel(function=normalized_delta)
+    _normalized_rate = _kernel(function=normalized_rate)
+    _scaled_delta = _kernel(function=scaled_delta)
+    _linear_value = _kernel(function=linear_value)
+    _mixed_risk = _kernel(function=mixed_risk)
+    _physical_value = _kernel(function=physical_value)
+    _equilibrium_support = _kernel(function=equilibrium_support)
+    _sample_median = _kernel(function=sample_median)
+    _brackets_level = _kernel(function=brackets_level)
+    _crossing_fraction = _kernel(function=crossing_fraction)
+    _seasonal_change = _kernel(function=seasonal_change)
+
+    @_kernel
     def _safe_hypot(a, b):  # twin of echo._numeric.safe_hypot (same operation order)
         aa = abs(a)
         bb = abs(b)
@@ -97,7 +305,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         rb = b / m
         return m * np.sqrt(ra * ra + rb * rb)
 
-    @njit(cache=True)
+    @_kernel
     def _dot(w, x):  # sequential accumulation, python order, exact-zero skip
         total = 0.0
         for i in range(len(x)):
@@ -106,7 +314,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 total += w[i] * xi
         return total
 
-    @njit(cache=True)
+    @_kernel
     def _matvec(P, x):  # column accumulation: px[a] ascends in b, skipping exact zeros
         f = x.shape[0]
         px = np.zeros(f)
@@ -117,28 +325,30 @@ if njit is not None:  # all kernels below compile lazily on first call
                     px[a] += xb * P[a, b]
         return px
 
-    @njit(cache=True)
-    def _diag_cap(P):  # row-then-column scaling per ascending row, as in numpy
+    @_kernel
+    def _diag_cap(
+        P, cap=PRECISION_DIAGONAL_CAP
+    ):  # row-then-column scaling per ascending row, as in numpy
         f = P.shape[0]
         for i in range(f):
-            if P[i, i] > _DIAG_CAP:
-                ratio = np.sqrt(_DIAG_CAP / P[i, i])
+            if P[i, i] > cap:
+                ratio = np.sqrt(cap / P[i, i])
                 for b in range(f):
                     P[i, b] *= ratio
                 for a in range(f):
                     P[a, i] *= ratio
 
-    @njit(cache=True)
+    @_kernel
     def _dist_lw(p):
-        if p <= 0.5:
+        if p <= DIST_GATE_LO:
             return 1.0
-        if p >= 0.85:
+        if p >= DIST_GATE_HI:
             return 0.0
-        return (0.85 - p) / 0.35
+        return (DIST_GATE_HI - p) / DIST_GATE_WIDTH
 
-    @njit(cache=True)
+    @_kernel
     def _quad_form_nb(P, x):
-        px = _matvec(P, x)
+        px = _matvec(P=P, x=x)
         total = 0.0
         for i in range(x.shape[0]):
             xi = x[i]
@@ -146,7 +356,22 @@ if njit is not None:  # all kernels below compile lazily on first call
                 total += xi * px[i]
         return total
 
-    @njit(cache=True)
+    @_kernel
+    def _control_onset_nb(P, weights, delta, p0, novelty_floor):
+        # Twin of fusion._control_onset. Only the scratch delta is consumed.
+        dormant = trained = False
+        for col in range(len(delta)):
+            if delta[col] != 0.0:
+                if weights[col] == 0.0 and np.count_nonzero(P[col]) == 1:
+                    delta[col] = 0.0
+                    dormant = True
+                else:
+                    trained = True
+        if not (dormant and trained):
+            return True, False
+        return _quad_form_nb(P=P, x=delta) / p0 > novelty_floor, True
+
+    @_kernel
     def _ctrl_novelty_excess_nb(P, phi_ctrl, p0, d):
         n2 = 0.0
         for kk in range(1, 1 + 2 * d):
@@ -154,20 +379,28 @@ if njit is not None:  # all kernels below compile lazily on first call
             n2 += fk * fk
         if n2 <= 0.0:
             return 0.0
-        q = _quad_form_nb(P, phi_ctrl)
+        q = _quad_form_nb(P=P, x=phi_ctrl)
         if q <= 0.0:
             return 0.0
-        return q / (p0 * n2) - _EPI_NOVELTY_FLOOR
+        return q / (p0 * n2) - EPI_NOVELTY_FLOOR
 
-    @njit(cache=True)
-    def _active_ctrl_novelty_nb(P, avg_phi, phi_nov, roles, rj, j, d):
+    @_kernel
+    def _edge_allowed(input_mask, j, k):
+        return input_mask.shape[0] == 0 or input_mask[j, k]
+
+    @_kernel
+    def _active_ctrl_novelty_nb(P, avg_phi, phi_nov, roles, rj, j, d, input_mask):
         p0 = P[1 + j, 1 + j]
         if not (p0 > 1e-12):
             return 0.0
         for kk in range(phi_nov.shape[0]):
             phi_nov[kk] = 0.0
         for k in range(d):
-            if roles[k] == _ROLE_CONTROL and _can_drive(_ROLE_CONTROL, rj):
+            if (
+                roles[k] == ROLE_CONTROL
+                and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                and _edge_allowed(input_mask, j, k)
+            ):
                 phi_nov[1 + k] = avg_phi[1 + k]
                 phi_nov[1 + d + k] = avg_phi[1 + d + k]
         n2 = 0.0
@@ -176,7 +409,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             n2 += fk * fk
         if n2 <= 0.0:
             return 0.0
-        px = _matvec(P, phi_nov)
+        px = _matvec(P=P, x=phi_nov)
         quad = 0.0
         cross = 0.0
         for a in range(phi_nov.shape[0]):
@@ -190,79 +423,186 @@ if njit is not None:  # all kernels below compile lazily on first call
         lev = 2.0 * cross + quad
         if lev <= 0.0:
             return 0.0
-        return lev / (p0 * n2) - _EPI_NOVELTY_FLOOR
+        return lev / (p0 * n2) - EPI_NOVELTY_FLOOR
 
-    @njit(cache=True)
+    @_kernel
+    def _inactive_binary_ctrl_novelty_nb(
+        P,
+        avg_phi,
+        phi_bar,
+        e_flip,
+        binary,
+        roles,
+        obs_mean,
+        first,
+        scale,
+        feat_scale,
+        asinh_knee,
+        rj,
+        j,
+        d,
+        input_mask,
+    ):
+        p0 = P[1 + j, 1 + j]
+        if not (p0 > 1e-12):
+            return 0.0
+        any_low = False
+        for k in range(d):
+            if (
+                binary[k]
+                and roles[k] == ROLE_CONTROL
+                and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                and _edge_allowed(input_mask, j, k)
+                and (avg_phi[1 + k] < 0.5 or avg_phi[1 + d + k] < 0.5)
+            ):
+                any_low = True
+                break
+        if not any_low:
+            return 0.0
+        nf_r = phi_bar.shape[0]
+        for kk in range(nf_r):
+            phi_bar[kk] = 0.0
+            e_flip[kk] = 0.0
+        phi_bar[0] = 1.0
+        fi_j = first[j]
+        sc_j = scale[j]
+        fs_j = feat_scale[j]
+        ps_j = fs_j if rj == ROLE_EXOGENOUS else sc_j
+        knee_j = asinh_knee[j]
+        om_j = obs_mean[j]
+        ref_j = om_j if np.isfinite(om_j) else fi_j
+        for k in range(d):
+            rk = roles[k]
+            if (
+                k == j
+                or not _can_drive(src_role=rk, dst_role=rj)
+                or not _edge_allowed(input_mask, j, k)
+            ):
+                continue
+            if rk == ROLE_CONTROL:
+                phi_bar[1 + k] = avg_phi[1 + k]
+                phi_bar[1 + d + k] = avg_phi[1 + d + k]
+            elif (
+                not binary[k]
+                and np.isfinite(obs_mean[k])
+                and np.isfinite(first[k])
+                and scale[k] > 0.0
+            ):
+                om_k = obs_mean[k]
+                fi_k = first[k]
+                fs_k = feat_scale[k]
+                ps_k = fs_k if rk == ROLE_EXOGENOUS else scale[k]
+                if abs(fi_k - fi_j) <= 10.0 * ps_j and ps_k <= 5.0 * ps_j and ps_j <= 5.0 * ps_k:
+                    phi_bar[1 + k] = (
+                        np.arcsinh(_normalized_delta(value=om_k, reference=ref_j, scale=ps_j)) / 3.0
+                    )
+                else:
+                    knee_k = asinh_knee[k]
+                    u_k = _normalized_delta(value=om_k, reference=fi_k, scale=fs_k)
+                    phi_bar[1 + k] = (knee_k / 3.0) * np.arcsinh(u_k / knee_k)
+        if np.isfinite(om_j) and np.isfinite(fi_j) and sc_j > 0.0:
+            phi_bar[nf_r - 1] = (knee_j / 3.0) * np.arcsinh(
+                _normalized_delta(value=om_j, reference=fi_j, scale=fs_j) / knee_j
+            )
+        p_bar = _matvec(P=P, x=phi_bar)
+        n2 = 0.0
+        best_single = 0.0
+        for k in range(d):
+            if (
+                binary[k]
+                and roles[k] == ROLE_CONTROL
+                and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                and _edge_allowed(input_mask, j, k)
+            ):
+                du_lvl = 1.0 - avg_phi[1 + k]
+                du_lag = 1.0 - avg_phi[1 + d + k]
+                if du_lvl > 0.5 or du_lag > 0.5:
+                    grad = du_lvl * p_bar[1 + k] + du_lag * p_bar[1 + d + k]
+                    p_kk = P[1 + k, 1 + k]
+                    q_k = (
+                        du_lvl * du_lvl * p_kk
+                        + 2.0 * du_lvl * du_lag * P[1 + k, 1 + d + k]
+                        + du_lag * du_lag * P[1 + d + k, 1 + d + k]
+                    )
+                    drop_k = -2.0 * grad - q_k
+                    if drop_k > 0.0 or (grad < -1e-12 and 0.35 * p0 < p_kk < 0.999 * p0):
+                        nk2 = du_lvl * du_lvl + du_lag * du_lag
+                        if drop_k > 0.0:
+                            cand_k = drop_k / (p0 * nk2)
+                            if cand_k > best_single:
+                                best_single = cand_k
+                        e_flip[1 + k] = du_lvl
+                        e_flip[1 + d + k] = du_lag
+                        n2 += nk2
+        if n2 <= 0.0:
+            return 0.0
+        p_flip = _matvec(P=P, x=e_flip)
+        cross = 0.0
+        quad = 0.0
+        for a in range(nf_r):
+            ea = e_flip[a]
+            if ea != 0.0:
+                cross += ea * p_bar[a]
+                quad += ea * p_flip[a]
+        drop = -2.0 * cross - quad
+        denom = n2 if n2 < 2.0 else 2.0
+        comb = (drop / (p0 * denom)) if drop > 0.0 else 0.0
+        best = comb if comb > best_single else best_single
+        if best <= 0.0:
+            return 0.0
+        return best - EPI_NOVELTY_FLOOR
+
+    @_kernel
     def _rls_k(w, P, x, y, forget, error_clip, learn_weight):
         if not (learn_weight > 0.0):  # NaN-safe: NaN or <= 0 skips the update
             return
         f = x.shape[0]
+        w_eff = 1.0 if learn_weight >= 1.0 else learn_weight
+        eff_forget = forget if w_eff >= 1.0 else (1.0 - w_eff * (1.0 - forget))
         px = _matvec(P, x)
-        if learn_weight >= 1.0:
-            den = 1.0
-            for a in range(f):
-                xa = x[a]
-                if xa != 0.0:
-                    den += xa * px[a]
-            if den < 1e-12:
-                den = 1e-12
-            error = y - _dot(w, x)
-            if error_clip == error_clip:  # NaN sentinel disables clipping
-                if error > error_clip:
-                    error = error_clip
-                elif error < -error_clip:
-                    error = -error_clip
-            step_scale = error / den
-            for a in range(f):
-                w[a] += px[a] * step_scale
-            for a in range(f):
-                pa = px[a]
-                if pa == 0.0:
-                    if forget != 1.0:
-                        for b in range(f):
-                            P[a, b] = P[a, b] / forget
-                else:
-                    for b in range(f):
-                        P[a, b] = (P[a, b] - pa * px[b] / den) / forget
-        else:
-            q = 0.0
-            for a in range(f):
-                xa = x[a]
-                if xa != 0.0:
-                    q += xa * px[a]
-            den = 1.0 + learn_weight * q
-            if den < 1e-12:
-                den = 1e-12
-            error = y - _dot(w, x)
-            if error_clip == error_clip:
-                if error > error_clip:
-                    error = error_clip
-                elif error < -error_clip:
-                    error = -error_clip
-            step_scale = (learn_weight * error) / den
-            for a in range(f):
-                w[a] += px[a] * step_scale
-            eff_forget = 1.0 - learn_weight * (1.0 - forget)
-            w_over_den = learn_weight / den
-            for a in range(f):
-                pa = px[a]
-                if pa == 0.0:
-                    if eff_forget != 1.0:
-                        for b in range(f):
-                            P[a, b] = P[a, b] / eff_forget
-                else:
-                    for b in range(f):
-                        P[a, b] = (P[a, b] - pa * px[b] * w_over_den) / eff_forget
+        q = 0.0
+        for a in range(f):
+            xa = x[a]
+            if xa != 0.0:
+                q += xa * px[a]
+        den = eff_forget + w_eff * q
+        if den < RLS_DENOMINATOR_FLOOR:
+            den = RLS_DENOMINATOR_FLOOR
+        error = y - _dot(w=w, x=x)
+        if error_clip == error_clip:  # NaN sentinel disables clipping
+            if error > error_clip:
+                error = error_clip
+            elif error < -error_clip:
+                error = -error_clip
+        step_scale = (w_eff * error) / den
+        for a in range(f):
+            w[a] += px[a] * step_scale
+        if q > RLS_DENOMINATOR_FLOOR and np.isfinite(q) and np.isfinite(den):
+            alpha = (w_eff - (1.0 - eff_forget) / q) / den
+            if alpha != 0.0 and np.isfinite(alpha):
+                all_fin = True
+                for a in range(f):
+                    if not np.isfinite(px[a]):
+                        all_fin = False
+                        break
+                if all_fin:
+                    for a in range(f):
+                        pa = px[a]
+                        if pa != 0.0:
+                            for b in range(f):
+                                pb = px[b]
+                                if pb != 0.0:
+                                    P[a, b] -= (pa * pb) * alpha
         _diag_cap(P)
         for a in range(f):
             for b in range(f):
                 v = P[a, b]
-                if v > _PRECISION_CAP:
-                    P[a, b] = _PRECISION_CAP
-                elif v < -_PRECISION_CAP:
-                    P[a, b] = -_PRECISION_CAP
+                if v > PRECISION_CAP:
+                    P[a, b] = PRECISION_CAP
+                elif v < -PRECISION_CAP:
+                    P[a, b] = -PRECISION_CAP
 
-    @njit(cache=True)
+    @_kernel
     def _nlms(w, x, y, lr):
         f = x.shape[0]
         error = y - _dot(w, x)
@@ -271,13 +611,13 @@ if njit is not None:  # all kernels below compile lazily on first call
         elif error < -20.0:
             error = -20.0
         den = 1.0 + _dot(x, x)
-        num = lr * error
+        num = min(lr, LEARNING_LIMIT) * error
         for q in range(f):
             w[q] += (num * x[q]) / den
 
     # ---- ring readers / seasonal helpers (mirrors of echo.ensemble) -----
 
-    @njit(cache=True)
+    @_kernel
     def _hv(history, stamps, index, j, fallback):
         if index < 0:
             return fallback
@@ -289,21 +629,21 @@ if njit is not None:  # all kernels below compile lazily on first call
             return fallback
         return v
 
-    @njit(cache=True)
+    @_kernel
     def _eff_stride(period, width, base_stride):
         if period == 1440:
             return base_stride
         s = (period + width // 2) // width
         return s if s >= 1 else 1
 
-    @njit(cache=True)
+    @_kernel
     def _scale_decay(period, base_val, floor_val):
         if period == 1440:
             return base_val
         v = base_val * (period / 1440.0)
         return v if v >= floor_val else floor_val
 
-    @njit(cache=True)
+    @_kernel
     def _fast_horizon_index(hs, period):
         n = hs.shape[0]
         target = period / 36.0
@@ -325,21 +665,21 @@ if njit is not None:  # all kernels below compile lazily on first call
                 best_i = i
         return best_i
 
-    @njit(cache=True)
+    @_kernel
     def _can_drive(src_role, dst_role):
-        if dst_role == _ROLE_CONTROL:
+        if dst_role == ROLE_CONTROL:
             return False
-        if dst_role == _ROLE_EXOGENOUS:
-            return src_role == _ROLE_EXOGENOUS
-        if dst_role == _ROLE_STATE:
-            return src_role != _ROLE_SINK
+        if dst_role == ROLE_EXOGENOUS:
+            return src_role == ROLE_EXOGENOUS
+        if dst_role == ROLE_STATE:
+            return src_role != ROLE_SINK
         return True
 
-    @njit(cache=True)
+    @_kernel
     def _day_weights(history, stamps, scale, binary, roles, t, period, target_role):
         d = scale.shape[0]
-        exo_only = target_role == _ROLE_EXOGENOUS
-        allow_sink_fallback = target_role == _ROLE_SINK
+        exo_only = target_role == ROLE_EXOGENOUS
+        allow_sink_fallback = target_role == ROLE_SINK
         l0 = period // 24
         if l0 < 1:
             l0 = 1
@@ -364,51 +704,51 @@ if njit is not None:  # all kernels below compile lazily on first call
             for c in range(d):
                 rc = roles[c]
                 if exo_only:
-                    if rc != _ROLE_EXOGENOUS or binary[c]:
+                    if rc != ROLE_EXOGENOUS or binary[c]:
                         continue
                 else:
-                    if (rc != _ROLE_STATE and rc != _ROLE_EXOGENOUS) or binary[c]:
+                    if (rc != ROLE_STATE and rc != ROLE_EXOGENOUS) or binary[c]:
                         continue
                 xn = _hv(history, stamps, t, c, np.nan)
                 xb = _hv(history, stamps, b, c, np.nan)
                 if not (np.isfinite(xn) and np.isfinite(xb)):
                     continue
                 d_val = abs(xn - xb) / scale[c]
-                if d_val > 4.0:
-                    d_val = 4.0
+                if d_val > ANALOG_DISTANCE_CAP:
+                    d_val = ANALOG_DISTANCE_CAP
                 total += d_val
                 n += 1
                 for lag in shape_lags:
                     pn = _hv(history, stamps, t - lag, c, xn)
                     pb = _hv(history, stamps, b - lag, c, xb)
                     d2 = abs((xn - pn) - (xb - pb)) / scale[c]
-                    if d2 > 4.0:
-                        d2 = 4.0
+                    if d2 > ANALOG_DISTANCE_CAP:
+                        d2 = ANALOG_DISTANCE_CAP
                     total += d2
                     n += 1
             if n == 0:
                 for c in range(d):
                     rc = roles[c]
                     if exo_only:
-                        if rc != _ROLE_EXOGENOUS:
+                        if rc != ROLE_EXOGENOUS:
                             continue
-                    elif rc == _ROLE_SINK:
+                    elif rc == ROLE_SINK:
                         continue
-                    xn = _hv(history, stamps, t, c, np.nan)
-                    xb = _hv(history, stamps, b, c, np.nan)
+                    xn = _hv(history=history, stamps=stamps, index=t, j=c, fallback=np.nan)
+                    xb = _hv(history=history, stamps=stamps, index=b, j=c, fallback=np.nan)
                     if not (np.isfinite(xn) and np.isfinite(xb)):
                         continue
                     d_val = abs(xn - xb) / scale[c]
-                    if d_val > 4.0:
-                        d_val = 4.0
+                    if d_val > ANALOG_DISTANCE_CAP:
+                        d_val = ANALOG_DISTANCE_CAP
                     total += d_val
                     n += 1
                     for lag in shape_lags:
-                        pn = _hv(history, stamps, t - lag, c, xn)
-                        pb = _hv(history, stamps, b - lag, c, xb)
+                        pn = _hv(history=history, stamps=stamps, index=t - lag, j=c, fallback=xn)
+                        pb = _hv(history=history, stamps=stamps, index=b - lag, j=c, fallback=xb)
                         d2 = abs((xn - pn) - (xb - pb)) / scale[c]
-                        if d2 > 4.0:
-                            d2 = 4.0
+                        if d2 > ANALOG_DISTANCE_CAP:
+                            d2 = ANALOG_DISTANCE_CAP
                         total += d2
                         n += 1
             if n == 0 and allow_sink_fallback:
@@ -418,16 +758,16 @@ if njit is not None:  # all kernels below compile lazily on first call
                     if not (np.isfinite(xn) and np.isfinite(xb)):
                         continue
                     d_val = abs(xn - xb) / scale[c]
-                    if d_val > 4.0:
-                        d_val = 4.0
+                    if d_val > ANALOG_DISTANCE_CAP:
+                        d_val = ANALOG_DISTANCE_CAP
                     total += d_val
                     n += 1
                     for lag in shape_lags:
                         pn = _hv(history, stamps, t - lag, c, xn)
                         pb = _hv(history, stamps, b - lag, c, xb)
                         d2 = abs((xn - pn) - (xb - pb)) / scale[c]
-                        if d2 > 4.0:
-                            d2 = 4.0
+                        if d2 > ANALOG_DISTANCE_CAP:
+                            d2 = ANALOG_DISTANCE_CAP
                         total += d2
                         n += 1
             if n > 0:
@@ -461,7 +801,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             conf = 1.0 - best / mavg
         return weights, conf
 
-    @njit(cache=True)
+    @_kernel
     def _analog(history, stamps, t, j, horizon, anchor, weights, period):
         rem = horizon % period
         if rem == 0:
@@ -488,13 +828,13 @@ if njit is not None:  # all kernels below compile lazily on first call
             return 0.0, 0.0
         return num / den, best_v
 
-    @njit(cache=True)
+    @_kernel
     def _seasons(history, stamps, t, j, horizon, anchor, period):
         rem = horizon % period
-        vals = np.empty(7)
-        bases = np.empty(7)
+        vals = np.empty(SEASONAL_CYCLES)
+        bases = np.empty(SEASONAL_CYCLES)
         n = 0
-        for days in range(1, 8):
+        for days in range(1, SEASONAL_CYCLES + 1):
             b = t - days * period
             k = (t + rem - days * period) if rem > 0 else b
             v = _hv(history, stamps, k, j, np.nan)
@@ -509,17 +849,20 @@ if njit is not None:  # all kernels below compile lazily on first call
         median = anchor
         mbase = anchor
         if n > 0:
-            median = np.median(vals[:n].copy())
-            mbase = np.median(bases[:n].copy())
-        return day, median, anchor + day - base, anchor + median - mbase, base, mbase, n / 7.0
+            median = _sample_median(values=vals[:n])
+            mbase = _sample_median(values=bases[:n])
+        dc = _seasonal_change(anchor=anchor, level=day, base=base)
+        mc = _seasonal_change(anchor=anchor, level=median, base=mbase)
+        return day, median, dc, mc, base, mbase, n / float(SEASONAL_CYCLES)
 
-    @njit(cache=True)
+    @_kernel
     def _ar_features(history, stamps, t, j, scale, anchor):
-        ax = np.zeros(9)
+        ax = np.zeros(AR_FEATURES)
         ax[0] = 1.0
-        lags = (1, 2, 3, 5, 10, 20, 40, 60)
-        for q in range(8):
-            v = (anchor - _hv(history, stamps, t - lags[q], j, anchor)) / scale
+        for q, lag in enumerate(AR_LAGS):
+            v = (
+                anchor - _hv(history=history, stamps=stamps, index=t - lag, j=j, fallback=anchor)
+            ) / scale
             if v > 30.0:
                 v = 30.0
             elif v < -30.0:
@@ -527,7 +870,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             ax[1 + q] = v
         return ax
 
-    @njit(cache=True)
+    @_kernel
     def _context(
         history,
         ages,
@@ -545,10 +888,10 @@ if njit is not None:  # all kernels below compile lazily on first call
         period,
     ):
         anchor = _hv(history, stamps, t, j, np.nan)
-        ax = np.zeros(9)
+        ax = np.zeros(AR_FEATURES)
         dx = np.zeros(2 * width + 2)
         ex = np.zeros(24)
-        sx = np.zeros(18)
+        sx = np.zeros(S_FEATURES)
         if not np.isfinite(anchor):
             return ax, dx, ex, sx, 0.0, 0.0, False
         ax = _ar_features(history, stamps, t, j, scale, anchor)
@@ -628,16 +971,17 @@ if njit is not None:  # all kernels below compile lazily on first call
         slags = (3, 5, 20)
         for q in range(3):
             sx[15 + q] = (anchor - _hv(history, stamps, t - slags[q], j, anchor)) / scale
-        for q in range(1, 18):
+        for q in range(1, S_FEATURES):
             if sx[q] > 30.0:
                 sx[q] = 30.0
             elif sx[q] < -30.0:
                 sx[q] = -30.0
-        return ax, dx, ex, sx, anchor, first + scale * mean, True
+        physical_mean = _physical_value(reference=first, scale=scale, offset=mean)
+        return ax, dx, ex, sx, anchor, physical_mean, True
 
     # ---- fused ensemble step (mirror of echo.ensemble.step) --------------
 
-    @njit(cache=True)
+    @_kernel
     def _ensemble_fused(
         s_tuple,
         raw,
@@ -688,12 +1032,15 @@ if njit is not None:  # all kernels below compile lazily on first call
             labels,
             period,
             period_score,
+            issued_scale,
         ) = s_tuple
         d = last.shape[0]
         h_count = hs.shape[0]
-        fast_idx = _fast_horizon_index(hs, 1440)
+        fast_idx = _fast_horizon_index(hs=hs, period=1440)
         span = stamps.shape[0]
         issued_span = issued.shape[0]
+        if t:
+            issued_scale[(t - 1) % issued_span] &= ISSUED_SCALE_MASK
         accepted = np.zeros(d, np.bool_)
         for j in range(d):
             v = raw[j]
@@ -702,17 +1049,17 @@ if njit is not None:  # all kernels below compile lazily on first call
             packet_buffer[j, packets[j] % 9] = v
             packets[j] += 1
             n = min(9, packets[j])
-            vals = packet_buffer[j, :n].copy()
-            med = np.median(vals)
-            mad = np.median(np.abs(vals - med))
+            vals = packet_buffer[j, :n]
+            med = _sample_median(values=vals)
+            mad = _sample_median(values=vals, center=med)
             limit = max(20.0 * 1.4826 * mad, 4.0 * abs(med), 1e-9)
             rj = roles[j]
             if (
                 gate
                 and not binary[j]
-                and rj != _ROLE_CONTROL
-                and rj != _ROLE_SINK
-                and n >= 5
+                and rj != ROLE_CONTROL
+                and rj != ROLE_SINK
+                and n >= MIN_GATE_PACKETS
                 and abs(v - med) > limit
             ):
                 rejections[j] += 1
@@ -720,7 +1067,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             accepted[j] = True
             if not np.isfinite(last[j]):
                 first[j] = v
-                scale[j] = max(0.05 * abs(v), 0.1)
+                scale[j] = _observation_scale(value=v)
         for h in range(h_count):
             origin = t - hs[h]
             if origin < 0:
@@ -742,13 +1089,20 @@ if njit is not None:  # all kernels below compile lazily on first call
                 pj = period[j]
                 rj = roles[j]
                 dw_mode = (
-                    _ROLE_EXOGENOUS
-                    if rj == _ROLE_EXOGENOUS
-                    else (_ROLE_SINK if rj == _ROLE_SINK else _ROLE_STATE)
+                    ROLE_EXOGENOUS
+                    if rj == ROLE_EXOGENOUS
+                    else (ROLE_SINK if rj == ROLE_SINK else ROLE_STATE)
                 )
                 if pj != dw_p_o or dw_mode != dw_m_o:
                     dwo, cfo = _day_weights(
-                        history, stamps, scale, binary, roles, origin, pj, dw_mode
+                        history=history,
+                        stamps=stamps,
+                        scale=scale,
+                        binary=binary,
+                        roles=roles,
+                        t=origin,
+                        period=pj,
+                        target_role=dw_mode,
                     )
                     dw_p_o = pj
                     dw_m_o = dw_mode
@@ -785,18 +1139,19 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if lw_j < 1.0:
                     alpha *= lw_j
                 issued_row = issued[origin % issued_span, h, j]
-                for k in range(11):
-                    p = issued_row[k]
+                code = issued_scale[origin % issued_span, h, j]
+                for k in range(ISSUED_ARMS):
+                    p = _unscale_forecast(value=np.float64(issued_row[k]), code=code, arm=k)
                     if not np.isfinite(p):
                         p = anchor
-                    loss = abs(actual - p)
+                    loss = min(F64_MAX, abs(actual - p))
                     if risk_count[h, j] == 0:
                         risk[h, j, k] = loss
                     else:
                         risk[h, j, k] += (loss - risk[h, j, k]) * alpha
                 risk_count[h, j] += 1
                 risk_time[h, j] = t
-                ar_hl = _scale_decay(pj, _AR_HALF_LIFE, 96.0)
+                ar_hl = _scale_decay(period=pj, base_val=AR_HALF_LIFE, floor_val=96.0)
                 if 8.0 * h_val > ar_hl:
                     ar_hl = 8.0 * h_val
                 hl = _scale_decay(pj, half_life, 480.0)
@@ -804,47 +1159,48 @@ if njit is not None:  # all kernels below compile lazily on first call
                     hl = 16.0 * h_val
                 forget_ar_j = np.exp(-np.log(2.0) / ar_hl)
                 forget_half_j = np.exp(-np.log(2.0) / hl)
+                residual = _normalized_delta(value=actual, reference=anchor, scale=scale[j])
                 _rls_k(
-                    n_weights[h, j],
-                    n_inverse[h, j],
-                    ax,
-                    (actual - anchor) / scale[j],
-                    forget_ar_j,
-                    20.0,
-                    lw_j,
+                    w=n_weights[h, j],
+                    P=n_inverse[h, j],
+                    x=ax,
+                    y=residual,
+                    forget=forget_ar_j,
+                    error_clip=20.0,
+                    learn_weight=lw_j,
                 )
                 _nlms(
-                    d_weights[h, j],
-                    dx,
-                    (actual - first[j]) / scale[j],
-                    lr if lw_j >= 1.0 else lr * lw_j,
+                    w=d_weights[h, j],
+                    x=dx,
+                    y=_normalized_delta(value=actual, reference=first[j], scale=scale[j]),
+                    lr=lr if lw_j >= 1.0 else lr * lw_j,
                 )
                 _rls_k(
-                    e_weights[h, j],
-                    e_inverse[h, j],
-                    ex,
-                    (actual - mean) / scale[j],
-                    1.0,
-                    np.nan,
-                    lw_j,
+                    w=e_weights[h, j],
+                    P=e_inverse[h, j],
+                    x=ex,
+                    y=_normalized_delta(value=actual, reference=mean, scale=scale[j]),
+                    forget=1.0,
+                    error_clip=LEARNING_LIMIT,
+                    learn_weight=lw_j,
                 )
                 _rls_k(
-                    a_weights[h, j],
-                    a_inverse[h, j],
-                    sx,
-                    (actual - anchor) / scale[j],
-                    forget_half_j,
-                    20.0,
-                    lw_j,
+                    w=a_weights[h, j],
+                    P=a_inverse[h, j],
+                    x=sx,
+                    y=residual,
+                    forget=forget_half_j,
+                    error_clip=20.0,
+                    learn_weight=lw_j,
                 )
                 _rls_k(
-                    c_weights[h, j],
-                    c_inverse[h, j],
-                    sx,
-                    (actual - anchor) / scale[j],
-                    1.0,
-                    20.0,
-                    lw_j,
+                    w=c_weights[h, j],
+                    P=c_inverse[h, j],
+                    x=sx,
+                    y=residual,
+                    forget=1.0,
+                    error_clip=20.0,
+                    learn_weight=lw_j,
                 )
                 labels[h, j] += 1
         for j in range(d):
@@ -878,12 +1234,21 @@ if njit is not None:  # all kernels below compile lazily on first call
             pj = period[j]
             rj = roles[j]
             dw_mode = (
-                _ROLE_EXOGENOUS
-                if rj == _ROLE_EXOGENOUS
-                else (_ROLE_SINK if rj == _ROLE_SINK else _ROLE_STATE)
+                ROLE_EXOGENOUS
+                if rj == ROLE_EXOGENOUS
+                else (ROLE_SINK if rj == ROLE_SINK else ROLE_STATE)
             )
             if pj != dw_p_t or dw_mode != dw_m_t:
-                dwt, cft = _day_weights(history, stamps, scale, binary, roles, t, pj, dw_mode)
+                dwt, cft = _day_weights(
+                    history=history,
+                    stamps=stamps,
+                    scale=scale,
+                    binary=binary,
+                    roles=roles,
+                    t=t,
+                    period=pj,
+                    target_role=dw_mode,
+                )
                 dw_p_t = pj
                 dw_m_t = dw_mode
             anchor = last[j]
@@ -908,19 +1273,29 @@ if njit is not None:  # all kernels below compile lazily on first call
                     pj,
                 )
                 day, med, dc, mc, _b, _mb, _sp = _seasons(history, stamps, t, j, hs[h], anchor, pj)
-                pred = np.empty(11)
+                pred = np.empty(shape=ISSUED_ARMS + 1)
                 pred[0] = anchor
                 pred[1] = day
                 pred[2] = med
-                pred[3] = anchor + scale[j] * _dot(n_weights[h, j], ax)
-                pred[4] = first[j] + scale[j] * _dot(d_weights[h, j], dx)
-                pred[5] = mean + scale[j] * _dot(e_weights[h, j], ex)
-                pred[6] = anchor + scale[j] * _dot(a_weights[h, j], sx)
-                pred[7] = anchor + scale[j] * _dot(c_weights[h, j], sx)
+                pred[3] = _physical_value(
+                    reference=anchor, scale=scale[j], offset=_dot(w=n_weights[h, j], x=ax)
+                )
+                pred[4] = _physical_value(
+                    reference=first[j], scale=scale[j], offset=_dot(w=d_weights[h, j], x=dx)
+                )
+                pred[5] = _physical_value(
+                    reference=mean, scale=scale[j], offset=_dot(w=e_weights[h, j], x=ex)
+                )
+                pred[6] = _physical_value(
+                    reference=anchor, scale=scale[j], offset=_dot(w=a_weights[h, j], x=sx)
+                )
+                pred[7] = _physical_value(
+                    reference=anchor, scale=scale[j], offset=_dot(w=c_weights[h, j], x=sx)
+                )
                 pred[8] = dc
                 pred[9] = mc
-                pred[10] = anchor + scale[j] * sx[12]
-                for k in range(11):
+                pred[10] = _physical_value(reference=anchor, scale=scale[j], offset=sx[12])
+                for k in range(ISSUED_ARMS):
                     if binary[j]:
                         if pred[k] > 1.0:
                             pred[k] = 1.0
@@ -933,33 +1308,33 @@ if njit is not None:  # all kernels below compile lazily on first call
                             pred[k] = hi
                         elif pred[k] < lo:
                             pred[k] = lo
-                    current[k, h, j] = pred[k]
-                    issued[t % issued_span, h, j, k] = pred[k]
                 estimate = anchor
                 if risk_count[h, j] > 0:
                     profile = risk[h, j].copy()
+                    factor = 1.0
                     if lam > 0.0 and h > fast_idx and risk_count[fast_idx, j] > 0:
-                        b_hot = np.min(risk[h, j])
-                        if b_hot < 1e-12:
-                            b_hot = 1e-12
-                        b_fast = np.min(risk[fast_idx, j])
-                        if b_fast < 1e-12:
-                            b_fast = 1e-12
-                        for k in range(11):
-                            profile[k] = b_hot * (
-                                (1.0 - lam) * risk[h, j, k] / b_hot
-                                + lam * risk[fast_idx, j, k] / b_fast
-                            )
+                        factor = _mixed_risk(profile=profile, fast=risk[fast_idx, j], lam=lam)
                     best = np.min(profile)
-                    temperature = max(0.10 * best, 0.001 * scale[j], 1e-10)
+                    temperature = max(0.10 * best, factor * 0.001 * scale[j], factor * 1e-10)
                     num = 0.0
                     den = 0.0
-                    for k in range(11):
+                    rescale = max(abs(anchor), span_lim) > F64_MAX / 64
+                    for k in range(ISSUED_ARMS):
                         w = np.exp(max(-50.0, -(profile[k] - best) / temperature))
+                        if rescale:
+                            w *= 0.0625
                         num += w * pred[k]
                         den += w
                     estimate = num / den
-                current[11, h, j] = estimate
+                    if rescale:
+                        estimate = min(F64_MAX, max(-F64_MAX, estimate))
+                pred[ISSUED_ARMS] = estimate
+                code = _scale_forecasts(values=pred)
+                issued_scale[t % issued_span, h, j] = code
+                for k in range(ISSUED_ARMS):
+                    current[k, h, j] = pred[k]
+                    issued[t % issued_span, h, j, k] = pred[k]
+                current[ISSUED_ARMS, h, j] = pred[ISSUED_ARMS]
         return current
 
     # ---- ensemble wrapper (same argument contract as echo.ensemble.step) --
@@ -984,53 +1359,51 @@ if njit is not None:  # all kernels below compile lazily on first call
         learn_weights: npt.NDArray[np.float64] | None = None,
     ) -> npt.NDArray[np.float32]:
         """Numba twin of :func:`echo.ensemble.step` (same signature, same order)."""
-        from echo.ensemble import state_arrays
-
-        eff_roles = _default_roles(binary) if roles is None else roles
+        eff_roles = _default_roles(binary=binary) if roles is None else roles
         use_lw = learn_weights is not None
         lw_arr = learn_weights if learn_weights is not None else np.ones(len(raw), dtype=np.float64)
         return _ensemble_fused(
-            tuple(state_arrays(s).values()),
-            raw,
-            t,
-            binary,
-            eff_roles,
-            hs,
-            width,
-            stride,
-            lr,
-            half_life,
-            risk_decay,
-            gate,
-            fourier,
-            adj,
-            lam,
-            fast_decay,
-            lw_arr,
-            use_lw,
+            s_tuple=_pack_state(state=s),
+            raw=raw,
+            t=t,
+            binary=binary,
+            roles=eff_roles,
+            hs=hs,
+            width=width,
+            stride=stride,
+            lr=lr,
+            half_life=half_life,
+            risk_decay=risk_decay,
+            gate=gate,
+            fourier=fourier,
+            adj=adj,
+            lam=lam,
+            fast_decay=fast_decay,
+            learn_weights=lw_arr,
+            use_lw=use_lw,
         )
 
     # ---- coupled layer (mirror of echo.coupled kernels) --------------------
 
-    @njit(cache=True)
+    @_kernel
     def _softmin_grid(prof, scale_j):
         best_g = prof[0]
-        for gi in range(1, _SHRINK_GRID.shape[0]):
+        for gi in range(1, len(SHRINK_GRID)):
             if prof[gi] < best_g:
                 best_g = prof[gi]
-        if prof[4] <= 1.01 * best_g or prof[5] <= 1.001 * best_g:
+        if prof[FULL_GAIN_INDEX] <= 1.01 * best_g or prof[-1] <= 1.001 * best_g:
             return 1.0
         temp_g = max(0.08 * best_g, 0.001 * scale_j, 1e-10)
         gn = 0.0
         gd = 0.0
-        for gi in range(_SHRINK_GRID.shape[0]):
+        for gi in range(len(SHRINK_GRID)):
             wg = np.exp(max(-50.0, -(prof[gi] - best_g) / temp_g))
-            gn += wg * _SHRINK_GRID[gi]
+            gn += wg * SHRINK_GRID[gi]
             gd += wg
         return gn / gd
 
-    @njit(cache=True)
-    def _admit(cpl_tuple, raw, binary, roles, t, base_tuple, fus_tuple, use_fusion):
+    @_kernel
+    def _admit(cpl_tuple, raw, binary, roles, t, base_tuple, fus_tuple, use_fusion, input_mask):
         (
             buffer_,
             raw_count,
@@ -1064,6 +1437,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             pending_count,
             _ewma_fast,
             _ewma_slow,
+            _forecast_ring,
         ) = cpl_tuple
         first = base_tuple[5]
         scale = base_tuple[6]
@@ -1095,23 +1469,23 @@ if njit is not None:  # all kernels below compile lazily on first call
             rj = roles[j]
             if binary[j]:
                 if np.isfinite(v) and (v == 0.0 or v == 1.0) and use_fusion and t >= 0:
-                    max_lag = 12 if rj == _ROLE_CONTROL else 2
+                    max_lag = BIN_LAG_HI if rj == ROLE_CONTROL else 2
                     for lag in range(1, max_lag + 1):
                         at = t - lag
                         if at >= 0:
-                            sl = at % 16
+                            sl = at % RING_SPAN
                             if (
                                 fus_ring_stamps[sl] == at
                                 and np.isfinite(fus_ring[sl, j])
                                 and fus_ring[sl, j] != v
                             ):
-                                if rj == _ROLE_CONTROL:
+                                if rj == ROLE_CONTROL:
                                     ctrl_switched[j] = True
                                 else:
                                     peer_shift[j] = True
                                 break
                 continue
-            if rj == _ROLE_CONTROL:
+            if rj == ROLE_CONTROL:
                 if np.isfinite(v) and use_fusion and t >= 0:
                     span_c = 0.0
                     if np.isfinite(base_low[j]) and np.isfinite(base_high[j]):
@@ -1119,13 +1493,13 @@ if njit is not None:  # all kernels below compile lazily on first call
                         span_c = diff_c if diff_c > scale[j] else scale[j]
                     elif scale[j] > 0.0:
                         span_c = scale[j]
-                    thresh = 0.05 * span_c
-                    if thresh < 1e-6:
-                        thresh = 1e-6
-                    for lag in range(1, 13):
+                    thresh = CONTROL_SWITCH_FRACTION * span_c
+                    if thresh < CONTROL_SWITCH_FLOOR:
+                        thresh = CONTROL_SWITCH_FLOOR
+                    for lag in range(1, BIN_LAG_HI + 1):
                         at = t - lag
                         if at >= 0:
-                            sl = at % 16
+                            sl = at % RING_SPAN
                             if (
                                 fus_ring_stamps[sl] == at
                                 and np.isfinite(fus_ring[sl, j])
@@ -1137,11 +1511,11 @@ if njit is not None:  # all kernels below compile lazily on first call
             if seed_count[j] >= 21 and trusted_count[j] > 0:
                 n = min(63, trusted_count[j])
                 window = trusted_buffer[j, :n].copy()
-                loc = np.median(window)
-                mad63 = np.median(np.abs(window - loc))
+                loc = _sample_median(values=window)
+                mad63 = _sample_median(values=window, center=loc)
                 ref_scale = reference_scale[j]
                 spd_phys = (
-                    step_speed[j] * scale[j]
+                    min(F64_MAX, step_speed[j] * scale[j])
                     if (use_fusion and step_speed[j] > 0.0 and scale[j] > 0.0)
                     else 0.0
                 )
@@ -1154,11 +1528,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if obs_span < 0.0:
                     obs_span = 0.0
                 data_scale = max(obs_span, 2.0 * mad63, abs(loc), 2.0 * spd_phys)
-                if data_scale <= 1e-9:
-                    absurd_cap = max(1000.0 * ref_scale, 500.0)
+                if data_scale <= NO_SCALE_THRESHOLD:
+                    absurd_cap = max(NO_SCALE_REJECTION_GAIN * ref_scale, NO_SCALE_REJECTION_FLOOR)
                 else:
                     absurd_cap = max(
-                        30.0 * data_scale, 40.0 * ref_scale, 60.0 * mad63, 100.0 * spd_phys
+                        REJECTION_DATA_GAIN * data_scale,
+                        REJECTION_REFERENCE_GAIN * ref_scale,
+                        REJECTION_MAD_GAIN * mad63,
+                        REJECTION_SPEED_GAIN * spd_phys,
                     )
                 locs[j] = loc
                 mads[j] = mad63
@@ -1172,7 +1549,6 @@ if njit is not None:  # all kernels below compile lazily on first call
                     if dv <= absurd_cap and dv > max(4.0 * mad63, 0.5 * ref_scale, 3.0 * spd_phys):
                         peer_shift[j] = True
 
-        eq_lin_cap = 200.0 / 3.0
         phi_e = np.zeros(d + 1)
         for j in range(d):
             v = raw[j]
@@ -1186,10 +1562,10 @@ if njit is not None:  # all kernels below compile lazily on first call
                     clipped[j] += 1
                 continue
             raw_count[j] += 1
-            if rj == _ROLE_CONTROL:
+            if rj == ROLE_CONTROL:
                 out[j] = v
                 continue
-            if rj == _ROLE_SINK:
+            if rj == ROLE_SINK:
                 if seed_count[j] < 21:
                     if abs(v) > 1e12:
                         rejected_extreme[j] += 1
@@ -1197,10 +1573,10 @@ if njit is not None:  # all kernels below compile lazily on first call
                         continue
                     seed_buffer[j, 0] = v
                     seed_count[j] = 21
-                    reference_scale[j] = max(0.05 * abs(v), 0.1)
+                    reference_scale[j] = _observation_scale(value=v)
                     trusted_buffer[j, 0] = v
                     trusted_count[j] = 1
-                    for q in range(7):
+                    for q in range(buffer_.shape[1]):
                         buffer_[j, q] = v
                     out[j] = v
                     continue
@@ -1214,7 +1590,10 @@ if njit is not None:  # all kernels below compile lazily on first call
                 pending_count[j] = 0
                 ref_scale = reference_scale[j]
                 mad63 = mads[j]
-                new_ref = max(ref_scale, 0.05 * abs(v), 1.5 * mad63)
+                new_ref = min(
+                    F64_MAX,
+                    max(ref_scale, REFERENCE_SCALE_FRACTION * abs(v), REFERENCE_MAD_GAIN * mad63),
+                )
                 if new_ref > ref_scale:
                     reference_scale[j] = new_ref
                 buffer_[j, trusted_count[j] % 7] = v
@@ -1231,9 +1610,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                     quarantined[j] += 1
                     continue
                 sub = seed_buffer[j, :sc].copy()
-                med = np.median(sub)
-                mad = np.median(np.abs(sub - med))
-                scale0 = max(0.05 * abs(med), 0.1)
+                med = _sample_median(values=sub)
+                mad = _sample_median(values=sub, center=med)
+                scale0 = _observation_scale(value=med)
                 tol = max(6.0 * mad, 1e-6 * max(1.0, abs(med)))
                 early_ok = False
                 if sc < 21:
@@ -1249,7 +1628,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     if not early_ok:
                         quarantined[j] += 1
                         continue
-                reference_scale[j] = max(scale0, 1.5 * mad)
+                reference_scale[j] = min(F64_MAX, max(scale0, REFERENCE_MAD_GAIN * mad))
                 for k in range(sc):
                     if abs(sub[k] - med) <= tol:
                         trusted_buffer[j, trusted_count[j] % 63] = sub[k]
@@ -1282,7 +1661,12 @@ if njit is not None:  # all kernels below compile lazily on first call
 
             corroborated = False
             for k in range(d):
-                if k != j and _can_drive(roles[k], rj) and (ctrl_switched[k] or peer_shift[k]):
+                if (
+                    k != j
+                    and _can_drive(src_role=roles[k], dst_role=rj)
+                    and _edge_allowed(input_mask, j, k)
+                    and (ctrl_switched[k] or peer_shift[k])
+                ):
                     corroborated = True
                     break
 
@@ -1305,7 +1689,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 use_fusion
                 and (rejected or abs(v - loc) > max(3.0 * mad63, 0.15 * ref_scale))
                 and abs(v - loc) <= absurd_cap
-                and eq_labels[j] >= 60
+                and eq_labels[j] >= WARM_LABELS
                 and eq_mad[j] > 1e-6
                 and np.isfinite(first[j])
                 and scale[j] > 0.0
@@ -1320,8 +1704,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                         if (
                             k == j
                             or binary[k]
-                            or rk == _ROLE_CONTROL
-                            or not _can_drive(rk, rj)
+                            or rk == ROLE_CONTROL
+                            or not _can_drive(src_role=rk, dst_role=rj)
+                            or not _edge_allowed(input_mask, j, k)
                         ):
                             continue
                         if not (np.isfinite(first[k]) and scale[k] > 0.0):
@@ -1330,33 +1715,31 @@ if njit is not None:  # all kernels below compile lazily on first call
                         if clean_in[k]:
                             n_clean += 1
                         if np.isfinite(lv):
-                            ze = ((lv - first[k]) / scale[k]) / 3.0
-                            if ze > eq_lin_cap:
-                                ze = eq_lin_cap
-                            elif ze < -eq_lin_cap:
-                                ze = -eq_lin_cap
+                            ze = (
+                                _normalized_delta(value=lv, reference=first[k], scale=scale[k])
+                                / 3.0
+                            )
+                            if ze > EQ_LIN_CAP:
+                                ze = EQ_LIN_CAP
+                            elif ze < -EQ_LIN_CAP:
+                                ze = -EQ_LIN_CAP
                             phi_e[1 + k] = ze
                     if n_clean >= 1:
                         se = _dot(eq_weights[j], phi_e)
-                        if se > eq_lin_cap:
-                            se = eq_lin_cap
-                        elif se < -eq_lin_cap:
-                            se = -eq_lin_cap
-                        z_eq = first[j] + scale[j] * (se * 3.0)
-                        eq_mae_phys = 3.0 * scale[j] * eq_err[j]
-                        jump_v = abs(v - loc)
-                        err_eq = abs(v - z_eq)
-                        eq_move = abs(z_eq - loc)
-                        if (
-                            eq_skill >= 0.65
-                            and err_eq <= max(0.5 * radius, 4.0 * eq_mae_phys)
-                            and eq_move >= 0.5 * jump_v
-                        ):
-                            eq_strong = True
-                        if err_eq <= max(radius, 5.0 * eq_mae_phys, 0.35 * jump_v) and (
-                            eq_move >= 0.30 * jump_v
-                        ):
-                            eq_mod = True
+                        if se > EQ_LIN_CAP:
+                            se = EQ_LIN_CAP
+                        elif se < -EQ_LIN_CAP:
+                            se = -EQ_LIN_CAP
+                        z_eq = _physical_value(reference=first[j], scale=scale[j], offset=se * 3.0)
+                        eq_strong, eq_mod = _equilibrium_support(
+                            value=v,
+                            location=loc,
+                            equilibrium=z_eq,
+                            skill=eq_skill,
+                            radius=radius,
+                            scale=scale[j],
+                            error=eq_err[j],
+                        )
 
             if rejected:
                 if abs(v - loc) > absurd_cap:
@@ -1369,7 +1752,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if pc > 0:
                     p0 = pending_buffer[j, 0]
                     prev_p = pending_buffer[j, pc - 1]
-                    same_side = (v - loc) * (p0 - loc) > 0.0
+                    same_side = (v > loc and p0 > loc) or (v < loc and p0 < loc)
                     step_ok = abs(v - prev_p) <= max(0.75 * abs(v - loc), 4.0 * ref_scale)
                     if not (same_side and step_ok):
                         pc = 0
@@ -1381,8 +1764,8 @@ if njit is not None:  # all kernels below compile lazily on first call
                     clipped[j] += 1
                     continue
                 p_win = pending_buffer[j, :pc].copy()
-                p_med = np.median(p_win)
-                p_mad = np.median(np.abs(p_win - p_med))
+                p_med = _sample_median(values=p_win)
+                p_mad = _sample_median(values=p_win, center=p_med)
                 jump = abs(p_med - loc)
                 if pc >= 2 and p_mad > max(0.5 * jump, 4.0 * ref_scale):
                     for q in range(pc - 1):
@@ -1396,21 +1779,28 @@ if njit is not None:  # all kernels below compile lazily on first call
                 trusted_count[j] = pc
                 for q in range(7):
                     buffer_[j, q] = v
-                new_scale = max(ref_scale, 0.05 * abs(p_med), 0.1 * jump)
+                new_scale = max(
+                    ref_scale,
+                    REFERENCE_SCALE_FRACTION * abs(p_med),
+                    abs(_scaled_delta(value=p_med, reference=loc, factor=0.1)),
+                )
                 reference_scale[j] = new_scale
                 pending_count[j] = 0
                 out[j] = v
                 continue
 
             pending_count[j] = 0
-            new_ref = max(ref_scale, 0.05 * abs(v), 1.5 * mad63)
+            new_ref = min(
+                F64_MAX,
+                max(ref_scale, REFERENCE_SCALE_FRACTION * abs(v), REFERENCE_MAD_GAIN * mad63),
+            )
             if new_ref > ref_scale:
                 ref_scale = new_ref
                 reference_scale[j] = ref_scale
             tc = trusted_count[j]
             buffer_[j, tc % 7] = v
-            med = np.median(buffer_[j])
-            mad = np.median(np.abs(buffer_[j] - med))
+            med = _sample_median(values=buffer_[j])
+            mad = _sample_median(values=buffer_[j], center=med)
             r_clip = max(6.0 * mad, 3.0 * mad63, 0.15 * ref_scale, 4.0 * spd_phys)
             ramp_ok = False
             if abs(v - med) > r_clip and corroborated and age <= 2 and tc >= 2:
@@ -1420,11 +1810,11 @@ if njit is not None:  # all kernels below compile lazily on first call
                     step1 = v - prev1
                     step0 = prev1 - prev2
                     if (
-                        step1 * step0 > 0.0
+                        ((step1 > 0.0 and step0 > 0.0) or (step1 < 0.0 and step0 < 0.0))
                         and abs(step0) > 0.5 * r_clip
-                        and abs(step1) <= max(1.35 * abs(step0), 1.5 * r_clip)
+                        and abs(step1) <= max(RAMP_STEP_GAIN * abs(step0), RAMP_CLIP_GAIN * r_clip)
                     ) or (
-                        (prev1 - med) * (v - med) > 0.0
+                        ((prev1 > med and v > med) or (prev1 < med and v < med))
                         and abs(prev1 - med) > r_clip
                         and abs(step1) <= r_clip
                     ):
@@ -1442,7 +1832,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             out[j] = admitted
         return out
 
-    @njit(cache=True)
+    @_kernel
     def _compute_trust_nb(
         j,
         rj,
@@ -1455,6 +1845,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         shadow_count,
         shadow_err,
         shadow_frz,
+        shadow_noise,
         eq_err,
         eq_mad,
         rate_weights,
@@ -1462,15 +1853,16 @@ if njit is not None:  # all kernels below compile lazily on first call
         step_speed,
         dist_scale,
         dist_count,
+        input_mask,
     ):
-        if shadow_count[j] < 60:
+        if shadow_count[j] < SHADOW_WARM:
             return 1.0
         sh_frz = shadow_frz[j]
         sh_trust = 0.0
         if sh_frz > 1e-9:
             sh_skill = 1.0 - shadow_err[j] / sh_frz
             if sh_skill > 0.0:
-                sh_trust = 1.0 if sh_skill >= 0.20 else (sh_skill / 0.20)
+                sh_trust = 1.0 if sh_skill >= SHADOW_FULL_SKILL else (sh_skill / SHADOW_FULL_SKILL)
         eq_trust = 0.0
         if has_eq and eq_mad[j] > 1e-6:
             eq_sk_now = 1.0 - eq_err[j] / eq_mad[j]
@@ -1479,40 +1871,111 @@ if njit is not None:  # all kernels below compile lazily on first call
         trust = sh_trust if sh_trust > eq_trust else eq_trust
         if (
             trust < 1.0
-            and rj == _ROLE_STATE
+            and rj == ROLE_STATE
             and has_rate
             and span_j > 1e-9
             and shadow_err[j] < 0.25 * span_j
         ):
             p0 = rate_precision[j, 1 + j, 1 + j]
             if p0 > 1e-12:
-                sh_rate = shadow_err[j] / (30.0 * sc_j)
+                sh_base = shadow_noise[j] if shadow_noise[j] > 0.0 else shadow_err[j]
+                sh_rate = (SHADOW_SIGMA_SCALE * sh_base) / sc_j
                 ds_n = (dist_scale[j] / sc_j) if dist_count[j] > 0 else 0.0
-                span_rate = 0.02 * (span_j / sc_j)
                 sig_n = step_speed[j]
                 if ds_n > sig_n:
                     sig_n = ds_n
                 if sh_rate > sig_n:
                     sig_n = sh_rate
-                if span_rate > sig_n:
-                    sig_n = span_rate
-                if sig_n < 1e-4:
-                    sig_n = 1e-4
+                if sig_n < DIST_SCALE_FLOOR:
+                    sig_n = DIST_SCALE_FLOOR
                 max_z = 0.0
+                ctrl_cols = np.empty(2 * d, dtype=np.int64)
+                n_cc = 0
                 for k in range(d):
-                    if k != j and roles[k] == _ROLE_CONTROL and _can_drive(_ROLE_CONTROL, rj):
-                        p_c1 = rate_precision[j, 1 + k, 1 + k]
-                        if p_c1 > 1e-12 and p_c1 < 0.5 * p0:
-                            z_c1 = abs(rate_weights[j, 1 + k]) / (sig_n * np.sqrt(p_c1))
-                            if z_c1 > max_z:
-                                max_z = z_c1
-                        p_c2 = rate_precision[j, 1 + d + k, 1 + d + k]
-                        if p_c2 > 1e-12 and p_c2 < 0.5 * p0:
-                            z_c2 = abs(rate_weights[j, 1 + d + k]) / (sig_n * np.sqrt(p_c2))
-                            if z_c2 > max_z:
-                                max_z = z_c2
+                    if (
+                        k != j
+                        and roles[k] == ROLE_CONTROL
+                        and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                        and _edge_allowed(input_mask, j, k)
+                    ):
+                        c1 = 1 + k
+                        p_c1 = rate_precision[j, c1, c1]
+                        if p_c1 > 1e-12 and p_c1 < 0.99 * p0:
+                            ctrl_cols[n_cc] = c1
+                            n_cc += 1
+                            if p_c1 < 0.5 * p0:
+                                z_c1 = abs(rate_weights[j, c1]) / (sig_n * np.sqrt(p_c1))
+                                if z_c1 > max_z:
+                                    max_z = z_c1
+                        c2 = 1 + d + k
+                        p_c2 = rate_precision[j, c2, c2]
+                        if p_c2 > 1e-12 and p_c2 < 0.99 * p0:
+                            ctrl_cols[n_cc] = c2
+                            n_cc += 1
+                            if p_c2 < 0.5 * p0:
+                                z_c2 = abs(rate_weights[j, c2]) / (sig_n * np.sqrt(p_c2))
+                                if z_c2 > max_z:
+                                    max_z = z_c2
+                if n_cc >= 2:
+                    cl_idx = np.empty(n_cc, dtype=np.int64)
+                    cl_u = np.empty(n_cc, dtype=np.float64)
+                    for ia in range(n_cc):
+                        ca = ctrl_cols[ia]
+                        wa = rate_weights[j, ca]
+                        if wa == 0.0:
+                            continue
+                        pa = rate_precision[j, ca, ca]
+                        sqrt_pa = np.sqrt(pa)
+                        cl_idx[0] = ca
+                        ua = wa / pa
+                        cl_u[0] = ua
+                        u_max = abs(ua)
+                        m_cl = 1
+                        for ib in range(n_cc):
+                            if ib == ia:
+                                continue
+                            cb = ctrl_cols[ib]
+                            wb = rate_weights[j, cb]
+                            if wb == 0.0:
+                                continue
+                            pab = rate_precision[j, ca, cb]
+                            same_sign = (wa > 0.0 and wb > 0.0) or (wa < 0.0 and wb < 0.0)
+                            if (same_sign and pab >= 0.0) or (not same_sign and pab <= 0.0):
+                                continue
+                            pb = rate_precision[j, cb, cb]
+                            if abs(pab) >= 0.15 * sqrt_pa * np.sqrt(pb):
+                                cl_idx[m_cl] = cb
+                                ub = wb / pb
+                                cl_u[m_cl] = ub
+                                aub = abs(ub)
+                                if aub > u_max:
+                                    u_max = aub
+                                m_cl += 1
+                        if m_cl >= 2 and u_max > 0.0 and np.isfinite(u_max):
+                            num = 0.0
+                            v2 = 0.0
+                            q = 0.0
+                            for ii in range(m_cl):
+                                ci = cl_idx[ii]
+                                vi = cl_u[ii] / u_max
+                                num += vi * rate_weights[j, ci]
+                                v2 += vi * vi
+                                q += vi * vi * rate_precision[j, ci, ci]
+                                for ij in range(ii + 1, m_cl):
+                                    cj = cl_idx[ij]
+                                    vj = cl_u[ij] / u_max
+                                    q += 2.0 * vi * vj * rate_precision[j, ci, cj]
+                            if (
+                                q > 0.0
+                                and np.isfinite(q)
+                                and np.isfinite(num)
+                                and q < 0.5 * p0 * v2
+                            ):
+                                z_cl = num / (sig_n * np.sqrt(q))
+                                if z_cl > max_z:
+                                    max_z = z_cl
                 if max_z > 6.0:
-                    ctrl_trust = 1.0 if max_z >= 12.0 else ((max_z - 6.0) / 6.0)
+                    ctrl_trust = 1.0 if max_z >= 8.0 else ((max_z - 6.0) / 2.0)
                     err_frac = shadow_err[j] / span_j
                     if err_frac > 0.15:
                         ctrl_trust *= (0.25 - err_frac) / 0.10
@@ -1520,9 +1983,20 @@ if njit is not None:  # all kernels below compile lazily on first call
                         trust = ctrl_trust
         return trust
 
-    @njit(cache=True)
+    @_kernel
     def _fusion_step(
-        fus_tuple, safe, t, binary, roles, first, scale, low, high, learn_weights, use_lw
+        fus_tuple,
+        safe,
+        t,
+        binary,
+        roles,
+        first,
+        scale,
+        low,
+        high,
+        learn_weights,
+        use_lw,
+        input_mask,
     ):
         (
             xhat,
@@ -1559,44 +2033,14 @@ if njit is not None:  # all kernels below compile lazily on first call
             dist_cusum_pos,
             dist_cusum_neg,
             dist_bias,
+            shadow_noise,
         ) = fus_tuple
         d = safe.shape[0]
         nf_r = 2 * d + 2
         own_pos = nf_r - 1
         nf_e = d + 1
-        forget_r = np.exp(-np.log(2.0) / 4320.0)
-        forget_e = np.exp(-np.log(2.0) / 10080.0)
-        min_damp = 0.002
-        base_eq_pull = 0.006
-        eq_pull_max = 0.35
-        static_pull_max = 0.92
-        act_guard = 0.04
-        ref_step_frac = 0.006
-        skill_boost_lo = 0.78
-        max_rate_scale = 0.15
-        max_rate_cap = 50.0
-        eq_lin_cap = 200.0 / 3.0
-        speed_alpha = 0.02
-        mean_alpha = 0.002
-        eq_stat_alpha = 0.02
-        pos_lo_tight = 0.22
-        pos_hi_tight = 0.78
-        pos_blend_span = 0.18
-        min_bound_mult = 0.02
-        shadow_horizon = 30
-        shadow_min_age = 5
-        shadow_warm = 60
-        shadow_alpha = 0.005
-        shadow_long_horizon = 135
-        shadow_age_alpha = 0.05
-        shadow_ages = (5, 15, 45, 135)
-        dist_pred_rate_tol = 0.25
-        dist_cusum_slack = 1.0
-        dist_cusum_z_cap = 3.0
-        dist_cusum_alarm = 9.0
-        dist_cusum_cap = 12.0
-        dist_bias_alpha = 0.02
-        dist_bias_clip = 3.0
+        forget_r = np.exp(-np.log(2.0) / RATE_HALF_LIFE)
+        forget_e = np.exp(-np.log(2.0) / EQ_HALF_LIFE)
 
         live = np.empty(d, dtype=np.float64)
         fresh_real = np.zeros(d, dtype=np.bool_)
@@ -1607,77 +2051,130 @@ if njit is not None:  # all kernels below compile lazily on first call
                     xhat[j] = v
                     last_obs[j] = v
                     last_time[j] = t
-                elif last_time[j] >= 0 and (t - last_time[j]) > 10:
+                elif last_time[j] >= 0 and (t - last_time[j]) > VEL_LAG:
                     lt_j = last_time[j]
-                    for sl in range(16):
+                    for sl in range(RING_SPAN):
                         if ring_stamps[sl] > lt_j:
                             ring[sl, j] = v
             live[j] = v if np.isfinite(v) else xhat[j]
-            if not binary[j] and roles[j] != _ROLE_CONTROL and np.isfinite(live[j]):
-                fresh_real[j] = np.isfinite(v) or (last_time[j] >= 0 and (t - last_time[j]) <= 90)
+            if not binary[j] and roles[j] != ROLE_CONTROL and np.isfinite(live[j]):
+                fresh_real[j] = np.isfinite(v) or (
+                    last_time[j] >= 0 and (t - last_time[j]) <= FRESH_AGE
+                )
 
-        prev_t = t - 10
-        prev_slot = prev_t % 16
+        prev_t = t - VEL_LAG
+        prev_slot = prev_t % RING_SPAN
         has_prev = prev_t >= 0 and ring_stamps[prev_slot] == prev_t
         z_all = np.zeros(d, dtype=np.float64)
         ze_all = np.zeros(d, dtype=np.float64)
         dz_all = np.zeros(d, dtype=np.float64)
         blag_all = np.zeros(d, dtype=np.float64)
         feat_scale = np.ones(d, dtype=np.float64)
+        asinh_knee = np.ones(d, dtype=np.float64)
+        exo_expand_ch = np.zeros(d, dtype=np.float64)
         for j in range(d):
             lv = live[j]
             if binary[j]:
                 bsum = 0.0
                 bcnt = 0
-                for lag in range(4, 13):
+                for lag in range(BIN_LAG_LO, BIN_LAG_HI + 1):
                     at = t - lag
                     if at >= 0:
-                        sl = at % 16
+                        sl = at % RING_SPAN
                         if ring_stamps[sl] == at and np.isfinite(ring[sl, j]):
                             bsum += ring[sl, j]
                             bcnt += 1
                 blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
             elif np.isfinite(first[j]) and scale[j] > 0.0:
                 rj_f = roles[j]
-                if rj_f == _ROLE_CONTROL:
+                if rj_f == ROLE_CONTROL:
                     has_lohi_j = np.isfinite(low[j]) and np.isfinite(high[j])
-                    rng_ctrl = (high[j] - low[j]) if has_lohi_j else 0.0
+                    rng_ctrl = min(F64_MAX, high[j] - low[j]) if has_lohi_j else 0.0
                     ctrl_scale = rng_ctrl if rng_ctrl > scale[j] else scale[j]
                     feat_scale[j] = ctrl_scale
                     if np.isfinite(lv):
-                        z_all[j] = 3.0 * np.arcsinh(((lv - first[j]) / ctrl_scale) / 3.0)
+                        z_all[j] = 3.0 * np.arcsinh(
+                            (_normalized_delta(value=lv, reference=first[j], scale=ctrl_scale))
+                            / 3.0
+                        )
                         ze_all[j] = 0.0
                         if has_prev and np.isfinite(ring[prev_slot, j]):
-                            dz_all[j] = np.arcsinh((lv - ring[prev_slot, j]) / ctrl_scale)
+                            dz_all[j] = np.arcsinh(
+                                _normalized_delta(
+                                    value=lv, reference=ring[prev_slot, j], scale=ctrl_scale
+                                )
+                            )
                 else:
-                    fs_j = scale[j]
-                    if rj_f == _ROLE_EXOGENOUS and np.isfinite(low[j]) and np.isfinite(high[j]):
-                        exo_sc = (high[j] - low[j]) / 3.0
-                        if exo_sc > fs_j:
-                            fs_j = exo_sc
+                    sc_j_raw = scale[j]
+                    fi_j_raw = first[j]
+                    fs_j = sc_j_raw
+                    knee_j = 1.0
+                    if np.isfinite(low[j]) and np.isfinite(high[j]):
+                        if rj_f == ROLE_EXOGENOUS:
+                            cand_fs = min(F64_MAX, high[j] - low[j]) / 3.0
+                            if cand_fs > fs_j:
+                                fs_j = cand_fs
+                        else:
+                            dev_hi = min(F64_MAX, abs(high[j] - fi_j_raw))
+                            dev_lo = min(F64_MAX, abs(fi_j_raw - low[j]))
+                            max_dev = dev_hi if dev_hi > dev_lo else dev_lo
+                            ratio = max_dev / sc_j_raw
+                            if ratio > 10.5:
+                                ramp_mult = 1.0 + (ratio - 10.5) / 3.0
+                                cap_mult = ratio / 6.0
+                                fs_mult = cap_mult if cap_mult < ramp_mult else ramp_mult
+                                fs_j = sc_j_raw * fs_mult
+                                cand_knee = 2.0 * fs_mult - 1.0
+                                knee_j = 3.0 if cand_knee > 3.0 else cand_knee
                     feat_scale[j] = fs_j
+                    asinh_knee[j] = knee_j
                     if np.isfinite(lv):
-                        u_j = (lv - first[j]) / fs_j
-                        z_all[j] = np.arcsinh(u_j) / 3.0
-                        ze = u_j / 3.0
-                        if ze > eq_lin_cap:
-                            ze = eq_lin_cap
-                        elif ze < -eq_lin_cap:
-                            ze = -eq_lin_cap
+                        u_j = _normalized_delta(value=lv, reference=fi_j_raw, scale=fs_j)
+                        z_all[j] = (knee_j / 3.0) * np.arcsinh(u_j / knee_j)
+                        eq_sc_j = fs_j if rj_f == ROLE_EXOGENOUS else sc_j_raw
+                        ze = _normalized_delta(value=lv, reference=fi_j_raw, scale=eq_sc_j) / 3.0
+                        if ze > EQ_LIN_CAP:
+                            ze = EQ_LIN_CAP
+                        elif ze < -EQ_LIN_CAP:
+                            ze = -EQ_LIN_CAP
                         ze_all[j] = ze
                         if has_prev and np.isfinite(ring[prev_slot, j]):
-                            dz_all[j] = np.arcsinh((lv - ring[prev_slot, j]) / fs_j)
+                            dz_raw = np.arcsinh(
+                                _normalized_delta(
+                                    value=lv, reference=ring[prev_slot, j], scale=fs_j
+                                )
+                            )
+                            if (
+                                rj_f == ROLE_EXOGENOUS
+                                and np.isfinite(low[j])
+                                and np.isfinite(high[j])
+                                and fs_j > sc_j_raw
+                                and (
+                                    (lv >= high[j] and dz_raw > 0.0)
+                                    or (lv <= low[j] and dz_raw < 0.0)
+                                )
+                            ):
+                                exo_expand_ch[j] = abs(dz_raw)
+                                if abs(dz_raw) > EXO_EXPAND_GATE:
+                                    z_all[j] = 0.0
+                                    dz_all[j] = 0.0
+                                else:
+                                    dz_all[j] = dz_raw
+                            else:
+                                dz_all[j] = dz_raw
 
         phi_r = np.zeros(nf_r, dtype=np.float64)
         phi_e = np.zeros(nf_e, dtype=np.float64)
         avg_phi = np.empty(nf_r, dtype=np.float64)
         dphi_ctrl = np.zeros(nf_r, dtype=np.float64)
         phi_nov = np.zeros(nf_r, dtype=np.float64)
+        phi_bar = np.zeros(nf_r, dtype=np.float64)
+        e_flip = np.zeros(nf_r, dtype=np.float64)
 
         for j in range(d):
             v = safe[j]
             rj = roles[j]
-            if binary[j] or rj == _ROLE_CONTROL:
+            if binary[j] or rj == ROLE_CONTROL:
                 if np.isfinite(v):
                     xhat[j] = v
                     last_obs[j] = v
@@ -1687,6 +2184,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                 continue
 
             sc_j = scale[j]
+            fs_j = feat_scale[j]
+            ps_j = fs_j if rj == ROLE_EXOGENOUS else sc_j
+            knee_j = asinh_knee[j]
             fi_j = first[j]
             xh_j = xhat[j]
             has_lohi = np.isfinite(low[j]) and np.isfinite(high[j])
@@ -1699,8 +2199,9 @@ if njit is not None:  # all kernels below compile lazily on first call
             for k in range(d):
                 if (
                     k != j
-                    and roles[k] == _ROLE_CONTROL
-                    and _can_drive(_ROLE_CONTROL, rj)
+                    and roles[k] == ROLE_CONTROL
+                    and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                    and _edge_allowed(input_mask, j, k)
                     and np.isfinite(live[k])
                 ):
                     has_ctrl_driver = True
@@ -1715,22 +2216,25 @@ if njit is not None:  # all kernels below compile lazily on first call
                         g_k = abs(w2)
                     if g_k > max_ctrl_gain:
                         max_ctrl_gain = g_k
-            ctrl_cap_n *= _CTRL_CAP_GAIN
-            max_span_cap = 0.5 * (span_j / sc_j)
-            if max_span_cap < max_rate_scale:
-                max_span_cap = max_rate_scale
+            ctrl_cap_n *= CTRL_CAP_GAIN
+            span_n = span_j / sc_j
+            if not np.isfinite(span_j):
+                span_n = _normalized_delta(value=high[j], reference=low[j], scale=sc_j)
+            max_span_cap = 0.5 * span_n
+            if max_span_cap < MAX_RATE_SCALE:
+                max_span_cap = MAX_RATE_SCALE
             speed_cap_n = 3.5 * step_speed[j]
-            if speed_cap_n < max_rate_scale:
-                speed_cap_n = max_rate_scale
+            if speed_cap_n < MAX_RATE_SCALE:
+                speed_cap_n = MAX_RATE_SCALE
             if speed_cap_n > max_span_cap:
                 speed_cap_n = max_span_cap
-            if speed_cap_n > max_rate_cap:
-                speed_cap_n = max_rate_cap
+            if speed_cap_n > MAX_RATE_CAP:
+                speed_cap_n = MAX_RATE_CAP
             rate_cap_n = ctrl_cap_n if ctrl_cap_n > speed_cap_n else speed_cap_n
             if rate_cap_n > max_span_cap:
                 rate_cap_n = max_span_cap
-            if rate_cap_n > max_rate_cap:
-                rate_cap_n = max_rate_cap
+            if rate_cap_n > MAX_RATE_CAP:
+                rate_cap_n = MAX_RATE_CAP
 
             phi_r[0] = 1.0
             phi_e[0] = 1.0
@@ -1738,7 +2242,12 @@ if njit is not None:  # all kernels below compile lazily on first call
             n_other_real = 0
             for k in range(d):
                 rk = roles[k]
-                if k == j or not np.isfinite(live[k]) or not _can_drive(rk, rj):
+                if (
+                    k == j
+                    or not np.isfinite(live[k])
+                    or not _can_drive(src_role=rk, dst_role=rj)
+                    or not _edge_allowed(input_mask, j, k)
+                ):
                     phi_r[1 + k] = 0.0
                     phi_r[1 + d + k] = 0.0
                     phi_e[1 + k] = 0.0
@@ -1748,7 +2257,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     phi_r[1 + k] = lv
                     phi_r[1 + d + k] = blag_all[k]
                     phi_e[1 + k] = 0.0
-                elif rk == _ROLE_CONTROL:
+                elif rk == ROLE_CONTROL:
                     phi_r[1 + k] = z_all[k]
                     phi_r[1 + d + k] = dz_all[k]
                     phi_e[1 + k] = 0.0
@@ -1757,29 +2266,36 @@ if njit is not None:  # all kernels below compile lazily on first call
                     if fresh_real[k]:
                         n_fresh_other += 1
                     if np.isfinite(first[k]) and scale[k] > 0.0:
-                        fs_k = feat_scale[k]
+                        ps_k = feat_scale[k] if rk == ROLE_EXOGENOUS else scale[k]
                         fi_k = first[k]
                         if (
-                            abs(fi_k - fi_j) <= 10.0 * sc_j
-                            and fs_k <= 5.0 * sc_j
-                            and sc_j <= 5.0 * fs_k
+                            abs(fi_k - fi_j) <= 10.0 * ps_j
+                            and ps_k <= 5.0 * ps_j
+                            and ps_j <= 5.0 * ps_k
                         ):
-                            phi_r[1 + k] = np.arcsinh((lv - xh_j) / sc_j) / 3.0
+                            phi_r[1 + k] = (
+                                np.arcsinh(
+                                    _normalized_delta(value=lv, reference=xh_j, scale=ps_j)
+                                )
+                                / 3.0
+                            )
                         else:
                             phi_r[1 + k] = z_all[k]
                     else:
                         phi_r[1 + k] = 0.0
                     phi_r[1 + d + k] = dz_all[k]
                     phi_e[1 + k] = ze_all[k]
-            phi_r[own_pos] = np.arcsinh((xh_j - fi_j) / feat_scale[j]) / 3.0
+            phi_r[own_pos] = (knee_j / 3.0) * np.arcsinh(
+                _normalized_delta(value=xh_j, reference=fi_j, scale=fs_j) / knee_j
+            )
 
             rate = 0.0
-            if rate_labels[j] >= 60:
+            if rate_labels[j] >= WARM_LABELS:
                 acc = 0.0
                 for k in range(nf_r):
                     wk = rate_weights[j, k]
-                    if k == own_pos and wk > -min_damp:
-                        wk = -min_damp
+                    if k == own_pos and wk > -MIN_DAMP:
+                        wk = -MIN_DAMP
                     acc += wk * phi_r[k]
                 rate = acc * sc_j
                 cap = rate_cap_n * sc_j
@@ -1791,14 +2307,14 @@ if njit is not None:  # all kernels below compile lazily on first call
             z_eq = xh_j
             has_eq = False
             pred_e = 0.0
-            if eq_labels[j] >= 60 and n_fresh_other >= 1:
-                se = _dot(eq_weights[j], phi_e)
-                if se > eq_lin_cap:
-                    se = eq_lin_cap
-                elif se < -eq_lin_cap:
-                    se = -eq_lin_cap
+            if eq_labels[j] >= WARM_LABELS and n_fresh_other >= 1:
+                se = _dot(w=eq_weights[j], x=phi_e)
+                if se > EQ_LIN_CAP:
+                    se = EQ_LIN_CAP
+                elif se < -EQ_LIN_CAP:
+                    se = -EQ_LIN_CAP
                 pred_e = se
-                z_eq = fi_j + sc_j * (se * 3.0)
+                z_eq = _physical_value(reference=fi_j, scale=sc_j, offset=se * 3.0)
                 has_eq = True
 
             for k in range(nf_r):
@@ -1807,20 +2323,25 @@ if njit is not None:  # all kernels below compile lazily on first call
 
             lo_mult = 1.0
             hi_mult = 1.0
-            if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
+            if (
+                has_lohi
+                and rng_j > 0.0
+                and rate_labels[j] >= WARM_LABELS
+                and np.isfinite(obs_mean[j])
+            ):
                 pos = (obs_mean[j] - low[j]) / rng_j
                 if pos < 0.0:
                     pos = 0.0
                 elif pos > 1.0:
                     pos = 1.0
-                lo_mult = (pos - pos_lo_tight) / pos_blend_span
-                if lo_mult < min_bound_mult:
-                    lo_mult = min_bound_mult
+                lo_mult = (pos - POS_LO_TIGHT) / POS_BLEND_SPAN
+                if lo_mult < MIN_BOUND_MULT:
+                    lo_mult = MIN_BOUND_MULT
                 elif lo_mult > 1.0:
                     lo_mult = 1.0
-                hi_mult = (pos_hi_tight - pos) / pos_blend_span
-                if hi_mult < min_bound_mult:
-                    hi_mult = min_bound_mult
+                hi_mult = (POS_HI_TIGHT - pos) / POS_BLEND_SPAN
+                if hi_mult < MIN_BOUND_MULT:
+                    hi_mult = MIN_BOUND_MULT
                 elif hi_mult > 1.0:
                     hi_mult = 1.0
             lo_b = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
@@ -1842,35 +2363,38 @@ if njit is not None:  # all kernels below compile lazily on first call
                 elif eq_labels[j] < 15:
                     eq_skill = 0.5
                 step_frac = (step_speed[j] * sc_j) / span_j
-                speed_ratio = step_frac / ref_step_frac
+                speed_ratio = step_frac / REF_STEP_FRAC
                 if speed_ratio < 1.0:
                     speed_ratio = 1.0
-                cadence_pull = base_eq_pull * speed_ratio * eq_skill
+                cadence_pull = EQ_PULL * speed_ratio * eq_skill
                 fresh_frac = (n_fresh_other / n_other_real) if n_other_real > 0 else 1.0
-                high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
+                high_skill = (eq_skill - SKILL_BOOST_LO) / (1.0 - SKILL_BOOST_LO)
                 if high_skill < 0.0:
                     high_skill = 0.0
                 skill_pull = (
-                    base_eq_pull * eq_skill
-                    + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
+                    EQ_PULL * eq_skill + 0.22 * high_skill * high_skill * fresh_frac * fresh_frac
                 )
                 eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
-                if eq_pull > eq_pull_max:
-                    eq_pull = eq_pull_max
+                if eq_pull > EQ_PULL_MAX:
+                    eq_pull = EQ_PULL_MAX
                 ctrl_w = 0.0
                 other_w = 0.0
                 for k in range(d):
                     rk = roles[k]
-                    if k == j or not _can_drive(rk, rj):
+                    if (
+                        k == j
+                        or not _can_drive(src_role=rk, dst_role=rj)
+                        or not _edge_allowed(input_mask, j, k)
+                    ):
                         continue
                     w_mag = abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
-                    if rk == _ROLE_CONTROL:
+                    if rk == ROLE_CONTROL:
                         ctrl_w += w_mag
                     else:
                         other_w += w_mag
                 tot_w = ctrl_w + other_w
                 ctrl_frac = (ctrl_w / tot_w) if tot_w > 1e-9 else 0.0
-                unactuated = 1.0 - ctrl_frac / act_guard
+                unactuated = 1.0 - ctrl_frac / ACT_GUARD
                 if unactuated > 0.0 and eq_skill > 0.55:
                     if unactuated > 1.0:
                         unactuated = 1.0
@@ -1878,7 +2402,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     if eq_hi > 1.0:
                         eq_hi = 1.0
                     eq_adv = 0.0
-                    if shadow_count[j] >= shadow_warm and shadow_err[j] > 1e-9:
+                    if shadow_count[j] >= SHADOW_WARM and shadow_err[j] > 1e-9:
                         eq_mae_phys = 3.0 * sc_j * eq_err[j]
                         adv = 1.0 - eq_mae_phys / shadow_err[j]
                         if adv > 0.0:
@@ -1888,8 +2412,8 @@ if njit is not None:  # all kernels below compile lazily on first call
                         * (fresh_frac * fresh_frac)
                         * (0.90 * eq_hi * eq_hi + 0.35 * eq_adv * eq_skill)
                     )
-                    if static_pull > static_pull_max:
-                        static_pull = static_pull_max
+                    if static_pull > STATIC_PULL_MAX:
+                        static_pull = STATIC_PULL_MAX
                     if static_pull > eq_pull:
                         eq_pull = static_pull
 
@@ -1898,20 +2422,23 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if not (lw_caller > 0.0):  # NaN or <= 0 learn weight: frozen (no update)
                     lw_caller = 0.0
                 dt = dt_acc[j]
-                if dt > 60:
+                if dt > MAX_TRAIN_DT:
                     dist_cusum_pos[j] = 0.0
                     dist_cusum_neg[j] = 0.0
                 p_new = dist_prob[j]
-                has_novel_ctrl = False
+                relax_rate_cap = False
+                mixed_onset = False
                 nov_hold = False
                 if (
-                    rj == _ROLE_STATE
-                    and rate_labels[j] >= 60
-                    and shadow_count[j] >= shadow_warm
-                    and 1 <= dt <= 60
+                    rj == ROLE_STATE
+                    and rate_labels[j] >= WARM_LABELS
+                    and shadow_count[j] >= SHADOW_WARM
+                    and 1 <= dt <= MAX_TRAIN_DT
                     and np.isfinite(last_obs[j])
                 ):
-                    avg_rate_n_d = ((v - last_obs[j]) / dt) / sc_j
+                    avg_rate_n_d = _normalized_rate(
+                        value=v, reference=last_obs[j], dt=dt, scale=sc_j
+                    )
                     obs_rate_n = avg_rate_n_d
                     if obs_rate_n > rate_cap_n:
                         obs_rate_n = rate_cap_n
@@ -1923,49 +2450,116 @@ if njit is not None:  # all kernels below compile lazily on first call
                         ap_k = phi_acc[j, k] / dt
                         avg_phi[k] = ap_k
                         wk = rate_weights[j, k]
-                        if k == own_pos and wk > -min_damp:
-                            wk = -min_damp
+                        if k == own_pos and wk > -MIN_DAMP:
+                            wk = -MIN_DAMP
                         pred_rate_n += wk * ap_k
                     if pred_rate_n > rate_cap_n:
                         pred_rate_n = rate_cap_n
                     elif pred_rate_n < -rate_cap_n:
                         pred_rate_n = -rate_cap_n
-                    innov = (obs_rate_n - pred_rate_n) * sc_j
+                    # The two likelihoods share units, so the log scale cancels.
+                    # Use channel units internally for extreme scales and persist physical values.
+                    dist_unit = sc_j if sc_j > LEARNING_LIMIT else 1.0
+                    dist_sc = sc_j / dist_unit
+                    innov = (obs_rate_n - pred_rate_n) * dist_sc
                     abs_innov = abs(innov)
-                    scale_floor = 0.25 * step_speed[j] * sc_j
-                    if 1e-4 * sc_j > scale_floor:
-                        scale_floor = 1e-4 * sc_j
+                    scale_floor = DIST_SCALE_SPEED_FRACTION * step_speed[j] * dist_sc
+                    capped_ctrl_gain = rate_cap_n if max_ctrl_gain > rate_cap_n else max_ctrl_gain
+                    ctrl_scale_floor = DIST_SCALE_CTRL_FRACTION * capped_ctrl_gain * dist_sc
+                    if ctrl_scale_floor > scale_floor:
+                        scale_floor = ctrl_scale_floor
+                    if DIST_SCALE_FLOOR * dist_sc > scale_floor:
+                        scale_floor = DIST_SCALE_FLOOR * dist_sc
                     if dist_count[j] == 0:
-                        dist_scale[j] = abs_innov if abs_innov > scale_floor else scale_floor
+                        dist_scale[j] = min(F64_MAX, max(abs_innov, scale_floor) * dist_unit)
                         dist_count[j] = 1
                     else:
-                        sigma0 = dist_scale[j]
+                        sigma0 = dist_scale[j] / dist_unit
                         if scale_floor > sigma0:
                             sigma0 = scale_floor
-                        tol_abs = dist_pred_rate_tol * abs(pred_rate_n * sc_j)
-                        sigma0 = _safe_hypot(sigma0, tol_abs)
+                        tol_abs = DIST_PRED_RATE_TOL * abs(pred_rate_n * dist_sc)
+                        sigma0 = _safe_hypot(a=sigma0, b=tol_abs)
                         p_prev = dist_prob[j]
                         r_u = _active_ctrl_novelty_nb(
-                            rate_precision[j], avg_phi, phi_nov, roles, rj, j, d
+                            P=rate_precision[j],
+                            avg_phi=avg_phi,
+                            phi_nov=phi_nov,
+                            roles=roles,
+                            rj=rj,
+                            j=j,
+                            d=d,
+                            input_mask=input_mask,
                         )
+                        if p_prev < DIST_ACTIVE:
+                            r_u_off = _inactive_binary_ctrl_novelty_nb(
+                                P=rate_precision[j],
+                                avg_phi=avg_phi,
+                                phi_bar=phi_bar,
+                                e_flip=e_flip,
+                                binary=binary,
+                                roles=roles,
+                                obs_mean=obs_mean,
+                                first=first,
+                                scale=scale,
+                                feat_scale=feat_scale,
+                                asinh_knee=asinh_knee,
+                                rj=rj,
+                                j=j,
+                                d=d,
+                                input_mask=input_mask,
+                            )
+                            if r_u_off > 0.0:
+                                r_u_off_sd = np.sqrt(r_u_off)
+                                if r_u_off_sd > r_u:
+                                    r_u = r_u_off_sd
                         if r_u > 0.0:
-                            ep_j = max_ctrl_gain * sc_j
-                            sp2 = 2.0 * step_speed[j] * sc_j
+                            ep_j = max_ctrl_gain * dist_sc
+                            pr_abs = abs(pred_rate_n * dist_sc)
+                            if pr_abs > ep_j:
+                                ep_j = pr_abs
+                            sp2 = 2.0 * step_speed[j] * dist_sc
                             if sp2 > ep_j:
                                 ep_j = sp2
-                            spn = 0.01 * span_j
+                            spn = 0.01 * (
+                                span_j / dist_unit if np.isfinite(span_j) else span_n * dist_sc
+                            )
                             if spn > ep_j:
                                 ep_j = spn
-                            sig_nov = _CTRL_NOVELTY_GAIN * ep_j * r_u
-                            sigma0 = _safe_hypot(sigma0, sig_nov)
-                            nov_hold = r_u > _CTRL_NOVELTY_HOLD
-                        if p_prev < 0.5:
+                            sig_nov = CTRL_NOVELTY_GAIN * ep_j * r_u
+                            sigma0 = _safe_hypot(a=sigma0, b=sig_nov)
+                            nov_hold = r_u > CTRL_NOVELTY_HOLD
+                        exo_expand = 0.0
+                        for k in range(d):
+                            if (
+                                roles[k] == ROLE_EXOGENOUS
+                                and _can_drive(src_role=ROLE_EXOGENOUS, dst_role=rj)
+                                and _edge_allowed(input_mask, j, k)
+                            ):
+                                ad = exo_expand_ch[k]
+                                if ad > exo_expand:
+                                    exo_expand = ad
+                        if exo_expand > 0.0:
+                            ep_e = 2.0 * step_speed[j] * dist_sc
+                            spn_e = 0.01 * (
+                                span_j / dist_unit if np.isfinite(span_j) else span_n * dist_sc
+                            )
+                            if spn_e > ep_e:
+                                ep_e = spn_e
+                            sig_exo = EXO_EXPAND_GAIN * ep_e * exo_expand
+                            sigma0 = _safe_hypot(a=sigma0, b=sig_exo)
+                            if exo_expand > CTRL_NOVELTY_HOLD:
+                                nov_hold = True
+                        if p_prev < DIST_ACTIVE:
                             p0 = rate_precision[j, 1 + j, 1 + j]
                             if p0 > 1e-12:
                                 norm2 = 0.0
                                 for k in range(d):
                                     dphi_ctrl[1 + k] = 0.0
-                                    if roles[k] == _ROLE_CONTROL and _can_drive(_ROLE_CONTROL, rj):
+                                    if (
+                                        roles[k] == ROLE_CONTROL
+                                        and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                                        and _edge_allowed(input_mask, j, k)
+                                    ):
                                         if binary[k]:
                                             diff_c = avg_phi[1 + k] - avg_phi[1 + d + k]
                                         else:
@@ -1974,52 +2568,113 @@ if njit is not None:  # all kernels below compile lazily on first call
                                             dphi_ctrl[1 + k] = diff_c
                                             norm2 += diff_c * diff_c
                                 if norm2 > 1e-12:
-                                    q_ctrl = _quad_form_nb(rate_precision[j], dphi_ctrl)
+                                    q_ctrl = _quad_form_nb(P=rate_precision[j], x=dphi_ctrl)
                                     if q_ctrl > 0.0:
                                         q_norm = q_ctrl / p0
-                                        sig_vis = 0.45 * step_speed[j] * sc_j * np.sqrt(q_norm)
-                                        sigma0 = _safe_hypot(sigma0, sig_vis)
-                                        excess = q_norm - 0.60 * norm2
+                                        sig_vis = (
+                                            DIST_CTRL_VIS_GAIN
+                                            * step_speed[j]
+                                            * dist_sc
+                                            * np.sqrt(q_norm)
+                                        )
+                                        sigma0 = _safe_hypot(a=sigma0, b=sig_vis)
+                                        novelty_floor = DIST_CTRL_NOVELTY * norm2
+                                        excess = q_norm - novelty_floor
                                         if excess > 0.0:
-                                            has_novel_ctrl = True
+                                            relax_rate_cap, mixed_onset = _control_onset_nb(
+                                                P=rate_precision[j],
+                                                weights=rate_weights[j],
+                                                delta=dphi_ctrl,
+                                                p0=p0,
+                                                novelty_floor=novelty_floor,
+                                            )
                                             novel_cap_n = (
-                                                max_rate_cap
-                                                if max_span_cap > max_rate_cap
+                                                MAX_RATE_CAP
+                                                if max_span_cap > MAX_RATE_CAP
                                                 else max_span_cap
                                             )
-                                            sig_epi = 1.25 * sc_j * novel_cap_n * np.sqrt(excess)
-                                            sigma0 = _safe_hypot(sigma0, sig_epi)
+                                            sig_epi = (
+                                                DIST_CTRL_EPI_GAIN
+                                                * dist_sc
+                                                * novel_cap_n
+                                                * np.sqrt(excess)
+                                            )
+                                            sigma0 = _safe_hypot(a=sigma0, b=sig_epi)
                         c_pos = dist_cusum_pos[j]
                         c_neg = dist_cusum_neg[j]
-                        z_in = (innov - dist_bias[j]) / sigma0
-                        if z_in > dist_cusum_z_cap:
-                            z_in = dist_cusum_z_cap
-                        elif z_in < -dist_cusum_z_cap:
-                            z_in = -dist_cusum_z_cap
-                        c_pos += z_in - dist_cusum_slack
+                        z_in = (innov - dist_bias[j] / dist_unit) / sigma0
+                        if z_in > DIST_CUSUM_Z_CAP:
+                            z_in = DIST_CUSUM_Z_CAP
+                        elif z_in < -DIST_CUSUM_Z_CAP:
+                            z_in = -DIST_CUSUM_Z_CAP
+                        c_pos += z_in - DIST_CUSUM_SLACK
                         if c_pos < 0.0:
                             c_pos = 0.0
-                        elif c_pos > dist_cusum_cap:
-                            c_pos = dist_cusum_cap
-                        c_neg += -z_in - dist_cusum_slack
+                        elif c_pos > DIST_CUSUM_CAP:
+                            c_pos = DIST_CUSUM_CAP
+                        c_neg += -z_in - DIST_CUSUM_SLACK
                         if c_neg < 0.0:
                             c_neg = 0.0
-                        elif c_neg > dist_cusum_cap:
-                            c_neg = dist_cusum_cap
+                        elif c_neg > DIST_CUSUM_CAP:
+                            c_neg = DIST_CUSUM_CAP
                         dist_cusum_pos[j] = c_pos
                         dist_cusum_neg[j] = c_neg
                         c_max = c_pos if c_pos >= c_neg else c_neg
                         c_sign = 1.0 if c_pos >= c_neg else -1.0
-                        cusum_active = c_max >= dist_cusum_alarm
+                        cusum_active = c_max >= DIST_CUSUM_ALARM
+                        flat_disagree = False
+                        if (
+                            dt == 1
+                            and has_eq
+                            and eq_skill >= DIST_FLAT_MIN_EQ_SKILL
+                            and v == last_obs[j]
+                            and t >= RING_SPAN - 2
+                        ):
+                            avf = abs(v)
+                            tol_fl = 1e-12 * (avf if avf > sc_j else sc_j)
+                            flat_ring = True
+                            for lag_fl in range(1, RING_SPAN - 1):
+                                at_fl = t - lag_fl
+                                sl_fl = at_fl % RING_SPAN
+                                if ring_stamps[sl_fl] != at_fl or not (
+                                    abs(ring[sl_fl, j] - v) <= tol_fl
+                                ):
+                                    flat_ring = False
+                                    break
+                            if flat_ring and np.isfinite(z_eq):
+                                flat_err_n = abs(
+                                    _normalized_delta(value=v, reference=z_eq, scale=sc_j)
+                                )
+                                flat_thresh_n = DIST_FLAT_EQ_MULT * (3.0 * eq_err[j])
+                                span_floor_n = DIST_FLAT_SPAN_FRAC * span_n
+                                if span_floor_n > flat_thresh_n:
+                                    flat_thresh_n = span_floor_n
+                                if (
+                                    np.isfinite(flat_err_n)
+                                    and np.isfinite(flat_thresh_n)
+                                    and flat_err_n > flat_thresh_n
+                                ):
+                                    flat_disagree = True
+                                    c_sign = 1.0 if v >= z_eq else -1.0
+                                    if c_sign > 0.0:
+                                        if c_pos < DIST_CUSUM_ALARM:
+                                            c_pos = DIST_CUSUM_ALARM
+                                        dist_cusum_pos[j] = c_pos
+                                    else:
+                                        if c_neg < DIST_CUSUM_ALARM:
+                                            c_neg = DIST_CUSUM_ALARM
+                                        dist_cusum_neg[j] = c_neg
+                                    c_max = c_pos if c_pos >= c_neg else c_neg
+                                    cusum_active = True
 
                         revisit = False
                         if v != last_obs[j]:
                             tol_rv = 1e-9 * sc_j
-                            for lag_rv in range(dt + 1, 16):
+                            for lag_rv in range(dt + 1, RING_SPAN):
                                 at_rv = t - lag_rv
                                 if at_rv < 0:
                                     break
-                                sl_rv = at_rv % 16
+                                sl_rv = at_rv % RING_SPAN
                                 if (
                                     ring_stamps[sl_rv] == at_rv
                                     and abs(ring[sl_rv, j] - v) <= tol_rv
@@ -2027,22 +2682,26 @@ if njit is not None:  # all kernels below compile lazily on first call
                                     revisit = True
                                     break
                         sigma1 = 2.0 * sigma0
-                        p_prior = p_prev * 0.95 + (1.0 - p_prev) * 0.02
+                        p_prior = p_prev * DIST_P_STAY_ON + (1.0 - p_prev) * DIST_P_ONSET
                         if p_prior < 1e-6:
                             p_prior = 1e-6
                         elif p_prior > 1.0 - 1e-6:
                             p_prior = 1.0 - 1e-6
-                        d_hat = dist_drift[j]
-                        if cusum_active and p_prev < 0.5 and d_hat * c_sign <= 0.0:
+                        d_hat = dist_drift[j] / dist_unit
+                        if cusum_active and p_prev < DIST_ACTIVE and d_hat * c_sign <= 0.0:
                             d_hat = innov if innov * c_sign > 0.0 else 0.0
-                        elif p_prev < 0.1 and abs_innov > 2.5 * sigma0 and innov * d_hat <= 0.0:
+                        elif (
+                            p_prev < DIST_REVISIT_MIN_PROB
+                            and abs_innov > 2.5 * sigma0
+                            and innov * d_hat <= 0.0
+                        ):
                             d_hat = 0.5 * innov
                         ll0 = -np.log(2.0 * sigma0) - abs_innov / sigma0
-                        if not cusum_active and abs_innov <= 2.2 * sigma0 and p_prev < 0.5:
+                        if not cusum_active and abs_innov <= 2.2 * sigma0 and p_prev < DIST_ACTIVE:
                             ll1 = -np.log(2.0 * sigma1) - abs_innov / sigma1 - 2.5
                         else:
                             oppose_dither = False
-                            if p_prev >= 0.5:
+                            if p_prev >= DIST_ACTIVE:
                                 d_mag = abs(d_hat)
                                 if d_mag < 1.5 * sigma0:
                                     d_sign = (
@@ -2054,17 +2713,20 @@ if njit is not None:  # all kernels below compile lazily on first call
                                 else:
                                     d_cand = d_hat
                                 if (
-                                    revisit
-                                    and not cusum_active
+                                    not cusum_active
                                     and d_hat * innov < 0.0
                                     and abs_innov > 1.5 * sigma0
                                 ):
                                     oppose_dither = True
-                            elif revisit and p_prev >= 0.10:
+                            elif revisit and p_prev >= DIST_REVISIT_MIN_PROB:
                                 d_cand = d_hat
                                 if not cusum_active and d_hat * innov <= 0.0:
                                     oppose_dither = True
-                            elif not revisit and p_prev >= 0.15 and d_hat * innov > 0.0:
+                            elif (
+                                not revisit
+                                and p_prev >= DIST_DRIFT_MIN_PROB
+                                and d_hat * innov > 0.0
+                            ):
                                 d_cand = d_hat
                             else:
                                 d_cand = d_hat if cusum_active else 0.7 * innov
@@ -2072,48 +2734,80 @@ if njit is not None:  # all kernels below compile lazily on first call
                                 ll1 = -np.log(2.0 * sigma1) - abs(innov - d_cand) / sigma0
                             else:
                                 ll1 = -np.log(2.0 * sigma1) - abs(innov - d_cand) / sigma1
-                            if p_prev < 0.5 and not cusum_active:
+                            if p_prev < DIST_ACTIVE and not cusum_active:
                                 ll1 -= 1.5
                         llr = ll1 - ll0
-                        if cusum_active and p_prev < 0.5 and llr < 1.75:
-                            llr = 1.75
-                        llr_hi = 1.75 if p_prev < 0.5 else 3.5
+                        if (
+                            (cusum_active and p_prev < DIST_ACTIVE) or flat_disagree
+                        ) and llr < DIST_LLR_ONSET:
+                            llr = DIST_LLR_ONSET
+                        llr_hi = DIST_LLR_ONSET if p_prev < DIST_ACTIVE else DIST_LLR_ACTIVE
                         if llr > llr_hi:
                             llr = llr_hi
-                        elif llr < -4.0:
-                            llr = -4.0
+                        elif llr < DIST_LLR_MIN:
+                            llr = DIST_LLR_MIN
                         diff = (np.log(1.0 - p_prior) - np.log(p_prior)) - llr
-                        if diff > 40.0:
-                            diff = 40.0
-                        elif diff < -40.0:
-                            diff = -40.0
+                        if diff > DIST_LOGIT_LIMIT:
+                            diff = DIST_LOGIT_LIMIT
+                        elif diff < -DIST_LOGIT_LIMIT:
+                            diff = -DIST_LOGIT_LIMIT
                         p_new = 1.0 / (1.0 + np.exp(diff))
                         dist_prob[j] = p_new
-                        if p_prev >= 0.5 and p_new < 0.5:
+                        if p_prev >= DIST_ACTIVE and p_new < DIST_ACTIVE:
                             dist_cusum_pos[j] = 0.0
                             dist_cusum_neg[j] = 0.0
-                        if p_new >= 0.15:
-                            dist_drift[j] = 0.75 * d_hat + 0.25 * innov
-                        else:
-                            dist_drift[j] = 0.80 * d_hat
-                        if p_new < 0.5 and c_max < 0.5 * dist_cusum_alarm and lw_caller > 0.0:
-                            sc_in = abs_innov if abs_innov <= 6.0 * sigma0 else 6.0 * sigma0
-                            cur_sc = 0.985 * dist_scale[j] + 0.015 * sc_in
-                            dist_scale[j] = cur_sc if cur_sc > scale_floor else scale_floor
-                        if p_new < 0.5 and not cusum_active and not nov_hold:
-                            b_in = innov
-                            if b_in > dist_bias_clip * sigma0:
-                                b_in = dist_bias_clip * sigma0
-                            elif b_in < -dist_bias_clip * sigma0:
-                                b_in = -dist_bias_clip * sigma0
-                            dist_bias[j] = (
-                                (1.0 - dist_bias_alpha) * dist_bias[j] + dist_bias_alpha * b_in
+                        drift = (
+                            (1.0 - DIST_DRIFT_ALPHA) * d_hat + DIST_DRIFT_ALPHA * innov
+                            if p_new >= DIST_DRIFT_MIN_PROB
+                            else DIST_DRIFT_DECAY * d_hat
+                        )
+                        dist_drift[j] = min(F64_MAX, max(-F64_MAX, drift * dist_unit))
+                        if (
+                            p_new < DIST_ACTIVE
+                            and c_max < 0.5 * DIST_CUSUM_ALARM
+                            and lw_caller > 0.0
+                        ):
+                            sc_in = (
+                                abs_innov
+                                if abs_innov <= DIST_SCALE_CLIP * sigma0
+                                else DIST_SCALE_CLIP * sigma0
                             )
+                            cur_dist_sc = dist_scale[j] / dist_unit
+                            r_lo = v
+                            r_hi = v
+                            for rs in range(RING_SPAN):
+                                rv = ring[rs, j]
+                                if np.isfinite(rv):
+                                    if rv < r_lo:
+                                        r_lo = rv
+                                    if rv > r_hi:
+                                        r_hi = rv
+                            if (r_hi - r_lo) > 0.0 or sc_in > cur_dist_sc:
+                                cur_sc = (1.0 - DIST_SCALE_ALPHA) * cur_dist_sc + (
+                                    DIST_SCALE_ALPHA * sc_in
+                                )
+                                dist_scale[j] = min(F64_MAX, max(cur_sc, scale_floor) * dist_unit)
+                        b_cur = dist_bias[j] / dist_unit
+                        if (
+                            p_new < DIST_ACTIVE
+                            and (c_max < 0.25 * DIST_CUSUM_ALARM or b_cur * c_sign < 0.0)
+                            and not nov_hold
+                            and lw_caller > 0.0
+                        ):
+                            b_in = innov
+                            if b_in > DIST_BIAS_CLIP * sigma0:
+                                b_in = DIST_BIAS_CLIP * sigma0
+                            elif b_in < -DIST_BIAS_CLIP * sigma0:
+                                b_in = -DIST_BIAS_CLIP * sigma0
+                            bias = (1.0 - DIST_BIAS_ALPHA) * b_cur + DIST_BIAS_ALPHA * b_in
+                            if c_max >= 0.25 * DIST_CUSUM_ALARM and bias * c_sign > 0.0:
+                                bias = 0.0
+                            dist_bias[j] = min(F64_MAX, max(-F64_MAX, bias * dist_unit))
                         dist_count[j] += 1
-                auto_lw = _dist_lw(p_new)
+                auto_lw = _dist_lw(p=p_new)
                 eff_lw = lw_caller * auto_lw
 
-                if eff_lw > 0.0 and rate_labels[j] >= 60:
+                if eff_lw > 0.0 and rate_labels[j] >= WARM_LABELS:
                     sh_j = shadow_xhat[j]
                     sh_a = shadow_anchor[j]
                     sh_age = shadow_age[j]
@@ -2126,25 +2820,46 @@ if njit is not None:  # all kernels below compile lazily on first call
                         for k in range(nf_r):
                             wk = rate_weights[j, k]
                             if k == own_pos:
-                                if wk > -min_damp:
-                                    wk = -min_damp
-                                sh_acc += wk * (np.arcsinh((sh_j - fi_j) / feat_scale[j]) / 3.0)
+                                if wk > -MIN_DAMP:
+                                    wk = -MIN_DAMP
+                                sh_acc += wk * (
+                                    (knee_j / 3.0)
+                                    * np.arcsinh(
+                                        _normalized_delta(value=sh_j, reference=fi_j, scale=fs_j)
+                                        / knee_j
+                                    )
+                                )
                             elif 1 <= k <= d:
                                 ck = k - 1
                                 rck = roles[ck]
                                 if (
                                     ck != j
                                     and not binary[ck]
-                                    and rck != _ROLE_CONTROL
-                                    and _can_drive(rck, rj)
+                                    and rck != ROLE_CONTROL
+                                    and _can_drive(src_role=rck, dst_role=rj)
+                                    and _edge_allowed(input_mask, j, ck)
                                     and np.isfinite(live[ck])
                                     and np.isfinite(first[ck])
                                     and scale[ck] > 0.0
-                                    and abs(first[ck] - fi_j) <= 10.0 * sc_j
-                                    and feat_scale[ck] <= 5.0 * sc_j
-                                    and sc_j <= 5.0 * feat_scale[ck]
+                                    and abs(first[ck] - fi_j) <= 10.0 * ps_j
+                                    and (
+                                        feat_scale[ck] if rck == ROLE_EXOGENOUS else scale[ck]
+                                    )
+                                    <= 5.0 * ps_j
+                                    and ps_j
+                                    <= 5.0
+                                    * (
+                                        feat_scale[ck] if rck == ROLE_EXOGENOUS else scale[ck]
+                                    )
                                 ):
-                                    sh_acc += wk * (np.arcsinh((live[ck] - sh_j) / sc_j) / 3.0)
+                                    sh_acc += wk * (
+                                        np.arcsinh(
+                                            _normalized_delta(
+                                                value=live[ck], reference=sh_j, scale=ps_j
+                                            )
+                                        )
+                                        / 3.0
+                                    )
                                 else:
                                     sh_acc += wk * phi_r[k]
                             else:
@@ -2155,28 +2870,53 @@ if njit is not None:  # all kernels below compile lazily on first call
                             sh_rate = cap
                         elif sh_rate < -cap:
                             sh_rate = -cap
-                        sh_nx = sh_j + sh_rate
+                        sh_nx = min(F64_MAX, max(-F64_MAX, sh_j + sh_rate))
                         if has_eq and eq_pull > 0.0:
-                            sh_nx += eq_pull * (z_eq - sh_nx)
+                            sh_nx = _linear_value(start=sh_nx, end=z_eq, fraction=eq_pull)
                         if sh_nx < lo_b:
                             sh_nx = lo_b
                         elif sh_nx > hi_b:
                             sh_nx = hi_b
-                        if sh_age >= shadow_min_age:
-                            err_s = abs(sh_nx - v)
-                            frz_s = abs(sh_a - v)
+                        if sh_age >= SHADOW_MIN_AGE:
+                            err_s = min(F64_MAX, abs(sh_nx - v))
+                            frz_s = min(F64_MAX, abs(sh_a - v))
                             if shadow_count[j] == 0:
                                 shadow_err[j] = err_s
                                 shadow_frz[j] = frz_s
+                                shadow_noise[j] = err_s
                             else:
-                                shadow_err[j] = (1.0 - shadow_alpha) * shadow_err[
+                                shadow_err[j] = (1.0 - SHADOW_ALPHA) * shadow_err[
                                     j
-                                ] + shadow_alpha * err_s
-                                shadow_frz[j] = (1.0 - shadow_alpha) * shadow_frz[
+                                ] + SHADOW_ALPHA * err_s
+                                shadow_frz[j] = (1.0 - SHADOW_ALPHA) * shadow_frz[
                                     j
-                                ] + shadow_alpha * frz_s
+                                ] + SHADOW_ALPHA * frz_s
+                                sn = shadow_noise[j]
+                                err_c = err_s
+                                if (
+                                    sn > 0.0
+                                    and shadow_count[j] >= 10
+                                    and err_c > DIST_SCALE_CLIP * sn
+                                ):
+                                    err_c = DIST_SCALE_CLIP * sn
+                                if sn == 0.0:
+                                    shadow_noise[j] = err_c
+                                else:
+                                    r_lo = v
+                                    r_hi = v
+                                    for rs in range(RING_SPAN):
+                                        rv = ring[rs, j]
+                                        if np.isfinite(rv):
+                                            if rv < r_lo:
+                                                r_lo = rv
+                                            if rv > r_hi:
+                                                r_hi = rv
+                                    if (r_hi - r_lo) > 0.0 or err_c > sn:
+                                        shadow_noise[j] = (
+                                            1.0 - DIST_SCALE_ALPHA
+                                        ) * sn + DIST_SCALE_ALPHA * err_c
                             shadow_count[j] += 1
-                        if sh_age >= shadow_horizon:
+                        if sh_age >= SHADOW_HORIZON:
                             shadow_xhat[j] = v
                             shadow_anchor[j] = v
                             shadow_age[j] = 1
@@ -2193,25 +2933,46 @@ if njit is not None:  # all kernels below compile lazily on first call
                         for k in range(nf_r):
                             wk = rate_weights[j, k]
                             if k == own_pos:
-                                if wk > -min_damp:
-                                    wk = -min_damp
-                                shl_acc += wk * (np.arcsinh((shl_j - fi_j) / feat_scale[j]) / 3.0)
+                                if wk > -MIN_DAMP:
+                                    wk = -MIN_DAMP
+                                shl_acc += wk * (
+                                    (knee_j / 3.0)
+                                    * np.arcsinh(
+                                        _normalized_delta(value=shl_j, reference=fi_j, scale=fs_j)
+                                        / knee_j
+                                    )
+                                )
                             elif 1 <= k <= d:
                                 ck = k - 1
                                 rck = roles[ck]
                                 if (
                                     ck != j
                                     and not binary[ck]
-                                    and rck != _ROLE_CONTROL
-                                    and _can_drive(rck, rj)
+                                    and rck != ROLE_CONTROL
+                                    and _can_drive(src_role=rck, dst_role=rj)
+                                    and _edge_allowed(input_mask, j, ck)
                                     and np.isfinite(live[ck])
                                     and np.isfinite(first[ck])
                                     and scale[ck] > 0.0
-                                    and abs(first[ck] - fi_j) <= 10.0 * sc_j
-                                    and feat_scale[ck] <= 5.0 * sc_j
-                                    and sc_j <= 5.0 * feat_scale[ck]
+                                    and abs(first[ck] - fi_j) <= 10.0 * ps_j
+                                    and (
+                                        feat_scale[ck] if rck == ROLE_EXOGENOUS else scale[ck]
+                                    )
+                                    <= 5.0 * ps_j
+                                    and ps_j
+                                    <= 5.0
+                                    * (
+                                        feat_scale[ck] if rck == ROLE_EXOGENOUS else scale[ck]
+                                    )
                                 ):
-                                    shl_acc += wk * (np.arcsinh((live[ck] - shl_j) / sc_j) / 3.0)
+                                    shl_acc += wk * (
+                                        np.arcsinh(
+                                            _normalized_delta(
+                                                value=live[ck], reference=shl_j, scale=ps_j
+                                            )
+                                        )
+                                        / 3.0
+                                    )
                                 else:
                                     shl_acc += wk * phi_r[k]
                             else:
@@ -2223,44 +2984,48 @@ if njit is not None:  # all kernels below compile lazily on first call
                         elif shl_rate < -cap_l:
                             shl_rate = -cap_l
                         shl_trust = _compute_trust_nb(
-                            j,
-                            rj,
-                            d,
-                            roles,
-                            sc_j,
-                            span_j,
-                            True,
-                            has_eq,
-                            shadow_count,
-                            shadow_err,
-                            shadow_frz,
-                            eq_err,
-                            eq_mad,
-                            rate_weights,
-                            rate_precision,
-                            step_speed,
-                            dist_scale,
-                            dist_count,
+                            j=j,
+                            rj=rj,
+                            d=d,
+                            roles=roles,
+                            sc_j=sc_j,
+                            span_j=span_j,
+                            has_rate=True,
+                            has_eq=has_eq,
+                            shadow_count=shadow_count,
+                            shadow_err=shadow_err,
+                            shadow_frz=shadow_frz,
+                            shadow_noise=shadow_noise,
+                            eq_err=eq_err,
+                            eq_mad=eq_mad,
+                            rate_weights=rate_weights,
+                            rate_precision=rate_precision,
+                            step_speed=step_speed,
+                            dist_scale=dist_scale,
+                            dist_count=dist_count,
+                            input_mask=input_mask,
                         )
-                        shl_nx = shl_j + shl_trust * shl_rate
+                        shl_nx = min(F64_MAX, max(-F64_MAX, shl_j + shl_trust * shl_rate))
                         if has_eq and eq_pull > 0.0 and shl_trust > 0.0:
-                            shl_nx += (shl_trust * eq_pull) * (z_eq - shl_nx)
+                            shl_nx = _linear_value(
+                                start=shl_nx, end=z_eq, fraction=shl_trust * eq_pull
+                            )
                         if shl_nx < lo_b:
                             shl_nx = lo_b
                         elif shl_nx > hi_b:
                             shl_nx = hi_b
-                        for ai in range(4):
-                            if shl_age == shadow_ages[ai]:
-                                err_l = abs(shl_nx - v)
+                        for ai in range(SHADOW_AGE_COUNT):
+                            if shl_age == SHADOW_AGES[ai]:
+                                err_l = min(F64_MAX, abs(shl_nx - v))
                                 if shadow_age_count[j, ai] == 0:
                                     shadow_age_err[j, ai] = err_l
                                 else:
                                     shadow_age_err[j, ai] = (
-                                        1.0 - shadow_age_alpha
-                                    ) * shadow_age_err[j, ai] + shadow_age_alpha * err_l
+                                        1.0 - SHADOW_AGE_ALPHA
+                                    ) * shadow_age_err[j, ai] + SHADOW_AGE_ALPHA * err_l
                                 shadow_age_count[j, ai] += 1
                                 break
-                        if shl_age >= shadow_long_horizon:
+                        if shl_age >= SHADOW_LONG_HORIZON:
                             shadow_long_xhat[j] = v
                             shadow_long_age[j] = 1
                         else:
@@ -2271,73 +3036,91 @@ if njit is not None:  # all kernels below compile lazily on first call
                     shadow_long_age[j] = 0
                 if eff_lw > 0.0:
                     if np.isfinite(obs_mean[j]):
-                        obs_mean[j] = (1.0 - mean_alpha) * obs_mean[j] + mean_alpha * v
+                        obs_mean[j] = (1.0 - MEAN_ALPHA) * obs_mean[j] + MEAN_ALPHA * v
                     else:
                         obs_mean[j] = v
-                if eff_lw > 0.0 and 1 <= dt <= 60 and np.isfinite(last_obs[j]):
-                    avg_rate_n = ((v - last_obs[j]) / dt) / sc_j
+                if eff_lw > 0.0 and 1 <= dt <= MAX_TRAIN_DT and np.isfinite(last_obs[j]):
+                    avg_rate_n = _normalized_rate(value=v, reference=last_obs[j], dt=dt, scale=sc_j)
                     spd_sample = abs(avg_rate_n)
                     if spd_sample > max_span_cap:
                         spd_sample = max_span_cap
-                    if spd_sample > max_rate_cap:
-                        spd_sample = max_rate_cap
+                    if spd_sample > MAX_RATE_CAP:
+                        spd_sample = MAX_RATE_CAP
                     if step_speed[j] <= 0.0:
                         step_speed[j] = spd_sample
                     else:
-                        step_speed[j] = (1.0 - speed_alpha) * step_speed[
+                        step_speed[j] = (1.0 - SPEED_ALPHA) * step_speed[
                             j
-                        ] + speed_alpha * spd_sample
+                        ] + SPEED_ALPHA * spd_sample
                     rls_cap_n = (
-                        (max_rate_cap if max_span_cap > max_rate_cap else max_span_cap)
-                        if (
-                            has_ctrl_driver
-                            and (has_novel_ctrl or rate_labels[j] < 60)
-                        )
+                        (MAX_RATE_CAP if max_span_cap > MAX_RATE_CAP else max_span_cap)
+                        if (has_ctrl_driver and (relax_rate_cap or rate_labels[j] < WARM_LABELS))
                         else rate_cap_n
                     )
                     if abs(avg_rate_n) <= rls_cap_n:
+                        if mixed_onset:
+                            _diag_cap(P=rate_precision[j], cap=CTRL_PRIOR_BUDGET)
                         for k in range(nf_r):
                             # Divide (not multiply by 1/dt) to round exactly like numpy.
                             avg_phi[k] = phi_acc[j, k] / dt
                         _rls_k(
-                            rate_weights[j],
-                            rate_precision[j],
-                            avg_phi,
-                            avg_rate_n,
-                            forget_r,
-                            rls_cap_n,
-                            eff_lw,
+                            w=rate_weights[j],
+                            P=rate_precision[j],
+                            x=avg_phi,
+                            y=avg_rate_n,
+                            forget=forget_r,
+                            error_clip=rls_cap_n,
+                            learn_weight=eff_lw,
                         )
-                        if rate_weights[j, own_pos] > -min_damp:
-                            rate_weights[j, own_pos] = -min_damp
+                        if rate_weights[j, own_pos] > -MIN_DAMP:
+                            # Match the weakly identified damping projection in fusion.step.
+                            p_own = rate_precision[j, own_pos, own_pos]
+                            if (
+                                p_own > 1.0 / RATE_RIDGE
+                                and rate_precision[j, 0, 0] > 1.0 / RATE_RIDGE
+                            ):
+                                shift = (rate_weights[j, own_pos] + MIN_DAMP) / p_own
+                                for k in range(own_pos):
+                                    rate_weights[j, k] -= shift * rate_precision[j, k, own_pos]
+                            rate_weights[j, own_pos] = -MIN_DAMP
                         rate_labels[j] += 1
-                if eff_lw > 0.0 and t % 5 == 0 and n_fresh_other >= 1:
-                    tgt_e = ((v - fi_j) / sc_j) / 3.0
-                    if tgt_e > eq_lin_cap:
-                        tgt_e = eq_lin_cap
-                    elif tgt_e < -eq_lin_cap:
-                        tgt_e = -eq_lin_cap
+                if eff_lw > 0.0 and t % EQ_STRIDE == 0 and n_fresh_other >= 1:
+                    tgt_e = (_normalized_delta(value=v, reference=fi_j, scale=sc_j)) / 3.0
+                    if tgt_e > EQ_LIN_CAP:
+                        tgt_e = EQ_LIN_CAP
+                    elif tgt_e < -EQ_LIN_CAP:
+                        tgt_e = -EQ_LIN_CAP
                     if eq_labels[j] >= 10:
                         pre_e = pred_e if has_eq else _dot(eq_weights[j], phi_e)
-                        if pre_e > eq_lin_cap:
-                            pre_e = eq_lin_cap
-                        elif pre_e < -eq_lin_cap:
-                            pre_e = -eq_lin_cap
+                        if pre_e > EQ_LIN_CAP:
+                            pre_e = EQ_LIN_CAP
+                        elif pre_e < -EQ_LIN_CAP:
+                            pre_e = -EQ_LIN_CAP
                         err_e = abs(tgt_e - pre_e)
-                        mean_e = ((obs_mean[j] - fi_j) / sc_j) / 3.0
+                        mean_e = (
+                            _normalized_delta(value=obs_mean[j], reference=fi_j, scale=sc_j)
+                        ) / 3.0
                         mad_e = abs(tgt_e - mean_e)
                         if eq_mad[j] <= 0.0:
                             eq_err[j] = err_e
                             eq_mad[j] = mad_e
                         else:
-                            eq_err[j] = (1.0 - eq_stat_alpha) * eq_err[j] + eq_stat_alpha * err_e
-                            eq_mad[j] = (1.0 - eq_stat_alpha) * eq_mad[j] + eq_stat_alpha * mad_e
+                            eq_err[j] = (1.0 - EQ_STAT_ALPHA) * eq_err[j] + EQ_STAT_ALPHA * err_e
+                            eq_mad[j] = (1.0 - EQ_STAT_ALPHA) * eq_mad[j] + EQ_STAT_ALPHA * mad_e
                     eq_clip = 0.5 * (span_j / sc_j) / 3.0
                     if eq_clip < 1.0:
                         eq_clip = 1.0
                     elif eq_clip > 30.0:
                         eq_clip = 30.0
-                    _rls_k(eq_weights[j], eq_precision[j], phi_e, tgt_e, forget_e, eq_clip, eff_lw)
+                    _rls_k(
+                        w=eq_weights[j],
+                        P=eq_precision[j],
+                        x=phi_e,
+                        y=tgt_e,
+                        forget=forget_e,
+                        error_clip=eq_clip,
+                        learn_weight=eff_lw,
+                    )
                     eq_labels[j] += 1
                 xhat[j] = v
                 last_obs[j] = v
@@ -2347,28 +3130,30 @@ if njit is not None:  # all kernels below compile lazily on first call
                 dt_acc[j] = 0
             else:
                 trust = _compute_trust_nb(
-                    j,
-                    rj,
-                    d,
-                    roles,
-                    sc_j,
-                    span_j,
-                    rate_labels[j] >= 60,
-                    has_eq,
-                    shadow_count,
-                    shadow_err,
-                    shadow_frz,
-                    eq_err,
-                    eq_mad,
-                    rate_weights,
-                    rate_precision,
-                    step_speed,
-                    dist_scale,
-                    dist_count,
+                    j=j,
+                    rj=rj,
+                    d=d,
+                    roles=roles,
+                    sc_j=sc_j,
+                    span_j=span_j,
+                    has_rate=rate_labels[j] >= WARM_LABELS,
+                    has_eq=has_eq,
+                    shadow_count=shadow_count,
+                    shadow_err=shadow_err,
+                    shadow_frz=shadow_frz,
+                    shadow_noise=shadow_noise,
+                    eq_err=eq_err,
+                    eq_mad=eq_mad,
+                    rate_weights=rate_weights,
+                    rate_precision=rate_precision,
+                    step_speed=step_speed,
+                    dist_scale=dist_scale,
+                    dist_count=dist_count,
+                    input_mask=input_mask,
                 )
-                nx = xh_j + trust * rate
+                nx = min(F64_MAX, max(-F64_MAX, xh_j + trust * rate))
                 if has_eq and eq_pull > 0.0 and trust > 0.0:
-                    nx += (trust * eq_pull) * (z_eq - nx)
+                    nx = _linear_value(start=nx, end=z_eq, fraction=trust * eq_pull)
                 if nx < lo_b:
                     nx = lo_b
                 elif nx > hi_b:
@@ -2376,429 +3161,16 @@ if njit is not None:  # all kernels below compile lazily on first call
                 xhat[j] = nx
                 shadow_age[j] = 0
                 shadow_long_age[j] = 0
-                if dt_acc[j] > 60:
+                if dt_acc[j] > MAX_TRAIN_DT:
                     for k in range(nf_r):
                         phi_acc[j, k] = 0.0
 
-        slot = t % 16
+        slot = t % RING_SPAN
         for j in range(d):
             ring[slot, j] = xhat[j]
         ring_stamps[slot] = t
 
-    @njit(cache=True)
-    def _fusion_rollout(
-        fus_tuple,
-        t_now,
-        binary,
-        roles,
-        last,
-        first,
-        scale,
-        low,
-        high,
-        hold_mask,
-        hold_traj,
-        lags,
-        out,
-    ):
-        (
-            xhat,
-            rate_weights,
-            rate_precision,
-            eq_weights,
-            _eq_precision,
-            rate_labels,
-            eq_labels,
-            ring,
-            ring_stamps,
-            _phi_acc,
-            _dt_acc,
-            _last_obs,
-            _last_time,
-            step_speed,
-            obs_mean,
-            eq_err,
-            eq_mad,
-            _shadow_xhat,
-            _shadow_anchor,
-            _shadow_age,
-            shadow_err,
-            shadow_frz,
-            shadow_count,
-            _shadow_long_xhat,
-            _shadow_long_age,
-            _shadow_age_err,
-            _shadow_age_count,
-            _dist_prob,
-            _dist_drift,
-            dist_scale,
-            dist_count,
-            _dist_cusum_pos,
-            _dist_cusum_neg,
-            _dist_bias,
-        ) = fus_tuple
-        d = binary.shape[0]
-        nf_r = 2 * d + 2
-        own_pos = nf_r - 1
-        nf_e = d + 1
-        max_lag = lags[lags.shape[0] - 1]
-        min_damp = 0.002
-        base_eq_pull = 0.006
-        eq_pull_max = 0.35
-        static_pull_max = 0.92
-        act_guard = 0.04
-        ref_step_frac = 0.006
-        skill_boost_lo = 0.78
-        max_rate_scale = 0.15
-        max_rate_cap = 50.0
-        eq_lin_cap = 200.0 / 3.0
-        pos_lo_tight = 0.22
-        pos_hi_tight = 0.78
-        pos_blend_span = 0.18
-        min_bound_mult = 0.02
-        shadow_warm = 60
-
-        sim_xhat = np.empty(d, dtype=np.float64)
-        for j in range(d):
-            sim_xhat[j] = xhat[j] if np.isfinite(xhat[j]) else last[j]
-        sim_ring = ring.copy()
-        sim_stamps = ring_stamps.copy()
-
-        for j in range(d):
-            for li in range(lags.shape[0]):
-                out[j, li] = np.nan
-
-        lo_b = np.zeros(d, dtype=np.float64)
-        hi_b = np.zeros(d, dtype=np.float64)
-        rate_cap_n = np.full(d, max_rate_scale, dtype=np.float64)
-        eq_pull_arr = np.zeros(d, dtype=np.float64)
-        trust_arr = np.ones(d, dtype=np.float64)
-        has_rate_arr = np.zeros(d, dtype=np.bool_)
-        has_eq_arr = np.zeros(d, dtype=np.bool_)
-
-        for j in range(d):
-            rj = roles[j]
-            if (
-                binary[j]
-                or rj == _ROLE_CONTROL
-                or not np.isfinite(sim_xhat[j])
-                or not np.isfinite(first[j])
-                or scale[j] <= 0.0
-            ):
-                continue
-            sc_j = scale[j]
-            xh_j = sim_xhat[j]
-            has_lohi = np.isfinite(low[j]) and np.isfinite(high[j])
-            rng_j = (high[j] - low[j]) if has_lohi else 0.0
-            span_j = rng_j if rng_j > sc_j else sc_j
-
-            ctrl_cap_n = 0.0
-            for k in range(d):
-                if (
-                    k != j
-                    and roles[k] == _ROLE_CONTROL
-                    and _can_drive(_ROLE_CONTROL, rj)
-                    and (np.isfinite(sim_xhat[k]) or hold_mask[k])
-                ):
-                    w_ck = abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
-                    ctrl_cap_n += w_ck
-            ctrl_cap_n *= _CTRL_CAP_GAIN
-            max_span_cap = 0.5 * (span_j / sc_j)
-            if max_span_cap < max_rate_scale:
-                max_span_cap = max_rate_scale
-            rc = 3.5 * step_speed[j]
-            if ctrl_cap_n > rc:
-                rc = ctrl_cap_n
-            if rc < max_rate_scale:
-                rc = max_rate_scale
-            if rc > max_span_cap:
-                rc = max_span_cap
-            if rc > max_rate_cap:
-                rc = max_rate_cap
-            rate_cap_n[j] = rc
-
-            lo_mult = 1.0
-            hi_mult = 1.0
-            if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
-                pos = (obs_mean[j] - low[j]) / rng_j
-                if pos < 0.0:
-                    pos = 0.0
-                elif pos > 1.0:
-                    pos = 1.0
-                lo_mult = (pos - pos_lo_tight) / pos_blend_span
-                if lo_mult < min_bound_mult:
-                    lo_mult = min_bound_mult
-                elif lo_mult > 1.0:
-                    lo_mult = 1.0
-                hi_mult = (pos_hi_tight - pos) / pos_blend_span
-                if hi_mult < min_bound_mult:
-                    hi_mult = min_bound_mult
-                elif hi_mult > 1.0:
-                    hi_mult = 1.0
-            lo_b[j] = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
-            hi_b[j] = high[j] + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
-
-            n_other_real_j = 0
-            for k in range(d):
-                rk = roles[k]
-                if (
-                    k != j
-                    and not binary[k]
-                    and rk != _ROLE_CONTROL
-                    and _can_drive(rk, rj)
-                    and (np.isfinite(sim_xhat[k]) or hold_mask[k])
-                ):
-                    n_other_real_j += 1
-
-            has_rate_arr[j] = rate_labels[j] >= 60
-            has_eq_j = eq_labels[j] >= 60 and n_other_real_j >= 1
-            has_eq_arr[j] = has_eq_j
-
-            if has_eq_j:
-                eq_skill = 0.0
-                if eq_mad[j] > 1e-6:
-                    eq_skill = 1.0 - eq_err[j] / eq_mad[j]
-                    if eq_skill < 0.0:
-                        eq_skill = 0.0
-                    elif eq_skill > 1.0:
-                        eq_skill = 1.0
-                elif eq_labels[j] < 15:
-                    eq_skill = 0.5
-                step_frac = (step_speed[j] * sc_j) / span_j
-                speed_ratio = step_frac / ref_step_frac
-                if speed_ratio < 1.0:
-                    speed_ratio = 1.0
-                cadence_pull = base_eq_pull * speed_ratio * eq_skill
-                high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
-                if high_skill < 0.0:
-                    high_skill = 0.0
-                skill_pull = base_eq_pull * eq_skill + 0.22 * high_skill * high_skill
-                eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
-                if eq_pull > eq_pull_max:
-                    eq_pull = eq_pull_max
-                ctrl_w = 0.0
-                other_w = 0.0
-                for k in range(d):
-                    rk = roles[k]
-                    if k == j or not _can_drive(rk, rj):
-                        continue
-                    w_mag = abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
-                    if rk == _ROLE_CONTROL:
-                        ctrl_w += w_mag
-                    else:
-                        other_w += w_mag
-                tot_w = ctrl_w + other_w
-                ctrl_frac = (ctrl_w / tot_w) if tot_w > 1e-9 else 0.0
-                unactuated = 1.0 - ctrl_frac / act_guard
-                if unactuated > 0.0 and eq_skill > 0.55:
-                    if unactuated > 1.0:
-                        unactuated = 1.0
-                    eq_hi = (eq_skill - 0.55) / 0.35
-                    if eq_hi > 1.0:
-                        eq_hi = 1.0
-                    eq_adv = 0.0
-                    if shadow_count[j] >= shadow_warm and shadow_err[j] > 1e-9:
-                        eq_mae_phys = 3.0 * sc_j * eq_err[j]
-                        adv = 1.0 - eq_mae_phys / shadow_err[j]
-                        if adv > 0.0:
-                            eq_adv = 1.0 if adv > 1.0 else adv
-                    static_pull = unactuated * (0.90 * eq_hi * eq_hi + 0.35 * eq_adv * eq_skill)
-                    if static_pull > static_pull_max:
-                        static_pull = static_pull_max
-                    if static_pull > eq_pull:
-                        eq_pull = static_pull
-                eq_pull_arr[j] = eq_pull
-
-            trust_arr[j] = _compute_trust_nb(
-                j,
-                rj,
-                d,
-                roles,
-                sc_j,
-                span_j,
-                has_rate_arr[j],
-                has_eq_j,
-                shadow_count,
-                shadow_err,
-                shadow_frz,
-                eq_err,
-                eq_mad,
-                rate_weights,
-                rate_precision,
-                step_speed,
-                dist_scale,
-                dist_count,
-            )
-
-        z_all = np.zeros(d, dtype=np.float64)
-        ze_all = np.zeros(d, dtype=np.float64)
-        dz_all = np.zeros(d, dtype=np.float64)
-        blag_all = np.zeros(d, dtype=np.float64)
-        phi_r = np.zeros(nf_r, dtype=np.float64)
-        phi_e = np.zeros(nf_e, dtype=np.float64)
-        next_xhat = np.empty(d, dtype=np.float64)
-
-        lag_ptr = 0
-        n_lags = lags.shape[0]
-        for step_i in range(1, max_lag + 1):
-            sim_t = t_now + step_i
-            for j in range(d):
-                if hold_mask[j]:
-                    sim_xhat[j] = hold_traj[step_i - 1, j]
-
-            prev_t = sim_t - 10
-            prev_slot = prev_t % 16
-            has_prev = prev_t >= 0 and sim_stamps[prev_slot] == prev_t
-            for j in range(d):
-                lv = sim_xhat[j]
-                z_all[j] = 0.0
-                ze_all[j] = 0.0
-                dz_all[j] = 0.0
-                blag_all[j] = 0.0
-                if binary[j]:
-                    bsum = 0.0
-                    bcnt = 0
-                    for lag_b in range(4, 13):
-                        at = sim_t - lag_b
-                        if at >= 0:
-                            sl = at % 16
-                            if sim_stamps[sl] == at and np.isfinite(sim_ring[sl, j]):
-                                bsum += sim_ring[sl, j]
-                                bcnt += 1
-                    blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
-                elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
-                    rj_r = roles[j]
-                    if rj_r == _ROLE_CONTROL:
-                        has_lohi_j = np.isfinite(low[j]) and np.isfinite(high[j])
-                        rng_ctrl = (high[j] - low[j]) if has_lohi_j else 0.0
-                        ctrl_scale = rng_ctrl if rng_ctrl > scale[j] else scale[j]
-                        z_all[j] = 3.0 * np.arcsinh(((lv - first[j]) / ctrl_scale) / 3.0)
-                        ze_all[j] = 0.0
-                        if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                            dz_all[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / ctrl_scale)
-                    else:
-                        fs_j = scale[j]
-                        if (
-                            rj_r == _ROLE_EXOGENOUS
-                            and np.isfinite(low[j])
-                            and np.isfinite(high[j])
-                        ):
-                            rng_exo = (high[j] - low[j]) / 3.0
-                            if rng_exo > fs_j:
-                                fs_j = rng_exo
-                        u_j = (lv - first[j]) / fs_j
-                        z_all[j] = np.arcsinh(u_j) / 3.0
-                        ze = u_j / 3.0
-                        if ze > eq_lin_cap:
-                            ze = eq_lin_cap
-                        elif ze < -eq_lin_cap:
-                            ze = -eq_lin_cap
-                        ze_all[j] = ze
-                        if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                            dz_all[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / fs_j)
-
-            for j in range(d):
-                next_xhat[j] = sim_xhat[j]
-                rj = roles[j]
-                if binary[j] or rj == _ROLE_CONTROL or hold_mask[j] or not np.isfinite(sim_xhat[j]):
-                    continue
-                if not (has_rate_arr[j] or has_eq_arr[j]):
-                    continue
-                sc_j = scale[j]
-                fi_j = first[j]
-                xh_j = sim_xhat[j]
-                phi_r[0] = 1.0
-                phi_e[0] = 1.0
-                for k in range(d):
-                    rk = roles[k]
-                    if k == j or not np.isfinite(sim_xhat[k]) or not _can_drive(rk, rj):
-                        phi_r[1 + k] = 0.0
-                        phi_r[1 + d + k] = 0.0
-                        phi_e[1 + k] = 0.0
-                        continue
-                    lv = sim_xhat[k]
-                    if binary[k]:
-                        phi_r[1 + k] = lv
-                        phi_r[1 + d + k] = blag_all[k]
-                        phi_e[1 + k] = 0.0
-                    elif rk == _ROLE_CONTROL:
-                        phi_r[1 + k] = z_all[k]
-                        phi_r[1 + d + k] = dz_all[k]
-                        phi_e[1 + k] = 0.0
-                    else:
-                        if np.isfinite(first[k]) and scale[k] > 0.0:
-                            ps_k = scale[k]
-                            if (
-                                rk == _ROLE_EXOGENOUS
-                                and np.isfinite(low[k])
-                                and np.isfinite(high[k])
-                            ):
-                                rng_k = (high[k] - low[k]) / 3.0
-                                if rng_k > ps_k:
-                                    ps_k = rng_k
-                            fi_k = first[k]
-                            if (
-                                abs(fi_k - fi_j) <= 10.0 * sc_j
-                                and ps_k <= 5.0 * sc_j
-                                and sc_j <= 5.0 * ps_k
-                            ):
-                                phi_r[1 + k] = np.arcsinh((lv - xh_j) / sc_j) / 3.0
-                            else:
-                                phi_r[1 + k] = z_all[k]
-                        else:
-                            phi_r[1 + k] = 0.0
-                        phi_r[1 + d + k] = dz_all[k]
-                        phi_e[1 + k] = ze_all[k]
-                phi_r[own_pos] = z_all[j]
-
-                rate = 0.0
-                if has_rate_arr[j]:
-                    acc = 0.0
-                    for k in range(nf_r):
-                        wk = rate_weights[j, k]
-                        if k == own_pos and wk > -min_damp:
-                            wk = -min_damp
-                        acc += wk * phi_r[k]
-                    rate = acc * sc_j
-                    cap = rate_cap_n[j] * sc_j
-                    if rate > cap:
-                        rate = cap
-                    elif rate < -cap:
-                        rate = -cap
-
-                nx = xh_j + trust_arr[j] * rate
-                if has_eq_arr[j] and eq_pull_arr[j] > 0.0 and trust_arr[j] > 0.0:
-                    se = _dot(eq_weights[j], phi_e)
-                    if se > eq_lin_cap:
-                        se = eq_lin_cap
-                    elif se < -eq_lin_cap:
-                        se = -eq_lin_cap
-                    z_eq = fi_j + sc_j * (se * 3.0)
-                    if z_eq < lo_b[j]:
-                        z_eq = lo_b[j]
-                    elif z_eq > hi_b[j]:
-                        z_eq = hi_b[j]
-                    nx += (trust_arr[j] * eq_pull_arr[j]) * (z_eq - nx)
-                if nx < lo_b[j]:
-                    nx = lo_b[j]
-                elif nx > hi_b[j]:
-                    nx = hi_b[j]
-                next_xhat[j] = nx
-
-            for j in range(d):
-                sim_xhat[j] = next_xhat[j]
-            sl_w = sim_t % 16
-            for j in range(d):
-                sim_ring[sl_w, j] = sim_xhat[j]
-            sim_stamps[sl_w] = sim_t
-
-            if lag_ptr < n_lags and step_i == lags[lag_ptr]:
-                for j in range(d):
-                    if not binary[j] and np.isfinite(sim_xhat[j]):
-                        out[j, lag_ptr] = sim_xhat[j]
-                lag_ptr += 1
-
-    @njit(cache=True)
+    @_kernel
     def _fusion_rollout_init(
         fus_tuple,
         t_now,
@@ -2811,6 +3183,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         high,
         hold_mask,
         include_disturbance,
+        input_mask,
     ):
         (
             xhat,
@@ -2847,36 +3220,23 @@ if njit is not None:  # all kernels below compile lazily on first call
             _dist_cusum_pos,
             _dist_cusum_neg,
             _dist_bias,
+            shadow_noise,
         ) = fus_tuple
         d = binary.shape[0]
         own_pos = 2 * d + 1
-        min_damp = 0.002
-        base_eq_pull = 0.006
-        eq_pull_max = 0.35
-        static_pull_max = 0.92
-        act_guard = 0.04
-        ref_step_frac = 0.006
-        skill_boost_lo = 0.78
-        max_rate_scale = 0.15
-        max_rate_cap = 50.0
-        pos_lo_tight = 0.22
-        pos_hi_tight = 0.78
-        pos_blend_span = 0.18
-        min_bound_mult = 0.02
-        shadow_warm = 60
 
         sim_xhat = np.empty(d, dtype=np.float64)
         for j in range(d):
             sim_xhat[j] = xhat[j] if np.isfinite(xhat[j]) else last[j]
         sim_ring = ring.copy()
         sim_stamps = ring_stamps.copy()
-        step_state = np.zeros(3, dtype=np.int64)
-        t_now_arr = np.empty(1, dtype=np.int64)
+        step_state = np.zeros(shape=3, dtype=np.int64)
+        t_now_arr = np.empty(shape=1, dtype=np.int64)
         t_now_arr[0] = t_now
 
         lo_b = np.zeros(d, dtype=np.float64)
         hi_b = np.zeros(d, dtype=np.float64)
-        rate_cap_n = np.full(d, max_rate_scale, dtype=np.float64)
+        rate_cap_n = np.full(d, MAX_RATE_SCALE, dtype=np.float64)
         eq_pull_arr = np.zeros(d, dtype=np.float64)
         trust_arr = np.ones(d, dtype=np.float64)
         has_rate_arr = np.zeros(d, dtype=np.bool_)
@@ -2885,26 +3245,26 @@ if njit is not None:  # all kernels below compile lazily on first call
         epi_std = np.zeros(d, dtype=np.float64)
         dist_drift_arr = np.zeros(d, dtype=np.float64)
         epi_sig_phys = np.zeros(d, dtype=np.float64)
-        epi_damp = np.full(d, min_damp, dtype=np.float64)
+        epi_damp = np.full(d, MIN_DAMP, dtype=np.float64)
         epi_cap = np.zeros(d, dtype=np.float64)
         epi_prior_phys = np.zeros(d, dtype=np.float64)
         epi_p0 = np.zeros(d, dtype=np.float64)
 
         for j in range(d):
             rw_o = rate_weights[j, own_pos]
-            if rw_o > -min_damp:
-                rw_o = -min_damp
+            if rw_o > -MIN_DAMP:
+                rw_o = -MIN_DAMP
             dm_j = -rw_o
-            if dm_j < min_damp:
-                dm_j = min_damp
-            elif dm_j > 0.5:
-                dm_j = 0.5
+            if dm_j < MIN_DAMP:
+                dm_j = MIN_DAMP
+            elif dm_j > MAX_EPI_DAMP:
+                dm_j = MAX_EPI_DAMP
             epi_damp[j] = dm_j
 
             rj = roles[j]
             if (
                 binary[j]
-                or rj == _ROLE_CONTROL
+                or rj == ROLE_CONTROL
                 or not np.isfinite(sim_xhat[j])
                 or not np.isfinite(first[j])
                 or scale[j] <= 0.0
@@ -2913,7 +3273,7 @@ if njit is not None:  # all kernels below compile lazily on first call
             sc_j = scale[j]
             xh_j = sim_xhat[j]
             has_lohi = np.isfinite(low[j]) and np.isfinite(high[j])
-            rng_j = (high[j] - low[j]) if has_lohi else 0.0
+            rng_j = min(F64_MAX, high[j] - low[j]) if has_lohi else 0.0
             span_j = rng_j if rng_j > sc_j else sc_j
 
             ctrl_cap_n = 0.0
@@ -2921,8 +3281,9 @@ if njit is not None:  # all kernels below compile lazily on first call
             for k in range(d):
                 if (
                     k != j
-                    and roles[k] == _ROLE_CONTROL
-                    and _can_drive(_ROLE_CONTROL, rj)
+                    and roles[k] == ROLE_CONTROL
+                    and _can_drive(src_role=ROLE_CONTROL, dst_role=rj)
+                    and _edge_allowed(input_mask, j, k)
                     and (np.isfinite(sim_xhat[k]) or hold_mask[k])
                 ):
                     w1 = rate_weights[j, 1 + k]
@@ -2937,7 +3298,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     g_k *= sc_j
                     if g_k > max_ctrl_gain:
                         max_ctrl_gain = g_k
-            ctrl_cap_n *= _CTRL_CAP_GAIN
+            ctrl_cap_n *= CTRL_CAP_GAIN
             ep_j = max_ctrl_gain
             sp2 = 2.0 * step_speed[j] * sc_j
             if sp2 > ep_j:
@@ -2945,43 +3306,50 @@ if njit is not None:  # all kernels below compile lazily on first call
             spn = 0.01 * span_j
             if spn > ep_j:
                 ep_j = spn
-            epi_prior_phys[j] = ep_j
+            epi_prior_phys[j] = min(F64_MAX, ep_j)
             epi_p0[j] = rate_precision[j, 1 + j, 1 + j]
             max_span_cap = 0.5 * (span_j / sc_j)
-            if max_span_cap < max_rate_scale:
-                max_span_cap = max_rate_scale
+            if max_span_cap < MAX_RATE_SCALE:
+                max_span_cap = MAX_RATE_SCALE
             rc = 3.5 * step_speed[j]
             if ctrl_cap_n > rc:
                 rc = ctrl_cap_n
-            if rc < max_rate_scale:
-                rc = max_rate_scale
+            if rc < MAX_RATE_SCALE:
+                rc = MAX_RATE_SCALE
             if rc > max_span_cap:
                 rc = max_span_cap
-            if rc > max_rate_cap:
-                rc = max_rate_cap
+            if rc > MAX_RATE_CAP:
+                rc = MAX_RATE_CAP
             rate_cap_n[j] = rc
 
             lo_mult = 1.0
             hi_mult = 1.0
-            if has_lohi and rng_j > 0.0 and rate_labels[j] >= 60 and np.isfinite(obs_mean[j]):
+            if (
+                has_lohi
+                and rng_j > 0.0
+                and rate_labels[j] >= WARM_LABELS
+                and np.isfinite(obs_mean[j])
+            ):
                 pos = (obs_mean[j] - low[j]) / rng_j
                 if pos < 0.0:
                     pos = 0.0
                 elif pos > 1.0:
                     pos = 1.0
-                lo_mult = (pos - pos_lo_tight) / pos_blend_span
-                if lo_mult < min_bound_mult:
-                    lo_mult = min_bound_mult
+                lo_mult = (pos - POS_LO_TIGHT) / POS_BLEND_SPAN
+                if lo_mult < MIN_BOUND_MULT:
+                    lo_mult = MIN_BOUND_MULT
                 elif lo_mult > 1.0:
                     lo_mult = 1.0
-                hi_mult = (pos_hi_tight - pos) / pos_blend_span
-                if hi_mult < min_bound_mult:
-                    hi_mult = min_bound_mult
+                hi_mult = (POS_HI_TIGHT - pos) / POS_BLEND_SPAN
+                if hi_mult < MIN_BOUND_MULT:
+                    hi_mult = MIN_BOUND_MULT
                 elif hi_mult > 1.0:
                     hi_mult = 1.0
             lo_b[j] = low[j] - 4.0 * sc_j * lo_mult if np.isfinite(low[j]) else xh_j - 4.0 * sc_j
             hi_b[j] = high[j] + 4.0 * sc_j * hi_mult if np.isfinite(high[j]) else xh_j + 4.0 * sc_j
-            ec = 0.5 * (hi_b[j] - lo_b[j])
+            lo_b[j] = max(-F64_MAX, lo_b[j])
+            hi_b[j] = min(F64_MAX, hi_b[j])
+            ec = _scaled_delta(value=hi_b[j], reference=lo_b[j], factor=0.5)
             epi_cap[j] = ec if ec > 0.0 else 0.0
 
             n_other_real_j = 0
@@ -2990,22 +3358,25 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if (
                     k != j
                     and not binary[k]
-                    and rk != _ROLE_CONTROL
-                    and _can_drive(rk, rj)
-                    and (np.isfinite(sim_xhat[k]) or hold_mask[k])
+                    and rk != ROLE_CONTROL
+                    and _can_drive(src_role=rk, dst_role=rj)
+                    and _edge_allowed(input_mask, j, k)
+                    and np.isfinite(first[k])
+                    and scale[k] > 0.0
+                    and np.isfinite(sim_xhat[k])
                 ):
                     n_other_real_j += 1
 
-            has_rate_arr[j] = rate_labels[j] >= 60
-            has_eq_j = eq_labels[j] >= 60 and n_other_real_j >= 1
+            has_rate_arr[j] = rate_labels[j] >= WARM_LABELS
+            has_eq_j = eq_labels[j] >= WARM_LABELS and n_other_real_j >= 1
             has_eq_arr[j] = has_eq_j
 
-            if include_disturbance and rj == _ROLE_STATE and dist_prob[j] >= 0.25:
+            if include_disturbance and rj == ROLE_STATE and dist_prob[j] >= DIST_ROLLOUT_MIN_PROB:
                 dist_drift_arr[j] = dist_prob[j] * dist_drift[j]
 
-            base_sig = 0.25 * step_speed[j]
-            if base_sig < 1e-4:
-                base_sig = 1e-4
+            base_sig = DIST_SCALE_SPEED_FRACTION * step_speed[j]
+            if base_sig < DIST_SCALE_FLOOR:
+                base_sig = DIST_SCALE_FLOOR
             sig_n_j = base_sig
             if dist_count[j] > 0:
                 ds_n = dist_scale[j] / sc_j
@@ -3024,31 +3395,35 @@ if njit is not None:  # all kernels below compile lazily on first call
                 elif eq_labels[j] < 15:
                     eq_skill = 0.5
                 step_frac = (step_speed[j] * sc_j) / span_j
-                speed_ratio = step_frac / ref_step_frac
+                speed_ratio = step_frac / REF_STEP_FRAC
                 if speed_ratio < 1.0:
                     speed_ratio = 1.0
-                cadence_pull = base_eq_pull * speed_ratio * eq_skill
-                high_skill = (eq_skill - skill_boost_lo) / (1.0 - skill_boost_lo)
+                cadence_pull = EQ_PULL * speed_ratio * eq_skill
+                high_skill = (eq_skill - SKILL_BOOST_LO) / (1.0 - SKILL_BOOST_LO)
                 if high_skill < 0.0:
                     high_skill = 0.0
-                skill_pull = base_eq_pull * eq_skill + 0.22 * high_skill * high_skill
+                skill_pull = EQ_PULL * eq_skill + 0.22 * high_skill * high_skill
                 eq_pull = cadence_pull if cadence_pull > skill_pull else skill_pull
-                if eq_pull > eq_pull_max:
-                    eq_pull = eq_pull_max
+                if eq_pull > EQ_PULL_MAX:
+                    eq_pull = EQ_PULL_MAX
                 ctrl_w = 0.0
                 other_w = 0.0
                 for k in range(d):
                     rk = roles[k]
-                    if k == j or not _can_drive(rk, rj):
+                    if (
+                        k == j
+                        or not _can_drive(src_role=rk, dst_role=rj)
+                        or not _edge_allowed(input_mask, j, k)
+                    ):
                         continue
                     w_mag = abs(rate_weights[j, 1 + k]) + abs(rate_weights[j, 1 + d + k])
-                    if rk == _ROLE_CONTROL:
+                    if rk == ROLE_CONTROL:
                         ctrl_w += w_mag
                     else:
                         other_w += w_mag
                 tot_w = ctrl_w + other_w
                 ctrl_frac = (ctrl_w / tot_w) if tot_w > 1e-9 else 0.0
-                unactuated = 1.0 - ctrl_frac / act_guard
+                unactuated = 1.0 - ctrl_frac / ACT_GUARD
                 if unactuated > 0.0 and eq_skill > 0.55:
                     if unactuated > 1.0:
                         unactuated = 1.0
@@ -3056,37 +3431,39 @@ if njit is not None:  # all kernels below compile lazily on first call
                     if eq_hi > 1.0:
                         eq_hi = 1.0
                     eq_adv = 0.0
-                    if shadow_count[j] >= shadow_warm and shadow_err[j] > 1e-9:
+                    if shadow_count[j] >= SHADOW_WARM and shadow_err[j] > 1e-9:
                         eq_mae_phys = 3.0 * sc_j * eq_err[j]
                         adv = 1.0 - eq_mae_phys / shadow_err[j]
                         if adv > 0.0:
                             eq_adv = 1.0 if adv > 1.0 else adv
                     static_pull = unactuated * (0.90 * eq_hi * eq_hi + 0.35 * eq_adv * eq_skill)
-                    if static_pull > static_pull_max:
-                        static_pull = static_pull_max
+                    if static_pull > STATIC_PULL_MAX:
+                        static_pull = STATIC_PULL_MAX
                     if static_pull > eq_pull:
                         eq_pull = static_pull
                 eq_pull_arr[j] = eq_pull
 
             trust_arr[j] = _compute_trust_nb(
-                j,
-                rj,
-                d,
-                roles,
-                sc_j,
-                span_j,
-                has_rate_arr[j],
-                has_eq_j,
-                shadow_count,
-                shadow_err,
-                shadow_frz,
-                eq_err,
-                eq_mad,
-                rate_weights,
-                rate_precision,
-                step_speed,
-                dist_scale,
-                dist_count,
+                j=j,
+                rj=rj,
+                d=d,
+                roles=roles,
+                sc_j=sc_j,
+                span_j=span_j,
+                has_rate=has_rate_arr[j],
+                has_eq=has_eq_j,
+                shadow_count=shadow_count,
+                shadow_err=shadow_err,
+                shadow_frz=shadow_frz,
+                shadow_noise=shadow_noise,
+                eq_err=eq_err,
+                eq_mad=eq_mad,
+                rate_weights=rate_weights,
+                rate_precision=rate_precision,
+                step_speed=step_speed,
+                dist_scale=dist_scale,
+                dist_count=dist_count,
+                input_mask=input_mask,
             )
 
             if not hold_mask[j] and (has_rate_arr[j] or has_eq_j):
@@ -3122,9 +3499,11 @@ if njit is not None:  # all kernels below compile lazily on first call
             epi_cap,
             epi_prior_phys,
             epi_p0,
+            ~np.isfinite(last),
+            input_mask,
         )
 
-    @njit(cache=True)
+    @_kernel
     def _fusion_rollout_step_one(
         ws,
         hold_mask,
@@ -3171,12 +3550,12 @@ if njit is not None:  # all kernels below compile lazily on first call
             epi_cap,
             epi_prior_phys,
             epi_p0,
+            cold,
+            input_mask,
         ) = ws
         d = binary.shape[0]
         nf_r = 2 * d + 2
         own_pos = nf_r - 1
-        min_damp = 0.002
-        eq_lin_cap = 200.0 / 3.0
 
         step_k = step_state[0] + 1
         rel_step = step_k - step_state[2]
@@ -3191,9 +3570,12 @@ if njit is not None:  # all kernels below compile lazily on first call
                     sim_xhat[j] = hold_seq[rel_idx, j]
                 if compute_epistemic:
                     epi_std[j] = 0.0
+            elif not binary[j] and cold[j]:
+                # Releasing a hypothetical cold value does not supply a measurement.
+                sim_xhat[j] = np.nan
 
-        prev_t = sim_t - 10
-        prev_slot = prev_t % 16
+        prev_t = sim_t - VEL_LAG
+        prev_slot = prev_t % RING_SPAN
         has_prev = prev_t >= 0 and sim_stamps[prev_slot] == prev_t
         for j in range(d):
             lv = sim_xhat[j]
@@ -3204,44 +3586,67 @@ if njit is not None:  # all kernels below compile lazily on first call
             if binary[j]:
                 bsum = 0.0
                 bcnt = 0
-                for lag_b in range(4, 13):
+                for lag_b in range(BIN_LAG_LO, BIN_LAG_HI + 1):
                     at = sim_t - lag_b
                     if at >= 0:
-                        sl = at % 16
+                        sl = at % RING_SPAN
                         if sim_stamps[sl] == at and np.isfinite(sim_ring[sl, j]):
                             bsum += sim_ring[sl, j]
                             bcnt += 1
                 blag_all[j] = (bsum / bcnt) if bcnt > 0 else (lv if np.isfinite(lv) else 0.0)
             elif np.isfinite(lv) and np.isfinite(first[j]) and scale[j] > 0.0:
                 rj_s = roles[j]
-                if rj_s == _ROLE_CONTROL:
+                if rj_s == ROLE_CONTROL:
                     has_lohi_j = np.isfinite(low[j]) and np.isfinite(high[j])
-                    rng_ctrl = (high[j] - low[j]) if has_lohi_j else 0.0
+                    rng_ctrl = min(F64_MAX, high[j] - low[j]) if has_lohi_j else 0.0
                     ctrl_scale = rng_ctrl if rng_ctrl > scale[j] else scale[j]
-                    z_all[j] = 3.0 * np.arcsinh(((lv - first[j]) / ctrl_scale) / 3.0)
+                    z_all[j] = 3.0 * np.arcsinh(
+                        (_normalized_delta(value=lv, reference=first[j], scale=ctrl_scale)) / 3.0
+                    )
                     ze_all[j] = 0.0
                     if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                        dz_all[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / ctrl_scale)
+                        dz_all[j] = np.arcsinh(
+                            _normalized_delta(
+                                value=lv, reference=sim_ring[prev_slot, j], scale=ctrl_scale
+                            )
+                        )
                 else:
-                    fs_j = scale[j]
-                    if (
-                        rj_s == _ROLE_EXOGENOUS
-                        and np.isfinite(low[j])
-                        and np.isfinite(high[j])
-                    ):
-                        rng_exo = (high[j] - low[j]) / 3.0
-                        if rng_exo > fs_j:
-                            fs_j = rng_exo
-                    u_j = (lv - first[j]) / fs_j
-                    z_all[j] = np.arcsinh(u_j) / 3.0
-                    ze = u_j / 3.0
-                    if ze > eq_lin_cap:
-                        ze = eq_lin_cap
-                    elif ze < -eq_lin_cap:
-                        ze = -eq_lin_cap
+                    sc_j_s = scale[j]
+                    fi_j_s = first[j]
+                    fs_j = sc_j_s
+                    knee_s = 1.0
+                    if np.isfinite(low[j]) and np.isfinite(high[j]):
+                        if rj_s == ROLE_EXOGENOUS:
+                            cand_fs = min(F64_MAX, high[j] - low[j]) / 3.0
+                            if cand_fs > fs_j:
+                                fs_j = cand_fs
+                        else:
+                            dev_hi = min(F64_MAX, abs(high[j] - fi_j_s))
+                            dev_lo = min(F64_MAX, abs(fi_j_s - low[j]))
+                            max_dev = dev_hi if dev_hi > dev_lo else dev_lo
+                            ratio = max_dev / sc_j_s
+                            if ratio > 10.5:
+                                ramp_mult = 1.0 + (ratio - 10.5) / 3.0
+                                cap_mult = ratio / 6.0
+                                fs_mult = cap_mult if cap_mult < ramp_mult else ramp_mult
+                                fs_j = sc_j_s * fs_mult
+                                cand_ks = 2.0 * fs_mult - 1.0
+                                knee_s = 3.0 if cand_ks > 3.0 else cand_ks
+                    u_j = _normalized_delta(value=lv, reference=fi_j_s, scale=fs_j)
+                    z_all[j] = (knee_s / 3.0) * np.arcsinh(u_j / knee_s)
+                    eq_sc_j = fs_j if rj_s == ROLE_EXOGENOUS else sc_j_s
+                    ze = _normalized_delta(value=lv, reference=fi_j_s, scale=eq_sc_j) / 3.0
+                    if ze > EQ_LIN_CAP:
+                        ze = EQ_LIN_CAP
+                    elif ze < -EQ_LIN_CAP:
+                        ze = -EQ_LIN_CAP
                     ze_all[j] = ze
                     if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                        dz_all[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / fs_j)
+                        dz_all[j] = np.arcsinh(
+                            _normalized_delta(
+                                value=lv, reference=sim_ring[prev_slot, j], scale=fs_j
+                            )
+                        )
 
         max_rel_delta = 0.0
         for j in range(d):
@@ -3253,12 +3658,22 @@ if njit is not None:  # all kernels below compile lazily on first call
             rj = roles[j]
             sc_j = scale[j]
             fi_j = first[j]
+            ps_j = sc_j
+            if rj == ROLE_EXOGENOUS and np.isfinite(low[j]) and np.isfinite(high[j]):
+                cand_j_ps = min(F64_MAX, high[j] - low[j]) / 3.0
+                if cand_j_ps > ps_j:
+                    ps_j = cand_j_ps
             xh_j = sim_xhat[j]
             phi_r[0] = 1.0
             phi_e[0] = 1.0
             for k in range(d):
                 rk = roles[k]
-                if k == j or not np.isfinite(sim_xhat[k]) or not _can_drive(rk, rj):
+                if (
+                    k == j
+                    or not np.isfinite(sim_xhat[k])
+                    or not _can_drive(src_role=rk, dst_role=rj)
+                    or not _edge_allowed(input_mask, j, k)
+                ):
                     phi_r[1 + k] = 0.0
                     phi_r[1 + d + k] = 0.0
                     phi_e[1 + k] = 0.0
@@ -3268,28 +3683,29 @@ if njit is not None:  # all kernels below compile lazily on first call
                     phi_r[1 + k] = lv
                     phi_r[1 + d + k] = blag_all[k]
                     phi_e[1 + k] = 0.0
-                elif rk == _ROLE_CONTROL:
+                elif rk == ROLE_CONTROL:
                     phi_r[1 + k] = z_all[k]
                     phi_r[1 + d + k] = dz_all[k]
                     phi_e[1 + k] = 0.0
                 else:
                     if np.isfinite(first[k]) and scale[k] > 0.0:
                         ps_k = scale[k]
-                        if (
-                            rk == _ROLE_EXOGENOUS
-                            and np.isfinite(low[k])
-                            and np.isfinite(high[k])
-                        ):
-                            rng_k = (high[k] - low[k]) / 3.0
-                            if rng_k > ps_k:
-                                ps_k = rng_k
                         fi_k = first[k]
+                        if rk == ROLE_EXOGENOUS and np.isfinite(low[k]) and np.isfinite(high[k]):
+                            cand_k = min(F64_MAX, high[k] - low[k]) / 3.0
+                            if cand_k > ps_k:
+                                ps_k = cand_k
                         if (
-                            abs(fi_k - fi_j) <= 10.0 * sc_j
-                            and ps_k <= 5.0 * sc_j
-                            and sc_j <= 5.0 * ps_k
+                            abs(fi_k - fi_j) <= 10.0 * ps_j
+                            and ps_k <= 5.0 * ps_j
+                            and ps_j <= 5.0 * ps_k
                         ):
-                            phi_r[1 + k] = np.arcsinh((lv - xh_j) / sc_j) / 3.0
+                            phi_r[1 + k] = (
+                                np.arcsinh(
+                                    _normalized_delta(value=lv, reference=xh_j, scale=ps_j)
+                                )
+                                / 3.0
+                            )
                         else:
                             phi_r[1 + k] = z_all[k]
                     else:
@@ -3303,17 +3719,17 @@ if njit is not None:  # all kernels below compile lazily on first call
                 acc = 0.0
                 for k in range(nf_r):
                     wk = rate_weights[j, k]
-                    if k == own_pos and wk > -min_damp:
-                        wk = -min_damp
+                    if k == own_pos and wk > -MIN_DAMP:
+                        wk = -MIN_DAMP
                     acc += wk * phi_r[k]
                 rate = acc * sc_j
-                cap = rate_cap_n[j] * sc_j
+                cap = min(F64_MAX, rate_cap_n[j] * sc_j)
                 if rate > cap:
                     rate = cap
                 elif rate < -cap:
                     rate = -cap
                 if compute_epistemic:
-                    q_j = _quad_form_nb(rate_precision[j], phi_r)
+                    q_j = _quad_form_nb(P=rate_precision[j], x=phi_r)
                     if q_j < 0.0:
                         q_j = 0.0
                     epi_obs = epi_sig_phys[j] * np.sqrt(q_j)
@@ -3321,7 +3737,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     has_ctrl_feat = False
                     if p0_j > 1e-12:
                         for k in range(d):
-                            if roles[k] == _ROLE_CONTROL:
+                            if roles[k] == ROLE_CONTROL:
                                 v1 = phi_r[1 + k]
                                 v2 = phi_r[1 + d + k]
                                 phi_ctrl[1 + k] = v1
@@ -3332,10 +3748,12 @@ if njit is not None:  # all kernels below compile lazily on first call
                                 phi_ctrl[1 + k] = 0.0
                                 phi_ctrl[1 + d + k] = 0.0
                     if has_ctrl_feat:
-                        r_u = _ctrl_novelty_excess_nb(rate_precision[j], phi_ctrl, p0_j, d)
+                        r_u = _ctrl_novelty_excess_nb(
+                            P=rate_precision[j], phi_ctrl=phi_ctrl, p0=p0_j, d=d
+                        )
                         if r_u > 0.0:
                             epi_u = epi_prior_phys[j] * np.sqrt(r_u)
-                            epi_step = _safe_hypot(epi_obs, epi_u)
+                            epi_step = _safe_hypot(a=epi_obs, b=epi_u)
                         else:
                             epi_step = epi_obs
                     else:
@@ -3351,11 +3769,11 @@ if njit is not None:  # all kernels below compile lazily on first call
 
             nx = xh_j + trust_arr[j] * rate + dist_drift_arr[j]
             if has_eq_arr[j] and eq_pull_arr[j] > 0.0 and trust_arr[j] > 0.0:
-                se = _dot(eq_weights[j], phi_e)
-                if se > eq_lin_cap:
-                    se = eq_lin_cap
-                elif se < -eq_lin_cap:
-                    se = -eq_lin_cap
+                se = _dot(w=eq_weights[j], x=phi_e)
+                if se > EQ_LIN_CAP:
+                    se = EQ_LIN_CAP
+                elif se < -EQ_LIN_CAP:
+                    se = -EQ_LIN_CAP
                 z_eq = fi_j + sc_j * (se * 3.0)
                 if z_eq < lo_b[j]:
                     z_eq = lo_b[j]
@@ -3367,21 +3785,21 @@ if njit is not None:  # all kernels below compile lazily on first call
             elif nx > hi_b[j]:
                 nx = hi_b[j]
             next_xhat[j] = nx
-            denom = sc_j if sc_j > 1e-9 else 1e-9
-            rel_d = abs(nx - xh_j) / denom
+            denom = sc_j if sc_j > RELATIVE_SCALE_FLOOR else RELATIVE_SCALE_FLOOR
+            rel_d = abs(_normalized_delta(value=nx, reference=xh_j, scale=denom))
             if rel_d > max_rel_delta:
                 max_rel_delta = rel_d
 
         for j in range(d):
             sim_xhat[j] = next_xhat[j]
-        sl_w = sim_t % 16
+        sl_w = sim_t % RING_SPAN
         for j in range(d):
             sim_ring[sl_w, j] = sim_xhat[j]
         sim_stamps[sl_w] = sim_t
         step_state[0] = step_k
         return max_rel_delta
 
-    @njit(cache=True)
+    @_kernel
     def _fusion_rollout_advance(
         ws, hold_mask, hold_seq, hold_lens, n_steps, out_buf, out_epi, compute_epistemic=True
     ):
@@ -3399,30 +3817,28 @@ if njit is not None:  # all kernels below compile lazily on first call
         next_xhat = np.empty(d, dtype=np.float64)
         for i in range(n_steps):
             _fusion_rollout_step_one(
-                ws,
-                hold_mask,
-                hold_seq,
-                hold_lens,
-                i,
-                z_all,
-                ze_all,
-                dz_all,
-                blag_all,
-                phi_r,
-                phi_e,
-                phi_ctrl,
-                next_xhat,
-                compute_epistemic,
+                ws=ws,
+                hold_mask=hold_mask,
+                hold_seq=hold_seq,
+                hold_lens=hold_lens,
+                rel_idx=i,
+                z_all=z_all,
+                ze_all=ze_all,
+                dz_all=dz_all,
+                blag_all=blag_all,
+                phi_r=phi_r,
+                phi_e=phi_e,
+                phi_ctrl=phi_ctrl,
+                next_xhat=next_xhat,
+                compute_epistemic=compute_epistemic,
             )
             for j in range(d):
-                if not binary[j] and np.isfinite(sim_xhat[j]):
-                    out_buf[i, j] = sim_xhat[j]
-                else:
-                    out_buf[i, j] = np.nan
+                # Binary driver values are needed for deferred epistemic replay.
+                out_buf[i, j] = sim_xhat[j]
                 if compute_epistemic:
                     out_epi[i, j] = epi_std[j]
 
-    @njit(cache=True)
+    @_kernel
     def _fusion_rollout_time_to(
         ws,
         hold_mask,
@@ -3444,7 +3860,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         epi_std = ws[21]
         d = binary.shape[0]
         can_settle = True
-        max_hl = 12
+        max_hl = BIN_LAG_HI
         for j in range(d):
             hl = hold_lens[j]
             if hl < 0:
@@ -3463,37 +3879,31 @@ if njit is not None:  # all kernels below compile lazily on first call
 
         for i in range(max_steps):
             prev_y = sim_xhat[target_j]
-            if not np.isfinite(prev_y) and hold_mask[target_j] and hold_lens[target_j] > 0:
-                prev_y = hold_seq[0, target_j]
             max_rel_delta = _fusion_rollout_step_one(
-                ws,
-                hold_mask,
-                hold_seq,
-                hold_lens,
-                i,
-                z_all,
-                ze_all,
-                dz_all,
-                blag_all,
-                phi_r,
-                phi_e,
-                phi_ctrl,
-                next_xhat,
-                compute_epistemic,
+                ws=ws,
+                hold_mask=hold_mask,
+                hold_seq=hold_seq,
+                hold_lens=hold_lens,
+                rel_idx=i,
+                z_all=z_all,
+                ze_all=ze_all,
+                dz_all=dz_all,
+                blag_all=blag_all,
+                phi_r=phi_r,
+                phi_e=phi_e,
+                phi_ctrl=phi_ctrl,
+                next_xhat=next_xhat,
+                compute_epistemic=compute_epistemic,
             )
             for j in range(d):
-                if not binary[j] and np.isfinite(sim_xhat[j]):
-                    out_buf[i, j] = sim_xhat[j]
-                else:
-                    out_buf[i, j] = np.nan
+                # Binary driver values are needed for deferred epistemic replay.
+                out_buf[i, j] = sim_xhat[j]
                 if compute_epistemic:
                     out_epi[i, j] = epi_std[j]
             step_k = step_state[0]
             cur_y = sim_xhat[target_j]
-            if np.isfinite(prev_y) and np.isfinite(cur_y) and sign * (cur_y - level) >= 0.0:
-                if cur_y == prev_y:
-                    return 1, float(step_k), i + 1
-                eta = float(step_k - 1) + (level - prev_y) / (cur_y - prev_y)
+            if _brackets_level(start=prev_y, end=cur_y, level=level, sign=sign):
+                eta = float(step_k - 1) + _crossing_fraction(start=prev_y, end=cur_y, level=level)
                 return 1, eta, i + 1
             if can_settle and step_k > settle_after:
                 if max_rel_delta < settle_eps:
@@ -3504,7 +3914,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                     step_state[1] = 0
         return 0, np.inf, max_steps
 
-    @njit(cache=True)
+    @_kernel
     def _fusion_rollout_batch(
         ws,
         hold_mask_batch,
@@ -3543,12 +3953,12 @@ if njit is not None:  # all kernels below compile lazily on first call
             epi_cap,
             epi_prior_phys,
             epi_p0,
+            cold,
+            input_mask,
         ) = ws
         d = binary.shape[0]
         nf_r = 2 * d + 2
         own_pos = nf_r - 1
-        min_damp = 0.002
-        eq_lin_cap = 200.0 / 3.0
         n_cand = hold_traj_batch.shape[0]
         horizon = step_to_row.shape[0]
         cur_k = base_step_state[0]
@@ -3562,6 +3972,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         # Hoist candidate- and step-invariant metadata outside the (b, s_idx) loops.
         valid_real = np.zeros(d, dtype=np.bool_)
         ctrl_scale = np.ones(d, dtype=np.float64)
+        asinh_knee = np.ones(d, dtype=np.float64)
         rw_own = np.empty(d, dtype=np.float64)
         rate_cap_phys = np.empty(d, dtype=np.float64)
         eq_step_pull = np.empty(d, dtype=np.float64)
@@ -3570,9 +3981,9 @@ if njit is not None:  # all kernels below compile lazily on first call
         n_valid = 0
         for j in range(d):
             wk_own = rate_weights[j, own_pos]
-            rw_own[j] = -min_damp if wk_own > -min_damp else wk_own
+            rw_own[j] = -MIN_DAMP if wk_own > -MIN_DAMP else wk_own
             sc_j = scale[j]
-            rate_cap_phys[j] = rate_cap_n[j] * sc_j
+            rate_cap_phys[j] = min(F64_MAX, rate_cap_n[j] * sc_j)
             esp = trust_arr[j] * eq_pull_arr[j]
             eq_step_pull[j] = esp
             do_eq_base[j] = has_eq_arr[j] and esp > 0.0
@@ -3580,14 +3991,31 @@ if njit is not None:  # all kernels below compile lazily on first call
             valid_real[j] = is_vr
             if is_vr:
                 rj_v = roles[j]
-                if rj_v in (_ROLE_CONTROL, _ROLE_EXOGENOUS):
-                    has_lohi_j = np.isfinite(low[j]) and np.isfinite(high[j])
-                    rng_j_v = (high[j] - low[j]) if has_lohi_j else 0.0
-                    cand_j_v = rng_j_v if rj_v == _ROLE_CONTROL else (rng_j_v / 3.0)
-                    ctrl_scale[j] = cand_j_v if cand_j_v > sc_j else sc_j
-                else:
-                    ctrl_scale[j] = sc_j
-            if (include_sinks or roles[j] != _ROLE_SINK) and (binary[j] or is_vr):
+                fi_j_v = first[j]
+                fs_v = sc_j
+                if np.isfinite(low[j]) and np.isfinite(high[j]):
+                    if rj_v == ROLE_CONTROL:
+                        cand_j_v = min(F64_MAX, high[j] - low[j])
+                        if cand_j_v > fs_v:
+                            fs_v = cand_j_v
+                    elif rj_v == ROLE_EXOGENOUS:
+                        cand_j_v = min(F64_MAX, high[j] - low[j]) / 3.0
+                        if cand_j_v > fs_v:
+                            fs_v = cand_j_v
+                    else:
+                        dev_hi_v = min(F64_MAX, abs(high[j] - fi_j_v))
+                        dev_lo_v = min(F64_MAX, abs(fi_j_v - low[j]))
+                        max_dev_v = dev_hi_v if dev_hi_v > dev_lo_v else dev_lo_v
+                        ratio_v = max_dev_v / sc_j
+                        if ratio_v > 10.5:
+                            ramp_mult_v = 1.0 + (ratio_v - 10.5) / 3.0
+                            cap_mult_v = ratio_v / 6.0
+                            fs_mult_v = cap_mult_v if cap_mult_v < ramp_mult_v else ramp_mult_v
+                            fs_v = sc_j * fs_mult_v
+                            cand_kv = 2.0 * fs_mult_v - 1.0
+                            asinh_knee[j] = 3.0 if cand_kv > 3.0 else cand_kv
+                ctrl_scale[j] = fs_v
+            if (include_sinks or roles[j] != ROLE_SINK) and (binary[j] or is_vr):
                 valid_idx[n_valid] = j
                 n_valid += 1
 
@@ -3599,12 +4027,12 @@ if njit is not None:  # all kernels below compile lazily on first call
             rj = roles[j]
             if (
                 binary[j]
-                or rj == _ROLE_CONTROL
-                or (not include_sinks and rj == _ROLE_SINK)
+                or rj == ROLE_CONTROL
+                or (not include_sinks and rj == ROLE_SINK)
                 or not (has_rate_arr[j] or has_eq_arr[j])
             ):
                 continue
-            sc_j = scale[j]
+            ps_j = ctrl_scale[j] if rj == ROLE_EXOGENOUS else scale[j]
             fi_j = first[j]
             cnt = 0
             for vi in range(n_valid):
@@ -3612,23 +4040,23 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if k == j:
                     continue
                 rk = roles[k]
-                if not _can_drive(rk, rj):
+                if not _can_drive(src_role=rk, dst_role=rj) or not _edge_allowed(input_mask, j, k):
                     continue
                 drv_idx[j, cnt] = k
                 cnt += 1
-                if not binary[k] and rk != _ROLE_CONTROL and valid_real[k]:
-                    fs_k = ctrl_scale[k]
+                if not binary[k] and rk != ROLE_CONTROL and valid_real[k]:
+                    ps_k = ctrl_scale[k] if rk == ROLE_EXOGENOUS else scale[k]
                     if (
-                        abs(first[k] - fi_j) <= 10.0 * sc_j
-                        and fs_k <= 5.0 * sc_j
-                        and sc_j <= 5.0 * fs_k
+                        abs(first[k] - fi_j) <= 10.0 * ps_j
+                        and ps_k <= 5.0 * ps_j
+                        and ps_j <= 5.0 * ps_k
                     ):
                         pair_compat[j, k] = True
             drv_len[j] = cnt
 
         sim_xhat = np.empty(d, dtype=np.float64)
-        sim_ring = np.empty((16, d), dtype=np.float64)
-        sim_stamps = np.empty(16, dtype=np.int64)
+        sim_ring = np.empty((RING_SPAN, d), dtype=np.float64)
+        sim_stamps = np.empty(shape=RING_SPAN, dtype=np.int64)
         epi_std = np.zeros(d, dtype=np.float64)
         held_idx = np.empty(d, dtype=np.int64)
         active_idx = np.empty(d, dtype=np.int64)
@@ -3649,27 +4077,28 @@ if njit is not None:  # all kernels below compile lazily on first call
                 sim_xhat[j] = xh
                 xhat_paths[b, 0, j] = xh
                 is_held = hold_mask_batch[b, j]
+                if not is_held and not binary[j] and cold[j]:
+                    sim_xhat[j] = np.nan
                 if is_held:
                     held_idx[n_held] = j
                     n_held += 1
                 is_act = (
                     not binary[j]
-                    and roles[j] != _ROLE_CONTROL
+                    and roles[j] != ROLE_CONTROL
                     and not is_held
                     and np.isfinite(xh)
                     and (has_rate_arr[j] or has_eq_arr[j])
-                    and (include_sinks or roles[j] != _ROLE_SINK)
+                    and (include_sinks or roles[j] != ROLE_SINK)
                 )
                 if is_act:
                     active_idx[n_active] = j
                     n_active += 1
                 if compute_epistemic:
-                    e0 = 0.0 if is_held else base_epi_std[j]
-                    epi_paths[b, 0, j] = e0
-                    epi_std[j] = e0 if is_act else 0.0
+                    epi_paths[b, 0, j] = base_epi_std[j]
+                    epi_std[j] = base_epi_std[j] if is_act else 0.0
             if horizon == 0:
                 continue
-            for r_i in range(16):
+            for r_i in range(RING_SPAN):
                 sim_stamps[r_i] = base_stamps[r_i]
                 for j in range(d):
                     sim_ring[r_i, j] = base_ring[r_i, j]
@@ -3682,8 +4111,8 @@ if njit is not None:  # all kernels below compile lazily on first call
                     sim_xhat[j] = hold_traj_batch[b, row_idx, j]
 
                 if n_active > 0:
-                    prev_t = sim_t - 10
-                    prev_slot = prev_t % 16
+                    prev_t = sim_t - VEL_LAG
+                    prev_slot = prev_t % RING_SPAN
                     has_prev = prev_t >= 0 and sim_stamps[prev_slot] == prev_t
                     for vi in range(n_valid):
                         j = valid_idx[vi]
@@ -3699,46 +4128,62 @@ if njit is not None:  # all kernels below compile lazily on first call
                         if binary[j]:
                             bsum = 0.0
                             bcnt = 0
-                            for lag_b in range(4, 13):
+                            for lag_b in range(BIN_LAG_LO, BIN_LAG_HI + 1):
                                 at = sim_t - lag_b
                                 if at >= 0:
-                                    sl = at % 16
+                                    sl = at % RING_SPAN
                                     if sim_stamps[sl] == at and np.isfinite(sim_ring[sl, j]):
                                         bsum += sim_ring[sl, j]
                                         bcnt += 1
                             col1[j] = lv
                             col2[j] = (bsum / bcnt) if bcnt > 0 else lv
                             ze_all[j] = 0.0
-                        elif roles[j] == _ROLE_CONTROL:
+                        elif roles[j] == ROLE_CONTROL:
                             cs = ctrl_scale[j]
-                            zj = 3.0 * np.arcsinh(((lv - first[j]) / cs) / 3.0)
+                            zj = 3.0 * np.arcsinh(
+                                (_normalized_delta(value=lv, reference=first[j], scale=cs)) / 3.0
+                            )
                             z_all[j] = zj
                             ze_all[j] = 0.0
                             col1[j] = zj
                             if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                                col2[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / cs)
+                                col2[j] = np.arcsinh(
+                                    _normalized_delta(
+                                        value=lv, reference=sim_ring[prev_slot, j], scale=cs
+                                    )
+                                )
                             else:
                                 col2[j] = 0.0
                         else:
                             fs_j = ctrl_scale[j]
-                            u_j = (lv - first[j]) / fs_j
-                            zj = np.arcsinh(u_j) / 3.0
+                            knee_j = asinh_knee[j]
+                            u_j = _normalized_delta(value=lv, reference=first[j], scale=fs_j)
+                            zj = (knee_j / 3.0) * np.arcsinh(u_j / knee_j)
                             z_all[j] = zj
-                            ze = u_j / 3.0
-                            if ze > eq_lin_cap:
-                                ze = eq_lin_cap
-                            elif ze < -eq_lin_cap:
-                                ze = -eq_lin_cap
+                            eq_sc_j = fs_j if roles[j] == ROLE_EXOGENOUS else scale[j]
+                            ze = (
+                                _normalized_delta(value=lv, reference=first[j], scale=eq_sc_j)
+                                / 3.0
+                            )
+                            if ze > EQ_LIN_CAP:
+                                ze = EQ_LIN_CAP
+                            elif ze < -EQ_LIN_CAP:
+                                ze = -EQ_LIN_CAP
                             ze_all[j] = ze
                             col1[j] = zj
                             if has_prev and np.isfinite(sim_ring[prev_slot, j]):
-                                col2[j] = np.arcsinh((lv - sim_ring[prev_slot, j]) / fs_j)
+                                col2[j] = np.arcsinh(
+                                    _normalized_delta(
+                                        value=lv, reference=sim_ring[prev_slot, j], scale=fs_j
+                                    )
+                                )
                             else:
                                 col2[j] = 0.0
 
                     for ai in range(n_active):
                         j = active_idx[ai]
                         sc_j = scale[j]
+                        ps_j = ctrl_scale[j] if roles[j] == ROLE_EXOGENOUS else sc_j
                         fi_j = first[j]
                         xh_j = sim_xhat[j]
                         d_len = drv_len[j]
@@ -3758,7 +4203,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                                     if not finite_x[k]:
                                         continue
                                     p1 = (
-                                        np.arcsinh((sim_xhat[k] - xh_j) / sc_j) / 3.0
+                                        (
+                                            np.arcsinh(
+                                                _normalized_delta(
+                                                    value=sim_xhat[k], reference=xh_j, scale=ps_j
+                                                )
+                                            )
+                                            / 3.0
+                                        )
                                         if pair_compat[j, k]
                                         else col1[k]
                                     )
@@ -3779,7 +4231,14 @@ if njit is not None:  # all kernels below compile lazily on first call
                                     if not finite_x[k]:
                                         continue
                                     p1 = (
-                                        np.arcsinh((sim_xhat[k] - xh_j) / sc_j) / 3.0
+                                        (
+                                            np.arcsinh(
+                                                _normalized_delta(
+                                                    value=sim_xhat[k], reference=xh_j, scale=ps_j
+                                                )
+                                            )
+                                            / 3.0
+                                        )
                                         if pair_compat[j, k]
                                         else col1[k]
                                     )
@@ -3799,13 +4258,13 @@ if njit is not None:  # all kernels below compile lazily on first call
                             elif rate < -cap:
                                 rate = -cap
                             if compute_epistemic:
-                                q_j = _quad_form_nb(rate_precision[j], phi_r)
+                                q_j = _quad_form_nb(P=rate_precision[j], x=phi_r)
                                 has_ctrl_feat = False
                                 p0_j = epi_p0[j]
                                 if p0_j > 1e-12:
                                     for mi in range(d_len):
                                         k = drv_idx[j, mi]
-                                        if roles[k] == _ROLE_CONTROL:
+                                        if roles[k] == ROLE_CONTROL:
                                             v1 = phi_r[1 + k]
                                             v2 = phi_r[1 + d + k]
                                             phi_ctrl[1 + k] = v1
@@ -3817,16 +4276,16 @@ if njit is not None:  # all kernels below compile lazily on first call
                                 epi_obs = epi_sig_phys[j] * np.sqrt(q_j)
                                 if has_ctrl_feat:
                                     r_u = _ctrl_novelty_excess_nb(
-                                        rate_precision[j], phi_ctrl, p0_j, d
+                                        P=rate_precision[j], phi_ctrl=phi_ctrl, p0=p0_j, d=d
                                     )
                                     if r_u > 0.0:
                                         epi_u = epi_prior_phys[j] * np.sqrt(r_u)
-                                        epi_step = _safe_hypot(epi_obs, epi_u)
+                                        epi_step = _safe_hypot(a=epi_obs, b=epi_u)
                                     else:
                                         epi_step = epi_obs
                                     for mi in range(d_len):
                                         k = drv_idx[j, mi]
-                                        if roles[k] == _ROLE_CONTROL:
+                                        if roles[k] == ROLE_CONTROL:
                                             phi_ctrl[1 + k] = 0.0
                                             phi_ctrl[1 + d + k] = 0.0
                                 else:
@@ -3835,9 +4294,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                                     k = drv_idx[j, mi]
                                     phi_r[1 + k] = 0.0
                                     phi_r[1 + d + k] = 0.0
-                                new_epi = (
-                                    1.0 - epi_damp[j]
-                                ) * epi_std[j] + trust_arr[j] * epi_step
+                                new_epi = (1.0 - epi_damp[j]) * epi_std[j] + trust_arr[j] * epi_step
                                 if new_epi > epi_cap[j]:
                                     new_epi = epi_cap[j]
                                 elif new_epi < 0.0:
@@ -3854,10 +4311,10 @@ if njit is not None:  # all kernels below compile lazily on first call
 
                         nx = xh_j + trust_arr[j] * rate + dist_drift_arr[j]
                         if do_e:
-                            if se > eq_lin_cap:
-                                se = eq_lin_cap
-                            elif se < -eq_lin_cap:
-                                se = -eq_lin_cap
+                            if se > EQ_LIN_CAP:
+                                se = EQ_LIN_CAP
+                            elif se < -EQ_LIN_CAP:
+                                se = -EQ_LIN_CAP
                             z_eq = fi_j + sc_j * (se * 3.0)
                             if z_eq < lo_b[j]:
                                 z_eq = lo_b[j]
@@ -3876,7 +4333,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                         if compute_epistemic:
                             epi_paths[b, s_idx + 1, j] = epi_std[j]
 
-                sl_w = sim_t % 16
+                sl_w = sim_t % RING_SPAN
                 for j in range(d):
                     xh = sim_xhat[j]
                     sim_ring[sl_w, j] = xh
@@ -3884,7 +4341,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 sim_stamps[sl_w] = sim_t
         return xhat_paths, epi_paths
 
-    @njit(cache=True)
+    @_kernel
     def _pool(t, base_tuple, binary, roles, ewma_fast, ewma_slow):
         history = base_tuple[0]
         stamps = base_tuple[2]
@@ -3902,15 +4359,15 @@ if njit is not None:  # all kernels below compile lazily on first call
                 eff_scales[j] = scale[j]
             else:
                 sp_j = (
-                    (high_b[j] - low_b[j])
+                    _scaled_delta(value=high_b[j], reference=low_b[j], factor=0.15)
                     if (np.isfinite(low_b[j]) and np.isfinite(high_b[j]))
                     else 0.0
                 )
-                eff_scales[j] = scale[j] if scale[j] >= 0.15 * sp_j else 0.15 * sp_j
+                eff_scales[j] = max(scale[j], sp_j)
         high_f = np.zeros(7)
         low_f = np.zeros(7)
         for j in range(d):
-            if not np.isfinite(last[j]) or roles[j] == _ROLE_SINK:
+            if not np.isfinite(last[j]) or roles[j] == ROLE_SINK:
                 continue
             pj = period[j]
             if pj == 1440:
@@ -3940,7 +4397,9 @@ if njit is not None:  # all kernels below compile lazily on first call
             if binary[j]:
                 x[0] = np.tanh((last[j] - first[j]) / es)
             else:
-                x[0] = np.arcsinh((last[j] - first[j]) / es) / 3.0
+                x[0] = (
+                    np.arcsinh(_normalized_delta(value=last[j], reference=first[j], scale=es)) / 3.0
+                )
             for k in range(6):
                 at = t - lags[k]
                 v = last[j]
@@ -3950,13 +4409,15 @@ if njit is not None:  # all kernels below compile lazily on first call
                 if binary[j]:
                     x[k + 1] = np.tanh((last[j] - v) / es)
                 else:
-                    x[k + 1] = np.arcsinh((last[j] - v) / es) / 3.0
-            for k in range(7):
+                    x[k + 1] = (
+                        np.arcsinh(_normalized_delta(value=last[j], reference=v, scale=es)) / 3.0
+                    )
+            for k in range(len(x)):
                 if x[k] > high_f[k]:
                     high_f[k] = x[k]
                 if x[k] < low_f[k]:
                     low_f[k] = x[k]
-        ans = np.zeros(22 + 2 * d)
+        ans = np.zeros(NPOOL + 2 * d)
         ans[:7] = high_f
         ans[7:14] = low_f
         nb = 0
@@ -3970,7 +4431,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         dlo = 10.0
         dsum = 0.0
         for j in range(d):
-            if not np.isfinite(last[j]) or roles[j] == _ROLE_SINK:
+            if not np.isfinite(last[j]) or roles[j] == ROLE_SINK:
                 continue
             if binary[j]:
                 nb += 1
@@ -3984,7 +4445,9 @@ if njit is not None:  # all kernels below compile lazily on first call
             else:
                 nr += 1
                 es = eff_scales[j]
-                level = np.arcsinh((last[j] - first[j]) / es) / 3.0
+                level = (
+                    np.arcsinh(_normalized_delta(value=last[j], reference=first[j], scale=es)) / 3.0
+                )
                 if level > lhi:
                     lhi = level
                 if level < llo:
@@ -3995,7 +4458,9 @@ if njit is not None:  # all kernels below compile lazily on first call
                 v = last[j]
                 if at >= 0 and stamps[at_ring] == at and np.isfinite(history[at_ring, j]):
                     v = history[at_ring, j]
-                deviation = np.arcsinh((last[j] - v) / es) / 3.0
+                deviation = (
+                    np.arcsinh(_normalized_delta(value=last[j], reference=v, scale=es)) / 3.0
+                )
                 if deviation > dhi:
                     dhi = deviation
                 if deviation < dlo:
@@ -4014,9 +4479,16 @@ if njit is not None:  # all kernels below compile lazily on first call
         for j in range(d):
             if np.isfinite(last[j]):
                 if binary[j]:
-                    ans[22 + j] = 2.0 * last[j] - 1.0
+                    ans[NPOOL + j] = 2.0 * last[j] - 1.0
                 else:
-                    ans[22 + j] = np.arcsinh((last[j] - first[j]) / eff_scales[j]) / 3.0
+                    ans[NPOOL + j] = (
+                        np.arcsinh(
+                            _normalized_delta(
+                                value=last[j], reference=first[j], scale=eff_scales[j]
+                            )
+                        )
+                        / 3.0
+                    )
         for j in range(d):
             if not np.isfinite(last[j]):
                 continue
@@ -4030,12 +4502,16 @@ if njit is not None:  # all kernels below compile lazily on first call
                         if stamps[r] == at and np.isfinite(history[r, j]):
                             acc += history[r, j]
                             cnt += 1
-                ans[22 + d + j] = (2.0 * (acc / cnt) - 1.0) if cnt > 0 else (2.0 * last[j] - 1.0)
+                ans[NPOOL + d + j] = (2.0 * (acc / cnt) - 1.0) if cnt > 0 else (2.0 * last[j] - 1.0)
             elif np.isfinite(ewma_fast[j]) and np.isfinite(ewma_slow[j]):
                 es = eff_scales[j]
-                fast_m = np.arcsinh((last[j] - ewma_fast[j]) / es)
-                slow_m = np.arcsinh((last[j] - ewma_slow[j]) / es)
-                ans[22 + d + j] = 0.5 * fast_m + 0.5 * slow_m
+                fast_m = np.arcsinh(
+                    _normalized_delta(value=last[j], reference=ewma_fast[j], scale=es)
+                )
+                slow_m = np.arcsinh(
+                    _normalized_delta(value=last[j], reference=ewma_slow[j], scale=es)
+                )
+                ans[NPOOL + d + j] = 0.5 * fast_m + 0.5 * slow_m
             else:
                 at = t - 15
                 v = last[j]
@@ -4043,10 +4519,12 @@ if njit is not None:  # all kernels below compile lazily on first call
                     r = at % span
                     if stamps[r] == at and np.isfinite(history[r, j]):
                         v = history[r, j]
-                ans[22 + d + j] = np.arcsinh((last[j] - v) / eff_scales[j])
+                ans[NPOOL + d + j] = np.arcsinh(
+                    _normalized_delta(value=last[j], reference=v, scale=eff_scales[j])
+                )
         return ans
 
-    @njit(cache=True)
+    @_kernel
     def _coupled_fused(
         base_tuple,
         cpl_tuple,
@@ -4069,6 +4547,7 @@ if njit is not None:  # all kernels below compile lazily on first call
         gate_alpha,
         learn_weights,
         use_lw,
+        input_mask,
     ):
         (
             buffer_,
@@ -4103,16 +4582,27 @@ if njit is not None:  # all kernels below compile lazily on first call
             pending_count,
             ewma_fast,
             ewma_slow,
+            _forecast_ring,
         ) = cpl_tuple
         d = raw.shape[0]
         has_sink = False
         has_exo = False
         for k in range(d):
-            if roles[k] == _ROLE_SINK:
+            if roles[k] == ROLE_SINK:
                 has_sink = True
-            elif roles[k] == _ROLE_EXOGENOUS:
+            elif roles[k] == ROLE_EXOGENOUS:
                 has_exo = True
-        safe = _admit(cpl_tuple, raw, binary, roles, t, base_tuple, fus_tuple, use_fusion)
+        safe = _admit(
+            cpl_tuple=cpl_tuple,
+            raw=raw,
+            binary=binary,
+            roles=roles,
+            t=t,
+            base_tuple=base_tuple,
+            fus_tuple=fus_tuple,
+            use_fusion=use_fusion,
+            input_mask=input_mask,
+        )
         adj = np.zeros((hs.shape[0], d))
         eff_lw = np.ones(d, dtype=np.float64)
         use_eff_lw = use_lw
@@ -4122,8 +4612,8 @@ if njit is not None:  # all kernels below compile lazily on first call
         if use_fusion:
             dist_prob = fus_tuple[27]
             for j in range(d):
-                if dist_prob[j] > 0.5:
-                    eff_lw[j] *= _dist_lw(dist_prob[j])
+                if dist_prob[j] > DIST_GATE_LO:
+                    eff_lw[j] *= _dist_lw(p=dist_prob[j])
                     use_eff_lw = True
         base_ages = base_tuple[1]
         base_span = base_tuple[2].shape[0]
@@ -4140,21 +4630,22 @@ if njit is not None:  # all kernels below compile lazily on first call
             if has_sink:
                 x_phys = x_ctx.copy()
                 for k in range(d):
-                    if roles[k] == _ROLE_SINK:
-                        x_phys[22 + k] = 0.0
-                        x_phys[22 + d + k] = 0.0
+                    if roles[k] == ROLE_SINK:
+                        x_phys[NPOOL + k] = 0.0
+                        x_phys[NPOOL + d + k] = 0.0
             else:
                 x_phys = x_ctx
             x_exo = np.zeros(f_ctx)
             if has_exo:
                 for k in range(d):
-                    if roles[k] == _ROLE_EXOGENOUS:
-                        x_exo[22 + k] = x_ctx[22 + k]
-                        x_exo[22 + d + k] = x_ctx[22 + d + k]
+                    if roles[k] == ROLE_EXOGENOUS:
+                        x_exo[NPOOL + k] = x_ctx[NPOOL + k]
+                        x_exo[NPOOL + d + k] = x_ctx[NPOOL + d + k]
             px = np.zeros(f_ctx)
             px_sink = np.zeros(f_ctx)
             has_proj = False
             has_proj_sink = False
+            q_phys = 0.0
             den = 1.0
             den_sink = 1.0
             den_exo = -1.0
@@ -4188,15 +4679,17 @@ if njit is not None:  # all kernels below compile lazily on first call
                     predicted = blended_ring[ring, h, j]
                     anchor_then = anchor_ring[ring, j]
                     if np.isfinite(predicted) and np.isfinite(anchor_then):
-                        dp = predicted - anchor_then
                         dt_g = max(1.0, t - gate_clock[h, j])
                         if dt_g > 60.0:
                             dt_g = 60.0
                         ga = 1.0 - np.exp(-dt_g / g_decay_j)
                         if lw_j < 1.0:
                             ga *= lw_j
-                        for gi in range(_SHRINK_GRID.shape[0]):
-                            loss = abs(y - (anchor_then + _SHRINK_GRID[gi] * dp))
+                        for gi in range(len(SHRINK_GRID)):
+                            estimate = _linear_value(
+                                start=anchor_then, end=predicted, fraction=SHRINK_GRID[gi]
+                            )
+                            loss = min(F64_MAX, abs(y - estimate))
                             if gate_count[h, j] == 0:
                                 gate_mae[h, j, gi] = loss
                             else:
@@ -4210,8 +4703,8 @@ if njit is not None:  # all kernels below compile lazily on first call
                 alpha = 1.0 - np.exp(-dt_c / decay_j)
                 if lw_j < 1.0:
                     alpha *= lw_j
-                v0 = abs(y - base_value)
-                v1 = abs(y - issued[ring, h, j])
+                v0 = min(F64_MAX, abs(y - base_value))
+                v1 = min(F64_MAX, abs(y - issued[ring, h, j]))
                 if counts[h, j] == 0:
                     risk[h, j, 0] = v0
                     risk[h, j, 1] = v1
@@ -4222,15 +4715,17 @@ if njit is not None:  # all kernels below compile lazily on first call
                 clock[h, j] = t
                 rj = roles[j]
                 w = weights[h, j]
-                if rj == _ROLE_EXOGENOUS:
+                if rj == ROLE_EXOGENOUS:
                     if den_exo < 0.0:
-                        den_exo = 1.0 + _CPL_PREC_INIT * _dot(x_exo, x_exo)
-                    err = (y - base_value) / bound - _dot(w, x_exo)
+                        den_exo = 1.0 + CPL_PREC_INIT * _dot(w=x_exo, x=x_exo)
+                    err = _normalized_delta(value=y, reference=base_value, scale=bound) - _dot(
+                        w=w, x=x_exo
+                    )
                     if err > 1.0:
                         err = 1.0
                     elif err < -1.0:
                         err = -1.0
-                    step_scale = _CPL_PREC_INIT * (err / den_exo)
+                    step_scale = CPL_PREC_INIT * (err / den_exo)
                     if lw_j < 1.0:
                         step_scale *= lw_j
                     level = 0.0
@@ -4243,33 +4738,36 @@ if njit is not None:  # all kernels below compile lazily on first call
                         for a in range(f_ctx):
                             w[a] *= inv_l
                     labels[h, j] += 1
-                elif rj == _ROLE_SINK:
+                elif rj == ROLE_SINK:
                     if not has_proj_sink:
                         if not has_proj:
-                            px = _matvec(precision[h], x_phys)
-                            den = 1.0
+                            px = _matvec(P=precision[h], x=x_phys)
+                            q_phys = 0.0
                             for a in range(f_ctx):
                                 xa = x_phys[a]
                                 if xa != 0.0:
-                                    den += xa * px[a]
-                            if den < 1e-12:
-                                den = 1e-12
+                                    q_phys += xa * px[a]
+                            den = 1.0 + q_phys
+                            if den < RLS_DENOMINATOR_FLOOR:
+                                den = RLS_DENOMINATOR_FLOOR
                             has_proj = True
                         for a in range(f_ctx):
                             px_sink[a] = px[a]
                         den_sink = den
                         for k in range(d):
-                            if roles[k] == _ROLE_SINK:
-                                c1 = 22 + k
+                            if roles[k] == ROLE_SINK:
+                                c1 = NPOOL + k
                                 xc1 = x_ctx[c1]
-                                px_sink[c1] = _CPL_PREC_INIT * xc1
-                                den_sink += _CPL_PREC_INIT * xc1 * xc1
-                                c2 = 22 + d + k
+                                px_sink[c1] = CPL_PREC_INIT * xc1
+                                den_sink += CPL_PREC_INIT * xc1 * xc1
+                                c2 = NPOOL + d + k
                                 xc2 = x_ctx[c2]
-                                px_sink[c2] = _CPL_PREC_INIT * xc2
-                                den_sink += _CPL_PREC_INIT * xc2 * xc2
+                                px_sink[c2] = CPL_PREC_INIT * xc2
+                                den_sink += CPL_PREC_INIT * xc2 * xc2
                         has_proj_sink = True
-                    err = (y - base_value) / bound - _dot(w, x_ctx)
+                    err = _normalized_delta(value=y, reference=base_value, scale=bound) - _dot(
+                        w=w, x=x_ctx
+                    )
                     if err > 1.0:
                         err = 1.0
                     elif err < -1.0:
@@ -4289,16 +4787,19 @@ if njit is not None:  # all kernels below compile lazily on first call
                     labels[h, j] += 1
                 else:
                     if not has_proj:
-                        px = _matvec(precision[h], x_phys)
-                        den = 1.0
+                        px = _matvec(P=precision[h], x=x_phys)
+                        q_phys = 0.0
                         for a in range(f_ctx):
                             xa = x_phys[a]
                             if xa != 0.0:
-                                den += xa * px[a]
-                        if den < 1e-12:
-                            den = 1e-12
+                                q_phys += xa * px[a]
+                        den = 1.0 + q_phys
+                        if den < RLS_DENOMINATOR_FLOOR:
+                            den = RLS_DENOMINATOR_FLOOR
                         has_proj = True
-                    err = (y - base_value) / bound - _dot(w, x_phys)
+                    err = _normalized_delta(value=y, reference=base_value, scale=bound) - _dot(
+                        w=w, x=x_phys
+                    )
                     if err > 1.0:
                         err = 1.0
                     elif err < -1.0:
@@ -4321,48 +4822,60 @@ if njit is not None:  # all kernels below compile lazily on first call
             if n_upd > 0:
                 forget_h = forget_sum / n_upd
                 Ph = precision[h]
-                for a in range(f_ctx):
-                    pa = px[a]
-                    if pa == 0.0:
-                        if forget_h != 1.0:
-                            for b in range(f_ctx):
-                                Ph[a, b] = Ph[a, b] / forget_h
-                    else:
-                        for b in range(f_ctx):
-                            Ph[a, b] = (Ph[a, b] - pa * px[b] / den) / forget_h
+                if q_phys > RLS_DENOMINATOR_FLOOR and np.isfinite(q_phys):
+                    den_h = forget_h + q_phys
+                    if den_h < RLS_DENOMINATOR_FLOOR:
+                        den_h = RLS_DENOMINATOR_FLOOR
+                    if np.isfinite(den_h):
+                        alpha_h = (1.0 - (1.0 - forget_h) / q_phys) / den_h
+                        if alpha_h != 0.0 and np.isfinite(alpha_h):
+                            all_fin_h = True
+                            for a in range(f_ctx):
+                                if not np.isfinite(px[a]):
+                                    all_fin_h = False
+                                    break
+                            if all_fin_h:
+                                for a in range(f_ctx):
+                                    pa = px[a]
+                                    if pa != 0.0:
+                                        for b in range(f_ctx):
+                                            pb = px[b]
+                                            if pb != 0.0:
+                                                Ph[a, b] -= (pa * pb) * alpha_h
                 _diag_cap(Ph)
                 for a in range(f_ctx):
                     for b in range(f_ctx):
                         v = Ph[a, b]
-                        if v > _PRECISION_CAP:
-                            Ph[a, b] = _PRECISION_CAP
-                        elif v < -_PRECISION_CAP:
-                            Ph[a, b] = -_PRECISION_CAP
+                        if v > PRECISION_CAP:
+                            Ph[a, b] = PRECISION_CAP
+                        elif v < -PRECISION_CAP:
+                            Ph[a, b] = -PRECISION_CAP
         _ensemble_fused(
-            base_tuple,
-            safe,
-            t,
-            binary,
-            roles,
-            hs,
-            width,
-            stride,
-            lr,
-            half,
-            decay,
-            False,
-            fourier,
-            adj,
-            lam,
-            fast_decay,
-            eff_lw,
-            use_eff_lw,
+            s_tuple=base_tuple,
+            raw=safe,
+            t=t,
+            binary=binary,
+            roles=roles,
+            hs=hs,
+            width=width,
+            stride=stride,
+            lr=lr,
+            half_life=half,
+            risk_decay=decay,
+            gate=False,
+            fourier=fourier,
+            adj=adj,
+            lam=lam,
+            fast_decay=fast_decay,
+            learn_weights=eff_lw,
+            use_lw=use_eff_lw,
         )
         base_last = base_tuple[3]
         base_scale = base_tuple[6]
         base_low = base_tuple[7]
         base_high = base_tuple[8]
         base_current = base_tuple[25]
+        base_codes = base_tuple[29]
         for j in range(d):
             if not binary[j] and np.isfinite(base_last[j]):
                 v_l = base_last[j]
@@ -4383,24 +4896,31 @@ if njit is not None:  # all kernels below compile lazily on first call
                     ewma_fast[j] = v_l
                     ewma_slow[j] = v_l
                 else:
-                    ewma_fast[j] += af * (v_l - ewma_fast[j])
-                    ewma_slow[j] += as_ * (v_l - ewma_slow[j])
-        x = _pool(t, base_tuple, binary, roles, ewma_fast, ewma_slow)
+                    ewma_fast[j] = _linear_value(start=ewma_fast[j], end=v_l, fraction=af)
+                    ewma_slow[j] = _linear_value(start=ewma_slow[j], end=v_l, fraction=as_)
+        x = _pool(
+            t=t,
+            base_tuple=base_tuple,
+            binary=binary,
+            roles=roles,
+            ewma_fast=ewma_fast,
+            ewma_slow=ewma_slow,
+        )
         f_now = x.shape[0]
         if has_sink:
             x_phys_now = x.copy()
             for k in range(d):
-                if roles[k] == _ROLE_SINK:
-                    x_phys_now[22 + k] = 0.0
-                    x_phys_now[22 + d + k] = 0.0
+                if roles[k] == ROLE_SINK:
+                    x_phys_now[NPOOL + k] = 0.0
+                    x_phys_now[NPOOL + d + k] = 0.0
         else:
             x_phys_now = x
         x_exo_now = np.zeros(f_now)
         if has_exo:
             for k in range(d):
-                if roles[k] == _ROLE_EXOGENOUS:
-                    x_exo_now[22 + k] = x[22 + k]
-                    x_exo_now[22 + d + k] = x[22 + d + k]
+                if roles[k] == ROLE_EXOGENOUS:
+                    x_exo_now[NPOOL + k] = x[NPOOL + k]
+                    x_exo_now[NPOOL + d + k] = x[NPOOL + d + k]
         ring = t % stamps.shape[0]
         for q in range(f_now):
             contexts[ring, q] = x[q]
@@ -4412,8 +4932,8 @@ if njit is not None:  # all kernels below compile lazily on first call
         for j in range(d):
             anchor_ring[ring, j] = base_last[j]
 
-        fast_idx = _fast_horizon_index(hs, 1440)
-        g_house = np.ones(hs.shape[0])
+        fast_idx = _fast_horizon_index(hs=hs, period=1440)
+        g_peers = np.ones(hs.shape[0])
         if gate_alpha > 0.0:
             for h in range(fast_idx, hs.shape[0]):
                 vals = np.empty(d)
@@ -4421,7 +4941,7 @@ if njit is not None:  # all kernels below compile lazily on first call
                 for c in range(d):
                     if (
                         not binary[c]
-                        and roles[c] == _ROLE_STATE
+                        and roles[c] == ROLE_STATE
                         and np.isfinite(base_last[c])
                         and gate_count[h, c] > 0
                     ):
@@ -4429,33 +4949,37 @@ if njit is not None:  # all kernels below compile lazily on first call
                         vals[cnt_g] = 1.0 if gv > 1.0 else gv
                         cnt_g += 1
                 if cnt_g > 0:
-                    g_house[h] = np.median(vals[:cnt_g].copy())
+                    g_peers[h] = np.median(vals[:cnt_g].copy())
 
         for j in range(d):
             if binary[j]:
-                bound = budget * base_scale[j]
+                bound = min(F64_MAX, budget * base_scale[j])
             else:
-                span_j = (
-                    (base_high[j] - base_low[j])
+                scaled_span = (
+                    _scaled_delta(value=base_high[j], reference=base_low[j], factor=0.12)
                     if (np.isfinite(base_low[j]) and np.isfinite(base_high[j]))
                     else 0.0
                 )
-                bs = base_scale[j] if base_scale[j] >= 0.12 * span_j else 0.12 * span_j
-                bound = budget * bs
+                bound = min(F64_MAX, budget * max(base_scale[j], scaled_span))
             bounds[ring, j] = bound
             rj = roles[j]
-            x_j = x_exo_now if rj == _ROLE_EXOGENOUS else (x if rj == _ROLE_SINK else x_phys_now)
+            x_j = x_exo_now if rj == ROLE_EXOGENOUS else (x if rj == ROLE_SINK else x_phys_now)
             for h in range(hs.shape[0]):
-                candidate = base_current[11, h, j]
+                code = base_codes[t % base_codes.shape[0], h, j]
+                candidate = _unscale_forecast(
+                    value=np.float64(base_current[ISSUED_ARMS, h, j]), code=code, arm=ISSUED_ARMS
+                )
                 bases[ring, h, j] = candidate
                 if not np.isfinite(candidate):
                     continue
-                capped = _dot(weights[h, j], x_j)
+                capped = _dot(w=weights[h, j], x=x_j)
                 if capped > 1.0:
                     capped = 1.0
                 elif capped < -1.0:
                     capped = -1.0
-                coupled_prediction = candidate + bound * capped
+                coupled_prediction = _physical_value(
+                    reference=candidate, scale=bound, offset=capped
+                )
                 if binary[j]:
                     if coupled_prediction > 1.0:
                         coupled_prediction = 1.0
@@ -4464,15 +4988,19 @@ if njit is not None:  # all kernels below compile lazily on first call
                 issued[ring, h, j] = coupled_prediction
                 blend = 0.0
                 if counts[h, j] > 0:
-                    temp = max(0.1 * risk[h, j, 0], 0.001 * base_scale[j], 1e-9)
+                    temp = max(
+                        BLEND_RISK_FRACTION * risk[h, j, 0],
+                        BLEND_SCALE_FRACTION * base_scale[j],
+                        BLEND_TEMPERATURE_FLOOR,
+                    )
                     v = (risk[h, j, 0] - risk[h, j, 1]) / temp
-                    if v > 30.0:
-                        v = 30.0
-                    elif v < -30.0:
-                        v = -30.0
+                    if v > BLEND_LOGIT_LIMIT:
+                        v = BLEND_LOGIT_LIMIT
+                    elif v < -BLEND_LOGIT_LIMIT:
+                        v = -BLEND_LOGIT_LIMIT
                     blend = 1.0 / (1.0 + np.exp(-v))
                 current[0, h, j] = candidate
-                blended = candidate + blend * (coupled_prediction - candidate)
+                blended = _linear_value(start=candidate, end=coupled_prediction, fraction=blend)
                 blended_ring[ring, h, j] = blended
                 if (
                     gate_alpha > 0.0
@@ -4482,37 +5010,38 @@ if njit is not None:  # all kernels below compile lazily on first call
                 ):
                     gv = _softmin_grid(gate_mae[h, j], base_scale[j])
                     g_own = 1.0 if gv > 1.0 else gv
-                    if rj in (_ROLE_EXOGENOUS, _ROLE_SINK):
+                    if rj in (ROLE_EXOGENOUS, ROLE_SINK):
                         g = g_own
                         if hs[fast_idx] < base_period[j] // 2 and gate_count[fast_idx, j] > 0:
-                            gvf = _softmin_grid(gate_mae[fast_idx, j], base_scale[j])
+                            gvf = _softmin_grid(prof=gate_mae[fast_idx, j], scale_j=base_scale[j])
                             g_f = 1.0 if gvf > 1.0 else gvf
                             if g_f < 0.55 and g_f < g:
                                 g = g_f
                     else:
-                        gh = g_house[h]
+                        gh = g_peers[h]
                         g = (0.5 * g_own + 0.5 * gh) if gh < 0.65 else g_own
                         if hs[fast_idx] < base_period[j] // 2 and gate_count[fast_idx, j] > 0:
-                            gvf = _softmin_grid(gate_mae[fast_idx, j], base_scale[j])
+                            gvf = _softmin_grid(prof=gate_mae[fast_idx, j], scale_j=base_scale[j])
                             g_fast = 1.0 if gvf > 1.0 else gvf
-                            g_f = 0.5 * g_fast + 0.5 * g_house[fast_idx]
+                            g_f = 0.5 * g_fast + 0.5 * g_peers[fast_idx]
                             if g_f < 0.55 and g_f < g:
                                 g = g_f
-                    blended = base_last[j] + g * (blended - base_last[j])
+                    blended = _linear_value(start=base_last[j], end=blended, fraction=g)
                 current[1, h, j] = blended
         if use_fusion:
             _fusion_step(
-                fus_tuple,
-                safe,
-                t,
-                binary,
-                roles,
-                base_tuple[5],
-                base_tuple[6],
-                base_tuple[7],
-                base_tuple[8],
-                learn_weights,
-                use_lw,
+                fus_tuple=fus_tuple,
+                safe=safe,
+                t=t,
+                binary=binary,
+                roles=roles,
+                first=base_tuple[5],
+                scale=base_tuple[6],
+                low=base_tuple[7],
+                high=base_tuple[8],
+                learn_weights=learn_weights,
+                use_lw=use_lw,
+                input_mask=input_mask,
             )
         return current
 
@@ -4530,78 +5059,41 @@ if njit is not None:  # all kernels below compile lazily on first call
         base: EnsembleState,
         state: CoupledState,
         budget: float,
-        lam: float = 0.0,
-        fast_decay: float = 0.0,
-        gate_alpha: float = 0.0,
-        fusion: FusionState | None = None,
+        lam: float,
+        fast_decay: float,
+        gate_alpha: float,
+        fusion: FusionState,
         roles: npt.NDArray[np.uint8] | None = None,
         learn_weights: npt.NDArray[np.float64] | None = None,
+        input_mask: npt.NDArray[np.bool_] | None = None,
     ) -> npt.NDArray[np.float64]:
-        from echo import fusion as fs
-        from echo.coupled import state_arrays as coupled_arrays
-        from echo.ensemble import state_arrays as base_arrays
-
-        use_fusion = fusion is not None
-        fus_state = fusion if fusion is not None else fs.allocate_state(len(raw))
-        eff_roles = _default_roles(binary) if roles is None else roles
+        eff_roles = _default_roles(binary=binary) if roles is None else roles
         use_lw = learn_weights is not None
         lw_arr = learn_weights if learn_weights is not None else np.ones(len(raw), dtype=np.float64)
+        eff_mask = _EMPTY_INPUT_MASK if input_mask is None else input_mask
         return _coupled_fused(
-            tuple(base_arrays(base).values()),
-            tuple(coupled_arrays(state).values()),
-            tuple(fs.state_arrays(fus_state).values()),
-            use_fusion,
-            raw,
-            t,
-            binary,
-            eff_roles,
-            hs,
-            width,
-            stride,
-            lr,
-            half,
-            decay,
-            fourier,
-            budget,
-            lam,
-            fast_decay,
-            gate_alpha,
-            lw_arr,
-            use_lw,
-        )
-
-    def fusion_rollout(
-        fusion: FusionState,
-        t_now: int,
-        binary: npt.NDArray[np.bool_],
-        last: npt.NDArray[np.float64],
-        first: npt.NDArray[np.float64],
-        scale: npt.NDArray[np.float64],
-        low: npt.NDArray[np.float64],
-        high: npt.NDArray[np.float64],
-        hold_mask: npt.NDArray[np.bool_],
-        hold_traj: npt.NDArray[np.float64],
-        lags: npt.NDArray[np.int64],
-        out: npt.NDArray[np.float64],
-        roles: npt.NDArray[np.uint8] | None = None,
-    ) -> None:
-        from echo import fusion as fs
-
-        eff_roles = _default_roles(binary) if roles is None else roles
-        _fusion_rollout(
-            tuple(fs.state_arrays(fusion).values()),
-            t_now,
-            binary,
-            eff_roles,
-            last,
-            first,
-            scale,
-            low,
-            high,
-            hold_mask,
-            hold_traj,
-            lags,
-            out,
+            base_tuple=_pack_state(state=base),
+            cpl_tuple=_pack_state(state=state),
+            fus_tuple=_pack_state(state=fusion),
+            use_fusion=True,
+            raw=raw,
+            t=t,
+            binary=binary,
+            roles=eff_roles,
+            hs=hs,
+            width=width,
+            stride=stride,
+            lr=lr,
+            half=half,
+            decay=decay,
+            fourier=fourier,
+            budget=budget,
+            lam=lam,
+            fast_decay=fast_decay,
+            gate_alpha=gate_alpha,
+            learn_weights=lw_arr,
+            use_lw=use_lw,
+            input_mask=eff_mask,
         )
 
     def fusion_rollout_init(
@@ -4616,25 +5108,26 @@ if njit is not None:  # all kernels below compile lazily on first call
         high: npt.NDArray[np.float64],
         hold_mask: npt.NDArray[np.bool_],
         include_disturbance: bool = True,
-    ) -> tuple[object, ...]:
-        from echo import fusion as fs
-
+        input_mask: npt.NDArray[np.bool_] | None = None,
+    ) -> RolloutWorkspace:
+        eff_mask = _EMPTY_INPUT_MASK if input_mask is None else input_mask
         return _fusion_rollout_init(
-            tuple(fs.state_arrays(fusion).values()),
-            t_now,
-            binary,
-            roles,
-            last,
-            first,
-            scale,
-            low,
-            high,
-            hold_mask,
-            include_disturbance,
+            fus_tuple=_pack_state(state=fusion),
+            t_now=t_now,
+            binary=binary,
+            roles=roles,
+            last=last,
+            first=first,
+            scale=scale,
+            low=low,
+            high=high,
+            hold_mask=hold_mask,
+            include_disturbance=include_disturbance,
+            input_mask=eff_mask,
         )
 
     def fusion_rollout_advance(
-        ws: tuple[object, ...],
+        ws: RolloutWorkspace,
         hold_mask: npt.NDArray[np.bool_],
         hold_seq: npt.NDArray[np.float64],
         hold_lens: npt.NDArray[np.int64],
@@ -4644,11 +5137,18 @@ if njit is not None:  # all kernels below compile lazily on first call
         compute_epistemic: bool = True,
     ) -> None:
         _fusion_rollout_advance(
-            ws, hold_mask, hold_seq, hold_lens, n_steps, out_buf, out_epi, compute_epistemic
+            ws=ws,
+            hold_mask=hold_mask,
+            hold_seq=hold_seq,
+            hold_lens=hold_lens,
+            n_steps=n_steps,
+            out_buf=out_buf,
+            out_epi=out_epi,
+            compute_epistemic=compute_epistemic,
         )
 
     def fusion_rollout_time_to(
-        ws: tuple[object, ...],
+        ws: RolloutWorkspace,
         hold_mask: npt.NDArray[np.bool_],
         hold_seq: npt.NDArray[np.float64],
         hold_lens: npt.NDArray[np.int64],
@@ -4663,23 +5163,23 @@ if njit is not None:  # all kernels below compile lazily on first call
         compute_epistemic: bool = True,
     ) -> tuple[int, float, int]:
         return _fusion_rollout_time_to(
-            ws,
-            hold_mask,
-            hold_seq,
-            hold_lens,
-            target_j,
-            level,
-            sign,
-            max_steps,
-            settle_eps,
-            settle_win,
-            out_buf,
-            out_epi,
-            compute_epistemic,
+            ws=ws,
+            hold_mask=hold_mask,
+            hold_seq=hold_seq,
+            hold_lens=hold_lens,
+            target_j=target_j,
+            level=level,
+            sign=sign,
+            max_steps=max_steps,
+            settle_eps=settle_eps,
+            settle_win=settle_win,
+            out_buf=out_buf,
+            out_epi=out_epi,
+            compute_epistemic=compute_epistemic,
         )
 
     def fusion_rollout_batch(
-        ws: tuple[object, ...],
+        ws: RolloutWorkspace,
         hold_mask_batch: npt.NDArray[np.bool_],
         hold_traj_batch: npt.NDArray[np.float64],
         step_to_row: npt.NDArray[np.int64],
@@ -4687,12 +5187,12 @@ if njit is not None:  # all kernels below compile lazily on first call
         include_sinks: bool = True,
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         return _fusion_rollout_batch(
-            ws,
-            hold_mask_batch,
-            hold_traj_batch,
-            step_to_row,
-            compute_epistemic,
-            include_sinks,
+            ws=ws,
+            hold_mask_batch=hold_mask_batch,
+            hold_traj_batch=hold_traj_batch,
+            step_to_row=step_to_row,
+            compute_epistemic=compute_epistemic,
+            include_sinks=include_sinks,
         )
 
 else:  # pragma: no cover - exercised only when numba is absent
@@ -4702,8 +5202,9 @@ else:  # pragma: no cover - exercised only when numba is absent
 
     ensemble_step = _unavailable  # type: ignore[assignment]
     coupled_step = _unavailable  # type: ignore[assignment]
-    fusion_rollout = _unavailable  # type: ignore[assignment]
     fusion_rollout_init = _unavailable  # type: ignore[assignment]
     fusion_rollout_advance = _unavailable  # type: ignore[assignment]
     fusion_rollout_time_to = _unavailable  # type: ignore[assignment]
     fusion_rollout_batch = _unavailable  # type: ignore[assignment]
+
+cache_callbacks = tuple(_cache_callback_build)

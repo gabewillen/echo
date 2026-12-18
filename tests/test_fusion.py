@@ -30,7 +30,7 @@ def _trained_two_theta_model(minutes: int = 360) -> CoupledForecaster:
 
 
 def test_fusion_state_attached_and_live_predict_zero_exact() -> None:
-    m = _trained_two_theta_model(120)
+    m = _trained_two_theta_model(minutes=120)
     assert isinstance(m.fusion, FusionState)
     prev_x = m.predict(0.0)["x"]
     prev_y = m.predict(0.0)["y"]
@@ -48,8 +48,8 @@ def test_fusion_state_attached_and_live_predict_zero_exact() -> None:
 def test_fusion_propagates_silent_channel_by_binary_actuator() -> None:
     """When ``x`` goes silent, ``predict(0)``, ``predict(40)``, and ``predict_from``
     propagate in the learned direction of the live binary actuator ``u``."""
-    base_hi = _trained_two_theta_model(360)
-    base_lo = _trained_two_theta_model(360)
+    base_hi = _trained_two_theta_model(minutes=360)
+    base_lo = _trained_two_theta_model(minutes=360)
     start_x = base_hi.predict(0.0)["x"]
     assert start_x is not None
 
@@ -123,7 +123,7 @@ def test_fusion_single_channel_outage_stays_bounded() -> None:
 def test_admit_age_aware_recovery_and_spike_rejection() -> None:
     """After a multi-hour outage, legitimate drift is admitted immediately (0-min lag),
     while an extreme post-outage spike is still rejected."""
-    m = _trained_two_theta_model(300)
+    m = _trained_two_theta_model(minutes=300)
     # 240-minute outage on x while u=1 kappas the theta
     for t in range(300, 540):
         m.observe(t, {"y": 66.5, "u": 1})
@@ -140,7 +140,7 @@ def test_admit_age_aware_recovery_and_spike_rejection() -> None:
 
 def test_fusion_retire_clears_target_and_predictor_columns() -> None:
     d = 6
-    m = _trained_two_theta_model(200)
+    m = _trained_two_theta_model(minutes=200)
     jy = m.registry["y"]
     ju = m.registry["u"]
     m.retire("y")
@@ -154,71 +154,73 @@ def test_fusion_retire_clears_target_and_predictor_columns() -> None:
     assert np.all(m.fusion.rate_weights[:, 1 + ju] == 0.0)
 
 
-def test_fusion_checkpoint_v4_roundtrip_and_v3_v2_migration(tmp_path: Path) -> None:
-    m = _trained_two_theta_model(240)
+@pytest.mark.integration
+def test_fusion_checkpoint_roundtrip_and_v3_v2_migration(tmp_path: Path) -> None:
+    m = _trained_two_theta_model(minutes=240)
     # Put x into an active outage before saving
     for t in range(240, 280):
-        m.observe(t, {"y": 66.5, "u": 1})
-    p4 = tmp_path / "v4.npz"
-    m.save(p4)
-    with np.load(p4, allow_pickle=False) as z:
+        m.observe(timestamp=t, observations={"y": 66.5, "u": 1})
+    current = tmp_path / "current.npz"
+    m.save(path=current)
+    with np.load(file=current, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"]))
-        assert meta["format_version"] == 4
+        assert meta["format_version"] == 5
         raw_arrays: dict[str, Any] = {k: z[k] for k in z.files}
 
-    # Exact v4 roundtrip during ongoing outage
-    reloaded = CoupledForecaster.load(p4)
+    # Exact current roundtrip during ongoing outage
+    reloaded = CoupledForecaster.load(path=current)
     for dt in (0, 10, 40, 240):
-        assert reloaded.predict(dt) == pytest.approx(m.predict(dt), abs=0.0)
+        assert reloaded.predict(delta_t=dt) == pytest.approx(m.predict(delta_t=dt), abs=0.0)
     for t in range(280, 300):
         obs = {"y": 66.6, "u": 1}
-        m.observe(t, obs)
-        reloaded.observe(t, obs)
-    assert reloaded.predict(0.0) == pytest.approx(m.predict(0.0), abs=0.0)
-    assert reloaded.predict(40.0) == pytest.approx(m.predict(40.0), abs=0.0)
+        m.observe(timestamp=t, observations=obs)
+        reloaded.observe(timestamp=t, observations=obs)
+    assert reloaded.predict(delta_t=0.0) == pytest.approx(m.predict(delta_t=0.0), abs=0.0)
+    assert reloaded.predict(delta_t=40.0) == pytest.approx(m.predict(delta_t=40.0), abs=0.0)
 
-    # Synthetic v3 checkpoint (no fus_dist_* arrays) migrates cleanly to v4
+    # Synthetic v3 checkpoint before disturbance inference and scale encoding.
     v3_arrays = {
         k: v
         for k, v in raw_arrays.items()
-        if k not in ("fus_dist_prob", "fus_dist_drift", "fus_dist_scale", "fus_dist_count")
+        if not k.startswith("fus_dist_") and k != "ens_issued_scale"
     }
     v3_meta = dict(meta)
     v3_meta["format_version"] = 3
     v3_arrays["metadata"] = np.array(json.dumps(v3_meta))
     p3 = tmp_path / "v3.npz"
     with p3.open("wb") as fh:
-        np.savez_compressed(fh, **v3_arrays)
-    migrated_v3 = CoupledForecaster.load(p3)
+        np.savez_compressed(file=fh, **v3_arrays)
+    migrated_v3 = CoupledForecaster.load(path=p3)
     assert np.all(migrated_v3.fusion.dist_prob == 0.0)
     assert np.all(migrated_v3.fusion.dist_count == 0)
-    assert migrated_v3.predict(0.0)["x"] == pytest.approx(
+    assert migrated_v3.predict(delta_t=0.0)["x"] == pytest.approx(
         float(raw_arrays["fus_xhat"][migrated_v3.registry["x"]]), abs=0.0
     )
 
     # Synthetic v2 checkpoint (no fus_* arrays) migrates cleanly via seed_from_base
-    v2_arrays = {k: v for k, v in raw_arrays.items() if not k.startswith("fus_")}
+    v2_arrays = {k: v for k, v in v3_arrays.items() if not k.startswith("fus_")}
     v2_meta = dict(meta)
     v2_meta["format_version"] = 2
     v2_arrays["metadata"] = np.array(json.dumps(v2_meta))
     p2 = tmp_path / "v2.npz"
     with p2.open("wb") as fh:
-        np.savez_compressed(fh, **v2_arrays)
-    migrated = CoupledForecaster.load(p2)
+        np.savez_compressed(file=fh, **v2_arrays)
+    migrated = CoupledForecaster.load(path=p2)
     assert migrated.fusion.xhat[migrated.registry["x"]] == pytest.approx(
         migrated.base.state.last[migrated.registry["x"]]
     )
-    migrated.observe(280, {"x": 70.0, "y": 66.6, "u": 1})
-    assert migrated.predict(0.0)["x"] == pytest.approx(70.0, abs=0.0)
+    migrated.observe(timestamp=280, observations={"x": 70.0, "y": 66.6, "u": 1})
+    assert migrated.predict(delta_t=0.0)["x"] == pytest.approx(70.0, abs=0.0)
 
 
+@pytest.mark.integration
 def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> None:
     """Earlier v3 checkpoints lacking optional adaptive fusion stat arrays load cleanly."""
-    m = _trained_two_theta_model(240)
+    m = _trained_two_theta_model(minutes=240)
     for t in range(240, 260):
-        m.observe(t, {"y": 66.5, "u": 1})
-    p_full = tmp_path / "v4_full.npz"
-    m.save(p_full)
+        m.observe(timestamp=t, observations={"y": 66.5, "u": 1})
+    p_full = tmp_path / "full.npz"
+    m.save(path=p_full)
 
     optional_keys = {
         "fus_step_speed",
@@ -239,12 +241,16 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
         "fus_dist_drift",
         "fus_dist_scale",
         "fus_dist_count",
+        "fus_dist_cusum_pos",
+        "fus_dist_cusum_neg",
+        "fus_dist_bias",
+        "ens_issued_scale",
         "cpl_pending_buffer",
         "cpl_pending_count",
         "ens_period",
         "ens_period_score",
     }
-    with np.load(p_full, allow_pickle=False) as z:
+    with np.load(file=p_full, allow_pickle=False) as z:
         assert optional_keys.issubset(set(z.files))
         meta = json.loads(str(z["metadata"]))
         meta["format_version"] = 3
@@ -253,21 +259,21 @@ def test_fusion_checkpoint_early_v3_backward_compatibility(tmp_path: Path) -> No
 
     p_early = tmp_path / "v3_early.npz"
     with p_early.open("wb") as fh:
-        np.savez_compressed(fh, **early_v3)
+        np.savez_compressed(file=fh, **early_v3)
 
-    reloaded = CoupledForecaster.load(p_early)
-    assert reloaded.predict(0.0)["x"] == pytest.approx(m.predict(0.0)["x"], abs=0.0)
+    reloaded = CoupledForecaster.load(path=p_early)
+    assert reloaded.predict(delta_t=0.0)["x"] == pytest.approx(m.predict(delta_t=0.0)["x"], abs=0.0)
     assert np.all(reloaded.fusion.step_speed == 0.0)
     assert np.all(np.isnan(reloaded.fusion.obs_mean))
     # Subsequent live and silent steps succeed and populate the new stats cleanly
-    cur_x = reloaded.predict(0.0)["x"]
+    cur_x = reloaded.predict(delta_t=0.0)["x"]
     assert cur_x is not None
     next_x = round(cur_x + 0.1, 3)
-    reloaded.observe(260, {"x": next_x, "y": 66.6, "u": 1})
-    assert reloaded.predict(0.0)["x"] == pytest.approx(next_x, abs=0.0)
+    reloaded.observe(timestamp=260, observations={"x": next_x, "y": 66.6, "u": 1})
+    assert reloaded.predict(delta_t=0.0)["x"] == pytest.approx(next_x, abs=0.0)
     assert np.isfinite(reloaded.fusion.obs_mean[reloaded.registry["x"]])
-    reloaded.observe(261, {"y": 66.7, "u": 1})
-    p_silent = reloaded.predict(0.0)["x"]
+    reloaded.observe(timestamp=261, observations={"y": 66.7, "u": 1})
+    p_silent = reloaded.predict(delta_t=0.0)["x"]
     assert p_silent is not None and np.isfinite(p_silent)
 
 
@@ -276,7 +282,7 @@ def test_fusion_asymmetric_physical_floor_prevents_blowout() -> None:
     its observed physical floor during an extended idle-regime outage."""
     m = CoupledForecaster(6)
     m.register("floor_sig", "real")
-    m.register("psi", "real")
+    m.register(name="psi", kind="real")
     m.register("occ", "binary")
     rng = np.random.default_rng(7)
     val = 420.0
@@ -286,15 +292,17 @@ def test_fusion_asymmetric_physical_floor_prevents_blowout() -> None:
         target = 1250.0 if occ else 410.0
         val += 0.08 * (target - val) + rng.normal(0.0, 2.0)
         val = max(410.0, val)
-        psi = 20.0 + 0.004 * (val - 410.0) + rng.normal(0.0, 0.05)
-        m.observe(t, {"floor_sig": round(val, 2), "psi": round(psi, 3), "occ": occ})
+        psi = 20.0 + 0.004 * (val - 410.0) + rng.normal(loc=0.0, scale=0.05)
+        m.observe(
+            timestamp=t, observations={"floor_sig": round(val, 2), "psi": round(psi, 3), "occ": occ}
+        )
 
     lo_obs = float(m.base.state.low[m.registry["floor_sig"]])
     sc_obs = float(m.base.state.scale[m.registry["floor_sig"]])
     # Long idle outage: occ=0 and psi slightly rho -> naive symmetric clamp would dive to lo - 4*sc
     min_pred = float("inf")
     for t in range(1800, 2400):
-        m.observe(t, {"psi": 19.6, "occ": 0})
+        m.observe(timestamp=t, observations={"psi": 19.6, "occ": 0})
         p = m.predict(0.0)["floor_sig"]
         assert p is not None and np.isfinite(p)
         min_pred = min(min_pred, p)
@@ -439,33 +447,36 @@ def test_fusion_predictability_gate_shrinks_uncoupled_channel_toward_persistence
 def test_fusion_static_algebraic_boost_tracks_fast_waves_tightly() -> None:
     """On an unactuated high-skill algebraic sensor array, dynamic eq_pull relaxes
     smoothly to track fast swings tightly without needing a static-mode knob."""
+    import echo._fast as acceleration
+
     m_py = CoupledForecaster(6, backend="numpy")
-    m_nb = CoupledForecaster(6, backend="numba")
-    for m in (m_py, m_nb):
+    m_nb = CoupledForecaster(capacity=6, backend="numba") if acceleration.available() else None
+    models = (m_py, m_nb) if m_nb is not None else (m_py,)
+    for m in models:
         m.register("target", "real")
         m.register("peer", "real")
     rng = np.random.default_rng(17)
     for t in range(500):
         peer = 10.0 + 8.0 * float(np.sin(2.0 * np.pi * t / 24.0)) + float(rng.normal(0.0, 0.1))
         tgt = 2.5 * peer - 3.0 + float(rng.normal(0.0, 0.15))
-        for m in (m_py, m_nb):
+        for m in models:
             m.observe(t, {"target": round(tgt, 3), "peer": round(peer, 3)})
 
     errs_py: list[float] = []
-    errs_nb: list[float] = []
     errs_frz: list[float] = []
     anchor = float(m_py.fusion.xhat[m_py.registry["target"]])
     for t in range(500, 620):
         peer = 10.0 + 10.0 * float(np.sin(2.0 * np.pi * t / 24.0))
         tgt = 2.5 * peer - 3.0
-        for m in (m_py, m_nb):
+        for m in models:
             m.observe(t, {"peer": round(peer, 3)})
         p_py = m_py.predict(0.0)["target"]
-        p_nb = m_nb.predict(0.0)["target"]
-        assert p_py is not None and p_nb is not None
-        assert p_py == pytest.approx(p_nb, abs=1e-9)
+        assert p_py is not None
+        if m_nb is not None:
+            p_nb = m_nb.predict(delta_t=0.0)["target"]
+            assert p_nb is not None
+            assert p_py == pytest.approx(p_nb, abs=1e-9)
         errs_py.append(abs(p_py - tgt))
-        errs_nb.append(abs(p_nb - tgt))
         errs_frz.append(abs(anchor - tgt))
     # Tight instantaneous tracking (>92% MAE reduction vs Frozen)
     assert float(np.mean(errs_py)) < 0.08 * float(np.mean(errs_frz))

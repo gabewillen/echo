@@ -2,10 +2,9 @@
 
 Several simple forecasts ("arms") are issued per reading for every registered
 channel; their opinions are blended with a risk-weighted softmin that favours
-arms which have been accurate lately. Everything is driven by what the channel
-did over a bounded history window - the last 7 days of minute samples plus the
-largest horizon - and learning runs online, one integer minute at a time, with
-no pretraining and no replay epochs.
+arms which have been accurate lately. A bounded history window covers 10,080
+sample intervals plus the largest horizon. Learning runs online, one sample at
+a time, with no pretraining and no replay epochs.
 
 Arms (:data:`ARMS`): filtered persistence (the last accepted value), yesterday,
 7-day sample median, analog-day (yesterday's deviation from a similar day),
@@ -17,8 +16,8 @@ of the above.
 
 Contracts:
 
-- Deterministic: no ambient clocks, random sources or filesystems; all
-  external inputs arrive as explicit arguments.
+- Numerical kernels use explicit inputs. Only checkpoint calls access model
+  files. The embedding application owns optional OpenTelemetry collection.
 - Historical holds are estimates, never new labels; only accepted reports
   train, and deeply stale origins after multi-hour/day outages do not poison
   risk or learner weights. The outlier gate can suppress a report per channel;
@@ -37,31 +36,78 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, BinaryIO, Literal, Protocol, TypedDict, cast
 
 import numpy as np
 import numpy.typing as npt
+from numpy.lib.npyio import NpzFile
 
-from echo import _fast as _acceleration
+from echo import _checkpoint as checkpoint
+from echo import _telemetry as telemetry
+from echo._fusion_config import (
+    ANALOG_DISTANCE_CAP,
+    AR_FEATURES,
+    AR_HALF_LIFE,
+    AR_LAGS,
+    S_FEATURES,
+    SEASONAL_CYCLES,
+)
+from echo._fusion_config import (
+    ROLE_CONTROL as ROLE_CONTROL,
+)
+from echo._fusion_config import (
+    ROLE_EXOGENOUS as ROLE_EXOGENOUS,
+)
+from echo._fusion_config import (
+    ROLE_SINK as ROLE_SINK,
+)
+from echo._fusion_config import (
+    ROLE_STATE as ROLE_STATE,
+)
+from echo._fusion_config import (
+    ROLES as ROLES,
+)
+from echo._numeric import (
+    CURRENT_SCALE_MASK,
+    F32_MAX,
+    F32_TINY,
+    F64_MAX,
+    ISSUED_ARMS,
+    ISSUED_SCALE_MASK,
+    LEARNING_LIMIT,
+    MIN_GATE_PACKETS,
+    PRECISION_CAP,
+    SCALE_BITS,
+    SCALE_MASK,
+    WEIGHT_LIMIT,
+    checked_choice,
+    checked_horizon,
+    checked_real,
+    checked_threshold,
+    crossing_time,
+    knot_interp,
+    midpoint,
+    mixed_risk,
+    normalized_delta,
+    observation_scale,
+    physical_value,
+    require_mapping,
+    rls_step,
+    sample_median,
+    scale_forecasts,
+    scaled_delta,
+    seasonal_change,
+    segment_value,
+    unscale_forecast,
+    valid_forecast_scales,
+)
 from echo._numeric import dot as numeric_dot
-from echo._numeric import knot_interp, rls_step
 
 FloatArray = npt.NDArray[np.float64]
 F32Array = npt.NDArray[np.float32]
 IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
 UInt8Array = npt.NDArray[np.uint8]
-
-ROLE_STATE: int = 0
-"""Endogenous physical state variable (default for ``kind="real"``)."""
-ROLE_CONTROL: int = 1
-"""Exogenous actuated control input (default for ``kind="binary"``)."""
-ROLE_EXOGENOUS: int = 2
-"""External driving disturbance (e.g. weather, solar, open-window sensor)."""
-ROLE_SINK: int = 3
-"""Downstream readout/setpoint driven by others without feeding back into state."""
-ROLES: tuple[str, ...] = ("state", "control", "exogenous", "sink")
-"""Canonical causal channel role names, indexed by ``ROLE_*`` constants."""
 
 
 def default_roles_for_binary(binary: BoolArray) -> UInt8Array:
@@ -92,7 +138,7 @@ def _validate_roles_array(raw_roles: npt.NDArray[Any], capacity: int) -> UInt8Ar
 
 
 HORIZONS = (10, 20, 40, 120, 240, 480)
-"""Default forecast horizons (minutes); all must stay below one day."""
+"""Default forecast horizons in sample intervals. Each must be below 1,440."""
 ARMS = (
     "filtered_persistence",
     "seasonal_day",
@@ -109,11 +155,31 @@ ARMS = (
 )
 """Arm names, in issued order; index 11 is the risk-weighted blend."""
 
-_AR_LAGS = (1, 2, 3, 5, 10, 20, 40, 60)
-_AR_FEATURES = 1 + len(_AR_LAGS)  # 9 features: bias + fine local lags
-_AR_HALF_LIFE = 2880.0  # 2-day forgetting for fast local AR-RLS
-_S_FEATURES = 18  # 15 original seasonal/analog features + 3 short lags (3, 5, 20)
 
+class _ThresholdReached(TypedDict):
+    status: Literal["already_reached", "issued_mean_curve_crossing"]
+    minutes: float
+
+
+class _ThresholdMissed(TypedDict):
+    status: Literal["no_mean_curve_crossing"]
+    minutes: None
+    censor_minutes: int
+
+
+class _ThresholdUnknown(TypedDict):
+    status: Literal["never_observed"]
+    minutes: None
+
+
+type ThresholdResult = _ThresholdReached | _ThresholdMissed | _ThresholdUnknown
+"""Only missed crossings carry a censor horizon. Reached levels have a numeric time."""
+
+
+_MIN_PERIOD = 12
+_MAX_PERIOD = 1440
+_PERIOD_EXPONENT = np.finfo(np.float64).maxexp // 8
+_LOG_WEIGHT_FLOOR = -50.0
 STATE_FIELDS = (
     "history",
     "ages",
@@ -144,10 +210,11 @@ STATE_FIELDS = (
     "labels",
     "period",
     "period_score",
+    "issued_scale",
 )
 """Canonical field order used for checkpointing."""
 
-_OPTIONAL_ENSEMBLE_FIELDS = frozenset({"period", "period_score"})
+_OPTIONAL_ENSEMBLE_FIELDS = frozenset({"period", "period_score", "issued_scale"})
 
 CHECKPOINT_KEYS: dict[str, str] = {
     "nlinear_weights": "n_weights",
@@ -197,9 +264,8 @@ _CHANNEL_AXIS: dict[str, int] = {
     "labels": 1,
     "period": 0,
     "period_score": 0,
+    "issued_scale": 2,
 }
-
-_ISSUED_ARMS = 11  # issued arms per horizon; index 11 of `current` is the blend
 
 
 @dataclass(slots=True)
@@ -240,6 +306,7 @@ class EnsembleState:
     labels: IntArray
     period: IntArray
     period_score: FloatArray
+    issued_scale: IntArray  # (origin ring, horizon, slot), see scale_forecasts
 
 
 def fourier_basis(width: int) -> FloatArray:
@@ -276,25 +343,26 @@ def allocate_state(
     d = capacity
     d_features = 2 * width + 2
 
-    nlinear_weights = np.zeros((h_count, d, _AR_FEATURES))
+    nlinear_weights = np.zeros((h_count, d, AR_FEATURES))
     dlinear_weights = np.zeros((h_count, d, d_features))
     for q in range(width):
         dlinear_weights[:, :, q] = 1.0 / width
         dlinear_weights[:, :, width + q] = 1.0 / width
-    analog_weights = np.zeros((h_count, d, _S_FEATURES))
+    analog_weights = np.zeros((h_count, d, S_FEATURES))
     # RLS precision: zeros + diagonal fill (matches the reference allocation);
     # np.empty would leave off-diagonals holding allocator garbage, and the
     # first recursive update reads the whole matrix through P @ x.
-    nlinear_precision = np.zeros((h_count, d, _AR_FEATURES, _AR_FEATURES))
+    nlinear_precision = np.zeros((h_count, d, AR_FEATURES, AR_FEATURES))
     elf_precision = np.zeros((h_count, d, 24, 24))
-    analog_precision = np.zeros((h_count, d, _S_FEATURES, _S_FEATURES))
-    cumulative_precision = np.zeros((h_count, d, _S_FEATURES, _S_FEATURES))
+    analog_precision = np.zeros((h_count, d, S_FEATURES, S_FEATURES))
+    cumulative_precision = np.zeros((h_count, d, S_FEATURES, S_FEATURES))
+    inv_r = min(PRECISION_CAP, 1.0 / ridge)
     for h in range(h_count):
         for j in range(d):
-            np.fill_diagonal(nlinear_precision[h, j], 1.0 / ridge)
-            np.fill_diagonal(elf_precision[h, j], 1.0 / ridge)
-            np.fill_diagonal(analog_precision[h, j], 1.0 / ridge)
-            np.fill_diagonal(cumulative_precision[h, j], 1.0 / ridge)
+            np.fill_diagonal(nlinear_precision[h, j], inv_r)
+            np.fill_diagonal(elf_precision[h, j], inv_r)
+            np.fill_diagonal(analog_precision[h, j], inv_r)
+            np.fill_diagonal(cumulative_precision[h, j], inv_r)
 
     return EnsembleState(
         history=np.full((span, d), np.nan),
@@ -318,14 +386,15 @@ def allocate_state(
         analog_precision=analog_precision,
         cumulative_weights=analog_weights.copy(),
         cumulative_precision=cumulative_precision,
-        issued=np.full((buckets, h_count, d, _ISSUED_ARMS), np.nan, dtype=np.float32),
-        risk=np.zeros((h_count, d, _ISSUED_ARMS)),
+        issued=np.full((buckets, h_count, d, ISSUED_ARMS), np.nan, dtype=np.float32),
+        risk=np.zeros((h_count, d, ISSUED_ARMS)),
         risk_count=np.zeros((h_count, d), dtype=np.int64),
         risk_time=np.zeros((h_count, d)),
-        current=np.full((12, h_count, d), np.nan, dtype=np.float32),
+        current=np.full((ISSUED_ARMS + 1, h_count, d), np.nan, dtype=np.float32),
         labels=np.zeros((h_count, d), dtype=np.int64),
         period=np.full(d, 1440, dtype=np.int64),
         period_score=np.zeros(d, dtype=np.float64),
+        issued_scale=np.zeros((buckets, h_count, d), dtype=np.int64),
     )
 
 
@@ -346,19 +415,6 @@ def _next_capacity(old_d: int, max_capacity: int | None = None) -> int:
     return min(grown, max_capacity)
 
 
-def _validate_max_capacity(capacity: int, max_capacity: int | None) -> int | None:
-    """Validate an optional growth ceiling against the initial capacity."""
-    if max_capacity is None:
-        return None
-    if (
-        isinstance(max_capacity, (bool, np.bool_))
-        or int(max_capacity) != max_capacity
-        or int(max_capacity) < capacity
-    ):
-        raise ValueError("max_capacity must be None or an integer >= capacity")
-    return int(max_capacity)
-
-
 def resize_state(
     state: EnsembleState,
     new_capacity: int,
@@ -370,7 +426,7 @@ def resize_state(
     old_d = len(state.last)
     if new_capacity <= old_d:
         raise ValueError(f"new_capacity ({new_capacity}) must exceed current capacity ({old_d})")
-    new = allocate_state(new_capacity, horizons, width, ridge)
+    new = allocate_state(capacity=new_capacity, horizons=horizons, width=width, ridge=ridge)
     new.stamps[:] = state.stamps
     src_arrays = state_arrays(state)
     dst_arrays = state_arrays(new)
@@ -428,17 +484,17 @@ def _seasonal_phase_median(
 ) -> tuple[float, float]:
     """7-cycle median and support (0..1) at phase ``(t_now + h_int) mod period``."""
     rem = h_int % period
-    vals = np.empty(7, dtype=np.float64)
+    vals = np.empty(shape=SEASONAL_CYCLES, dtype=np.float64)
     n = 0
-    for days in range(1, 8):
+    for days in range(1, SEASONAL_CYCLES + 1):
         k = (t_now + rem - days * period) if rem > 0 else (t_now - days * period)
-        v = history_value(history, stamps, k, j, np.nan)
+        v = history_value(history=history, stamps=stamps, index=k, j=j, fallback=np.nan)
         if np.isfinite(v):
             vals[n] = v
             n += 1
     if n == 0:
         return math.nan, 0.0
-    return float(np.median(vals[:n])), n / 7.0
+    return sample_median(values=vals[:n]), n / float(SEASONAL_CYCLES)
 
 
 def _target_base_at(
@@ -446,26 +502,19 @@ def _target_base_at(
     stamps: IntArray,
     t_now: int,
     j: int,
-    h: float,
+    h: int,
     period: int,
     mu_j: float,
 ) -> float:
-    """Phase-wrapped 7-cycle median smoothly blended with long-run mean ``mu_j``."""
-    h_lo = math.floor(h)
-    h_hi = math.ceil(h)
-    med_lo, sup_lo = _seasonal_phase_median(history, stamps, t_now, j, h_lo, period)
-    w_lo = min(1.0, (sup_lo * 7.0) / 3.0)
-    base_lo = (
-        (w_lo * med_lo + (1.0 - w_lo) * mu_j) if (w_lo > 0.0 and math.isfinite(med_lo)) else mu_j
+    """Blend the phase median at one integer tick with the long-run mean."""
+    median, support = _seasonal_phase_median(
+        history=history, stamps=stamps, t_now=t_now, j=j, h_int=h, period=period
     )
-    if h_lo == h_hi:
-        return base_lo
-    med_hi, sup_hi = _seasonal_phase_median(history, stamps, t_now, j, h_hi, period)
-    w_hi = min(1.0, (sup_hi * 7.0) / 3.0)
-    base_hi = (
-        (w_hi * med_hi + (1.0 - w_hi) * mu_j) if (w_hi > 0.0 and math.isfinite(med_hi)) else mu_j
-    )
-    return base_lo + (h - h_lo) * (base_hi - base_lo)
+    if not math.isfinite(median):
+        return mu_j
+    full_weight_cycles = 3.0
+    cycles = min(full_weight_cycles, support * SEASONAL_CYCLES)
+    return segment_value(x=cycles, x0=0.0, x1=full_weight_cycles, y0=mu_j, y1=median)
 
 
 def extrapolate_prediction(
@@ -481,10 +530,43 @@ def extrapolate_prediction(
     is_binary: bool,
 ) -> float:
     """Smoothly continue a forecast past ``h_max`` via damped anomaly + diurnal phase."""
-    tb_h = _target_base_at(history, stamps, t_now, j, h, period, mu_j)
-    tb_max = _target_base_at(history, stamps, t_now, j, h_max, period, mu_j)
+
+    def target(*, tick: int) -> float:
+        return _target_base_at(
+            history=history, stamps=stamps, t_now=t_now, j=j, h=tick, period=period, mu_j=mu_j
+        )
+
+    # The last configured horizon is an integer. Keep a fractional phase
+    # displacement separate until the large seasonal terms have cancelled.
+    tb_max = target(tick=int(h_max))
+    nearest = round(h)
+    anchor = tb_max if nearest == h_max else target(tick=nearest)
+    distance = abs(h - nearest)
+    other = target(tick=nearest + (1 if h > nearest else -1)) if distance else anchor
     tau_p = max(float(period), h_max)
-    pred = tb_h + math.exp(-(h - h_max) / tau_p) * (p_max - tb_max)
+    elapsed = (h - h_max) / tau_p
+    half_remaining = 0.5
+    if elapsed <= -math.log(half_remaining):
+        # Anchor the first half of the decay at the issued forecast. Computing
+        # exp(-elapsed) directly can erase the entire change near h_max.
+        change = scaled_delta(value=tb_max, reference=p_max, factor=-math.expm1(-elapsed))
+        phase = scaled_delta(value=other, reference=anchor, factor=distance)
+        terms = (anchor, -tb_max, phase, p_max, change)
+        try:
+            pred = math.fsum(terms)
+        except OverflowError:
+            # Five finite terms may overflow before the opposing terms cancel.
+            pred = 8.0 * math.fsum(term * 0.125 for term in terms)
+        pred = min(F64_MAX, max(-F64_MAX, pred))
+    else:
+        tb_h = segment_value(x=distance, x0=0.0, x1=1.0, y0=anchor, y1=other)
+        decay = math.exp(-elapsed)
+        anomaly = p_max - tb_max
+        if math.isfinite(anomaly):
+            pred = min(F64_MAX, max(-F64_MAX, tb_h + decay * anomaly))
+        else:
+            # A damped difference can be representable even when the raw one is not.
+            pred = seasonal_change(anchor=tb_h, level=decay * p_max, base=decay * tb_max)
     if is_binary:
         if pred < 0.0:
             pred = 0.0
@@ -495,8 +577,8 @@ def extrapolate_prediction(
 
 def detect_period(
     x: FloatArray,
-    min_p: int = 12,
-    max_p: int = 1440,
+    min_p: int = _MIN_PERIOD,
+    max_p: int = _MAX_PERIOD,
 ) -> tuple[int, float]:
     """Infer the dominant fundamental cycle period from a contiguous 1D slice.
 
@@ -512,7 +594,14 @@ def detect_period(
     if int(np.sum(fin)) < max(4 * min_p, 240):
         return 1440, 0.0
     idx = np.arange(n, dtype=np.float64)
-    y = np.interp(idx, idx[fin], x[fin])
+    samples = x[fin]
+    # ACF normalization multiplies two sums of squares. Keep four powers
+    # of the signal plus the window lengths within the float64 exponent.
+    exponent = math.frexp(float(np.max(np.abs(samples))))[1]
+    if exponent > _PERIOD_EXPONENT:
+        samples = np.ldexp(samples, _PERIOD_EXPONENT - exponent)
+        samples -= samples[0]
+    y = np.interp(idx, idx[fin], samples)
     t_c = idx - float(np.mean(idx))
     dt = float(np.dot(t_c, t_c))
     slope = float(np.dot(t_c, y - float(np.mean(y)))) / dt if dt > 0.0 else 0.0
@@ -676,9 +765,9 @@ def refresh_periods(
     # - state consensus uses state + exogenous (never sink)
     # - sink consensus may use state + exogenous + sink
     if share_consensus:
-        exo_p, exo_sc, has_exo_c = _best_period_consensus(hits_exo, active_exo)
-        st_p, st_sc, has_st_c = _best_period_consensus(hits_state, active_state)
-        sk_p, sk_sc, has_sk_c = _best_period_consensus(hits_sink, active_sink)
+        exo_p, exo_sc, has_exo_c = _best_period_consensus(hits=hits_exo, active_n=active_exo)
+        st_p, st_sc, has_st_c = _best_period_consensus(hits=hits_state, active_n=active_state)
+        sk_p, sk_sc, has_sk_c = _best_period_consensus(hits=hits_sink, active_n=active_sink)
         for j in range(d):
             rj = int(eff_roles[j])
             if binary[j] or rj == ROLE_CONTROL or not np.isfinite(s.last[j]):
@@ -696,7 +785,7 @@ def refresh_periods(
                 cand_sc[j] = 0.8 * sk_sc
 
     h_count = s.risk.shape[0]
-    inv_r = 1.0 / ridge
+    inv_r = min(PRECISION_CAP, 1.0 / ridge)
     for j in range(d):
         rj = int(eff_roles[j])
         if binary[j] or rj == ROLE_CONTROL or not np.isfinite(s.last[j]):
@@ -739,10 +828,13 @@ def refresh_periods(
                 s.risk[:, j, :] = 0.0
                 s.risk_count[:, j] = 0
                 s.issued[:, :, j, :] = np.nan
+                s.issued_scale[:, :, j] = 0
     return changed
 
 
-def state_arrays(state: EnsembleState) -> dict[str, FloatArray | F32Array | IntArray]:
+def state_arrays(
+    state: EnsembleState,
+) -> dict[str, FloatArray | F32Array | IntArray]:
     """Field name -> array view, in :data:`STATE_FIELDS` checkpoint order."""
     return {name: getattr(state, name) for name in STATE_FIELDS}
 
@@ -760,7 +852,7 @@ def history_value(
     slot = index % len(stamps)
     if stamps[slot] != index or not np.isfinite(history[slot, j]):
         return fallback
-    return history[slot, j]
+    return float(history[slot, j])
 
 
 def day_weights(
@@ -791,7 +883,7 @@ def day_weights(
     elif binary is not None:
         eff_roles = default_roles_for_binary(binary)
     else:
-        eff_roles = np.full(d, ROLE_STATE, dtype=np.uint8)
+        eff_roles = np.full(shape=d, fill_value=ROLE_STATE, dtype=np.uint8)
     exo_only = target_role == ROLE_EXOGENOUS
     allow_sink_fallback = target_role == ROLE_SINK
     shape_lags = (
@@ -820,12 +912,12 @@ def day_weights(
             xb = history_value(history, stamps, b, c, np.nan)
             if not (np.isfinite(xn) and np.isfinite(xb)):
                 continue
-            total += min(4.0, abs(xn - xb) / scale[c])
+            total += min(ANALOG_DISTANCE_CAP, abs(xn - xb) / scale[c])
             n += 1
             for lag in shape_lags:
                 pn = history_value(history, stamps, t - lag, c, xn)
                 pb = history_value(history, stamps, b - lag, c, xb)
-                total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
+                total += min(ANALOG_DISTANCE_CAP, abs((xn - pn) - (xb - pb)) / scale[c])
                 n += 1
         if n == 0:
             for c in range(d):
@@ -835,16 +927,20 @@ def day_weights(
                         continue
                 elif rc == ROLE_SINK:
                     continue
-                xn = history_value(history, stamps, t, c, np.nan)
-                xb = history_value(history, stamps, b, c, np.nan)
+                xn = history_value(history=history, stamps=stamps, index=t, j=c, fallback=np.nan)
+                xb = history_value(history=history, stamps=stamps, index=b, j=c, fallback=np.nan)
                 if not (np.isfinite(xn) and np.isfinite(xb)):
                     continue
-                total += min(4.0, abs(xn - xb) / scale[c])
+                total += min(ANALOG_DISTANCE_CAP, abs(xn - xb) / scale[c])
                 n += 1
                 for lag in shape_lags:
-                    pn = history_value(history, stamps, t - lag, c, xn)
-                    pb = history_value(history, stamps, b - lag, c, xb)
-                    total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
+                    pn = history_value(
+                        history=history, stamps=stamps, index=t - lag, j=c, fallback=xn
+                    )
+                    pb = history_value(
+                        history=history, stamps=stamps, index=b - lag, j=c, fallback=xb
+                    )
+                    total += min(ANALOG_DISTANCE_CAP, abs((xn - pn) - (xb - pb)) / scale[c])
                     n += 1
         if n == 0 and allow_sink_fallback:
             for c in range(d):
@@ -852,12 +948,12 @@ def day_weights(
                 xb = history_value(history, stamps, b, c, np.nan)
                 if not (np.isfinite(xn) and np.isfinite(xb)):
                     continue
-                total += min(4.0, abs(xn - xb) / scale[c])
+                total += min(ANALOG_DISTANCE_CAP, abs(xn - xb) / scale[c])
                 n += 1
                 for lag in shape_lags:
                     pn = history_value(history, stamps, t - lag, c, xn)
                     pb = history_value(history, stamps, b - lag, c, xb)
-                    total += min(4.0, abs((xn - pn) - (xb - pb)) / scale[c])
+                    total += min(ANALOG_DISTANCE_CAP, abs((xn - pn) - (xb - pb)) / scale[c])
                     n += 1
         if n > 0:
             dist[k] = total / n
@@ -926,10 +1022,10 @@ def seasons(
     Returns (day, median, day-change versus previous cycle, median-change
     versus median-base, base, median-base, support)."""
     rem = horizon % period
-    vals = np.empty(7)
-    bases = np.empty(7)
+    vals = np.empty(SEASONAL_CYCLES)
+    bases = np.empty(SEASONAL_CYCLES)
     n = 0
-    for days in range(1, 8):
+    for days in range(1, SEASONAL_CYCLES + 1):
         b = t - days * period
         k = (t + rem - days * period) if rem > 0 else b
         v = history_value(history, stamps, k, j, np.nan)
@@ -944,9 +1040,11 @@ def seasons(
     median = anchor
     mbase = anchor
     if n:
-        median = float(np.median(vals[:n]))
-        mbase = float(np.median(bases[:n]))
-    return day, median, anchor + day - base, anchor + median - mbase, base, mbase, n / 7.0
+        median = sample_median(values=vals[:n])
+        mbase = sample_median(values=bases[:n])
+    dc = seasonal_change(anchor=float(anchor), level=float(day), base=float(base))
+    mc = seasonal_change(anchor=float(anchor), level=float(median), base=float(mbase))
+    return day, median, dc, mc, base, mbase, n / float(SEASONAL_CYCLES)
 
 
 def ar_features(
@@ -958,9 +1056,9 @@ def ar_features(
     anchor: float,
 ) -> FloatArray:
     """Fast local AR-RLS feature vector: bias plus scaled fine-lag deltas."""
-    ax = np.zeros(_AR_FEATURES)
+    ax = np.zeros(AR_FEATURES)
     ax[0] = 1.0
-    for q, lag in enumerate(_AR_LAGS):
+    for q, lag in enumerate(AR_LAGS):
         v = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
         ax[1 + q] = max(-30.0, min(30.0, v))
     return ax
@@ -988,10 +1086,10 @@ def context(
     bounded encoding is a disclosed common numerical guard, not a claim.
     """
     anchor = history_value(history, stamps, t, j, np.nan)
-    ax = np.zeros(_AR_FEATURES)
+    ax = np.zeros(AR_FEATURES)
     dx = np.zeros(2 * width + 2)
     ex = np.zeros(24)
-    sx = np.zeros(_S_FEATURES)
+    sx = np.zeros(S_FEATURES)
     if not np.isfinite(anchor):
         return ax, dx, ex, sx, 0.0, 0.0, False
     ax = ar_features(history, stamps, t, j, scale, anchor)
@@ -1063,38 +1161,18 @@ def context(
     sx[14] = day_conf
     for q, lag in enumerate((3, 5, 20)):
         sx[15 + q] = (anchor - history_value(history, stamps, t - lag, j, anchor)) / scale
-    for q in range(1, _S_FEATURES):
+    for q in range(1, S_FEATURES):
         sx[q] = max(-30.0, min(30.0, sx[q]))
-    return ax, dx, ex, sx, anchor, first + scale * mean, True
+    physical_mean = physical_value(reference=first, scale=scale, offset=float(mean))
+    return ax, dx, ex, sx, anchor, physical_mean, True
 
 
 def nlms(weights: FloatArray, features: FloatArray, y: float, lr: float) -> None:
     """One normalized-least-mean-squares update, in place."""
-    error = y - numeric_dot(weights, features)
+    error = y - numeric_dot(weights=weights, features=features)
     error = max(-20.0, min(20.0, error))
-    den = 1.0 + numeric_dot(features, features)
-    weights += lr * error * features / den
-
-
-def rls(
-    weights: FloatArray,
-    precision: FloatArray,
-    features: FloatArray,
-    y: float,
-    forget: float,
-    clip_error: bool,
-    learn_weight: float = 1.0,
-) -> None:
-    """One recursive-least-squares update; ``clip_error`` bounds the innovation."""
-    rls_step(
-        weights,
-        precision,
-        features,
-        y,
-        forget,
-        error_clip=20.0 if clip_error else None,
-        learn_weight=learn_weight,
-    )
+    den = 1.0 + numeric_dot(weights=features, features=features)
+    weights += min(lr, LEARNING_LIMIT) * error * features / den
 
 
 def step(
@@ -1122,8 +1200,9 @@ def step(
     ``raw`` is the packed per-channel report vector (nan = not reported).
     ``adj`` is an optional per-horizon label offset subtracted before scoring.
     ``lam`` blends horizon risk against the fast-decay
-    risk profile; ``fast_decay`` applies its own decay to horizon index 2.
+    risk profile. ``fast_decay`` overrides decay at the fast horizon.
     Returns ``s.current`` (rows 0..10 arms, row 11 the risk-weighted blend).
+    Use ``unscale_forecast`` with this origin's ``s.issued_scale`` for physical units.
     """
     d = len(s.last)
     eff_roles = default_roles_for_binary(binary) if roles is None else roles
@@ -1131,24 +1210,26 @@ def step(
     fast_idx = fast_horizon_index(hs)
     span = len(s.stamps)
     issued_span = s.issued.shape[0]
+    if t:
+        s.issued_scale[(t - 1) % issued_span] &= ISSUED_SCALE_MASK
     accepted = np.zeros(d, dtype=bool)
     for j in range(d):
-        v = raw[j]
+        v = float(raw[j])
         if not np.isfinite(v):
             continue
         s.packet_buffer[j, int(s.packets[j]) % 9] = v
         s.packets[j] += 1
         n = min(9, int(s.packets[j]))
-        vals = np.sort(s.packet_buffer[j, :n])
-        med = float(np.median(vals))
-        mad = float(np.median(np.abs(vals - med)))
+        vals = s.packet_buffer[j, :n]
+        med = sample_median(values=vals)
+        mad = sample_median(values=vals, center=med)
         limit = max(20.0 * 1.4826 * mad, 4.0 * abs(med), 1e-9)
         rj = int(eff_roles[j])
         if (
             gate
             and not binary[j]
             and rj not in (ROLE_CONTROL, ROLE_SINK)
-            and n >= 5
+            and n >= MIN_GATE_PACKETS
             and abs(v - med) > limit
         ):
             s.rejections[j] += 1
@@ -1156,7 +1237,7 @@ def step(
         accepted[j] = True
         if not np.isfinite(s.last[j]):
             s.first[j] = v
-            s.scale[j] = max(0.05 * abs(v), 0.1)
+            s.scale[j] = observation_scale(value=v)
     # Mature labels update the old origin's deterministic, timestamp-checked
     # context. Held values are predictor inputs, never labels.
     for h in range(h_count):
@@ -1184,11 +1265,11 @@ def step(
             dw_key = (pj, dw_mode)
             if dw_key not in dw_cache_o:
                 dw_cache_o[dw_key] = day_weights(
-                    s.history,
-                    s.stamps,
-                    s.scale,
-                    origin,
-                    binary,
+                    history=s.history,
+                    stamps=s.stamps,
+                    scale=s.scale,
+                    t=origin,
+                    binary=binary,
                     period=pj,
                     roles=eff_roles,
                     target_role=dw_mode,
@@ -1212,71 +1293,77 @@ def step(
             )
             if not valid:
                 continue
-            actual = float(raw[j]) - adj[h, j]
+            actual = float(raw[j]) - float(adj[h, j])
             reference = s.risk_time[h, j]
             h_val = float(hs[h])
             base_decay = fast_decay if (fast_decay > 0.0 and h == fast_idx) else risk_decay
-            decay = max(scale_decay(pj, base_decay, 24.0), 4.0 * h_val)
+            decay = max(scale_decay(period=pj, base_val=base_decay, floor_val=24.0), 4.0 * h_val)
             dt_risk = min(max(1.0, t - reference), 0.1 * decay)
             alpha = 1.0 - np.exp(-dt_risk / decay)
             if lw_j < 1.0:
                 alpha *= lw_j
             issued_row = s.issued[origin % issued_span, h, j]
-            for k in range(_ISSUED_ARMS):
+            code = int(s.issued_scale[origin % issued_span, h, j])
+            for k in range(ISSUED_ARMS):
                 p = float(issued_row[k])
+                if code:
+                    p = unscale_forecast(value=p, code=code, arm=k)
                 if not np.isfinite(p):
                     p = anchor
-                loss = abs(actual - p)
+                loss = min(F64_MAX, abs(actual - p))
                 if s.risk_count[h, j] == 0:
                     s.risk[h, j, k] = loss
                 else:
                     s.risk[h, j, k] += (loss - s.risk[h, j, k]) * alpha
             s.risk_count[h, j] += 1
             s.risk_time[h, j] = t
-            ar_hl = max(scale_decay(pj, _AR_HALF_LIFE, 96.0), 8.0 * h_val)
-            hl = max(scale_decay(pj, half_life, 480.0), 16.0 * h_val)
+            ar_hl = max(scale_decay(period=pj, base_val=AR_HALF_LIFE, floor_val=96.0), 8.0 * h_val)
+            hl = max(scale_decay(period=pj, base_val=half_life, floor_val=480.0), 16.0 * h_val)
             forget_ar_j = float(np.exp(-np.log(2.0) / ar_hl))
             forget_half_j = float(np.exp(-np.log(2.0) / hl))
-            rls(
-                s.nlinear_weights[h, j],
-                s.nlinear_precision[h, j],
-                ax,
-                (actual - anchor) / s.scale[j],
-                forget_ar_j,
-                True,
+            residual = normalized_delta(value=actual, reference=anchor, scale=float(s.scale[j]))
+            rls_step(
+                weights=s.nlinear_weights[h, j],
+                precision=s.nlinear_precision[h, j],
+                features=ax,
+                target=residual,
+                forget=forget_ar_j,
+                error_clip=20.0,
                 learn_weight=lw_j,
             )
             nlms(
-                s.dlinear_weights[h, j],
-                dx,
-                (actual - s.first[j]) / s.scale[j],
-                lr if lw_j >= 1.0 else lr * lw_j,
+                weights=s.dlinear_weights[h, j],
+                features=dx,
+                y=normalized_delta(
+                    value=actual, reference=float(s.first[j]), scale=float(s.scale[j])
+                ),
+                lr=lr if lw_j >= 1.0 else lr * lw_j,
             )
-            rls(
-                s.elf_weights[h, j],
-                s.elf_precision[h, j],
-                ex,
-                (actual - mean) / s.scale[j],
-                1.0,
-                False,
+            rls_step(
+                weights=s.elf_weights[h, j],
+                precision=s.elf_precision[h, j],
+                features=ex,
+                target=normalized_delta(value=actual, reference=mean, scale=float(s.scale[j])),
+                forget=1.0,
+                error_clip=LEARNING_LIMIT,
                 learn_weight=lw_j,
             )
-            rls(
-                s.analog_weights[h, j],
-                s.analog_precision[h, j],
-                sx,
-                (actual - anchor) / s.scale[j],
-                forget_half_j,
-                True,
+            rls_step(
+                weights=s.analog_weights[h, j],
+                precision=s.analog_precision[h, j],
+                features=sx,
+                target=residual,
+                forget=forget_half_j,
+                error_clip=20.0,
                 learn_weight=lw_j,
             )
-            rls(
-                s.cumulative_weights[h, j],
-                s.cumulative_precision[h, j],
-                sx,
-                (actual - anchor) / s.scale[j],
-                1.0,
-                True,
+            rls_step(
+                weights=s.cumulative_weights[h, j],
+                precision=s.cumulative_precision[h, j],
+                features=sx,
+                target=residual,
+                forget=1.0,
+                error_clip=20.0,
                 learn_weight=lw_j,
             )
             s.labels[h, j] += 1
@@ -1307,18 +1394,18 @@ def step(
         dw_key = (pj, dw_mode)
         if dw_key not in dw_cache_t:
             dw_cache_t[dw_key] = day_weights(
-                s.history,
-                s.stamps,
-                s.scale,
-                t,
-                binary,
+                history=s.history,
+                stamps=s.stamps,
+                scale=s.scale,
+                t=t,
+                binary=binary,
                 period=pj,
                 roles=eff_roles,
                 target_role=dw_mode,
             )
         dwt, cft = dw_cache_t[dw_key]
         anchor = float(s.last[j])
-        span_lim = max(s.high[j] - s.low[j], s.scale[j])
+        span_lim = max(float(s.high[j]) - float(s.low[j]), float(s.scale[j]))
         for h in range(h_count):
             ax, dx, ex, sx, _anchor, mean, _valid = context(
                 s.history,
@@ -1339,48 +1426,112 @@ def step(
             day, med, dc, mc, _b, _mb, _sp = seasons(
                 s.history, s.stamps, t, j, int(hs[h]), anchor, period=pj
             )
-            pred = np.empty(_ISSUED_ARMS)
+            pred = np.empty(ISSUED_ARMS + 1)
             pred[0] = anchor
             pred[1] = day
             pred[2] = med
-            pred[3] = anchor + s.scale[j] * numeric_dot(s.nlinear_weights[h, j], ax)
-            pred[4] = float(s.first[j]) + s.scale[j] * numeric_dot(s.dlinear_weights[h, j], dx)
-            pred[5] = mean + s.scale[j] * numeric_dot(s.elf_weights[h, j], ex)
-            pred[6] = anchor + s.scale[j] * numeric_dot(s.analog_weights[h, j], sx)
-            pred[7] = anchor + s.scale[j] * numeric_dot(s.cumulative_weights[h, j], sx)
+            pred[3] = physical_value(
+                reference=anchor,
+                scale=float(s.scale[j]),
+                offset=float(numeric_dot(weights=s.nlinear_weights[h, j], features=ax)),
+            )
+            pred[4] = physical_value(
+                reference=float(s.first[j]),
+                scale=float(s.scale[j]),
+                offset=float(numeric_dot(weights=s.dlinear_weights[h, j], features=dx)),
+            )
+            pred[5] = physical_value(
+                reference=mean,
+                scale=float(s.scale[j]),
+                offset=float(numeric_dot(weights=s.elf_weights[h, j], features=ex)),
+            )
+            pred[6] = physical_value(
+                reference=anchor,
+                scale=float(s.scale[j]),
+                offset=float(numeric_dot(weights=s.analog_weights[h, j], features=sx)),
+            )
+            pred[7] = physical_value(
+                reference=anchor,
+                scale=float(s.scale[j]),
+                offset=float(numeric_dot(weights=s.cumulative_weights[h, j], features=sx)),
+            )
             pred[8] = dc
             pred[9] = mc
-            pred[10] = anchor + s.scale[j] * float(sx[12])
-            for k in range(_ISSUED_ARMS):
+            pred[10] = physical_value(
+                reference=anchor, scale=float(s.scale[j]), offset=float(sx[12])
+            )
+            for k in range(ISSUED_ARMS):
                 if binary[j]:
                     pred[k] = max(0.0, min(1.0, pred[k]))
                 # Preserve raw seasonal baselines. Learned numeric guards are recorded.
                 elif k >= 3:
                     pred[k] = max(anchor - 2 * span_lim, min(anchor + 2 * span_lim, pred[k]))
-                s.current[k, h, j] = pred[k]
-                s.issued[t % issued_span, h, j, k] = pred[k]
             estimate = anchor
             if s.risk_count[h, j] > 0:
                 profile = s.risk[h, j].copy()
+                factor = 1.0
                 if lam > 0.0 and h > fast_idx and s.risk_count[fast_idx, j] > 0:
-                    b_hot = max(float(np.min(s.risk[h, j])), 1e-12)
-                    b_fast = max(float(np.min(s.risk[fast_idx, j])), 1e-12)
-                    for k in range(_ISSUED_ARMS):
-                        profile[k] = b_hot * (
-                            (1.0 - lam) * s.risk[h, j, k] / b_hot
-                            + lam * s.risk[fast_idx, j, k] / b_fast
-                        )
+                    factor = mixed_risk(profile=profile, fast=s.risk[fast_idx, j], lam=lam)
                 best = float(np.min(profile))
-                temperature = max(0.10 * best, 0.001 * s.scale[j], 1e-10)
+                temperature = max(0.10 * best, factor * 0.001 * float(s.scale[j]), factor * 1e-10)
+                max_gap = -_LOG_WEIGHT_FLOOR * temperature
                 num = 0.0
                 den = 0.0
-                for k in range(_ISSUED_ARMS):
-                    w = np.exp(max(-50.0, -(profile[k] - best) / temperature))
+                # A common power of two cancels in the weighted mean and keeps
+                # its eleven-term numerator finite near the float64 limit.
+                rescale = max(abs(anchor), span_lim) > F64_MAX / 64
+                for k in range(ISSUED_ARMS):
+                    excess = float(profile[k]) - best
+                    # The log weight is floored, even for a huge loss next to
+                    # a near-perfect arm. Compare before the division can overflow.
+                    log_weight = _LOG_WEIGHT_FLOOR if excess > max_gap else -excess / temperature
+                    w = np.exp(log_weight)
+                    if rescale:
+                        w *= 0.0625
                     num += w * pred[k]
                     den += w
-                estimate = num / den
-            s.current[11, h, j] = estimate
+                estimate = float(num) / float(den)
+                if rescale:
+                    estimate = min(F64_MAX, max(-F64_MAX, estimate))
+            pred[ISSUED_ARMS] = estimate
+            code = scale_forecasts(values=pred)
+            s.issued_scale[t % issued_span, h, j] = code
+            s.current[:, h, j] = pred
+            s.issued[t % issued_span, h, j] = pred[:ISSUED_ARMS]
     return s.current
+
+
+def checked_registration(
+    *, name: object, kind: object, role: object
+) -> tuple[str, str, str | None]:
+    """Validate all selectors before a duplicate check or any capacity change."""
+    if not isinstance(name, str) or not str.__str__(name):
+        raise ValueError("invalid name/type")
+    kind = checked_choice(value=kind, choices=("real", "binary"), message="invalid name/type")
+    if role is not None:
+        role = checked_choice(value=role, choices=ROLES, message="invalid role")
+    return str.__str__(name), kind, role
+
+
+def validate_timestamp(timestamp: object, previous: int | None) -> int:
+    """Normalize an exact sample index before either backend runs."""
+    message = "consecutive signed 64-bit integer minutes required"
+    # Check integrality at the supplied precision. Comparing the raw scalar
+    # with a signed 64-bit bound can overflow a narrow floating dtype.
+    if (
+        isinstance(timestamp, (bool, np.bool_, np.timedelta64))
+        or not isinstance(timestamp, (int, float, np.integer, np.floating))
+        or (isinstance(timestamp, (float, np.floating)) and not timestamp.is_integer())
+    ):
+        raise ValueError(message)
+    index = int(cast(checkpoint.NumberSetting, timestamp))
+    if not -(1 << 63) <= index < (1 << 63) or (previous is not None and index != previous + 1):
+        raise ValueError(message)
+    return index
+
+
+class _BatchRegister(Protocol):
+    def __call__(self, name: str, kind: str, role: str | None) -> None: ...
 
 
 class EnsembleForecaster:
@@ -1395,51 +1546,71 @@ class EnsembleForecaster:
     full cross-channel coupled correction and held-input counterfactuals, use
     :class:`echo.coupled.CoupledForecaster`.
 
-    Public surface: ``register(name, kind)``, ``observe(timestamp, dict)``,
-    ``predict(delta_t, arm)``, ``time_to_threshold(name, ...)``,
-    ``retire(name)``, ``state_bytes``, ``save(path)`` / ``load(path)``.
+    Serialize all calls on one model. The model owns its tensors, and the
+    caller owns returned forecasts. See the Python API contract in README.md
+    for units, ownership, checkpoint I/O, metrics and failure semantics.
     """
 
+    @telemetry.measured(operation="ensemble.init")
     def __init__(
         self,
-        capacity: int = 32,
-        horizons: Sequence[int] = HORIZONS,
-        width: int = 48,
-        stride: int = 30,
-        learning_rate: float = 0.05,
-        half_life: float = 15360.0,
-        risk_decay: float = 3840.0,
-        gate: bool = True,
-        ridge: float = 0.1,
+        capacity: checkpoint.IntegerSetting = 32,
+        horizons: checkpoint.Horizons = HORIZONS,
+        width: checkpoint.IntegerSetting = 48,
+        stride: checkpoint.IntegerSetting = 30,
+        learning_rate: checkpoint.NumberSetting = 0.05,
+        half_life: checkpoint.NumberSetting = 15360.0,
+        risk_decay: checkpoint.NumberSetting = 3840.0,
+        gate: bool | np.bool_ = True,
+        ridge: checkpoint.NumberSetting = 0.1,
         backend: str = "auto",
-        max_capacity: int | None = None,
+        max_capacity: checkpoint.IntegerSetting | None = None,
     ) -> None:
-        self._backend = _acceleration.resolve(backend)
-        if capacity < 1 or width < 25 or stride < 1 or max(horizons) >= 1440:
-            raise ValueError("invalid dimensions/horizons")
-        max_cap = _validate_max_capacity(capacity, max_capacity)
-        if learning_rate <= 0 or ridge <= 0 or half_life <= 0 or risk_decay <= 0:
-            raise ValueError("positive learning constants required")
-        hs = np.asarray(horizons, dtype=np.int64)
-        if np.any(hs <= 0) or np.any(np.diff(hs) <= 0):
-            raise ValueError("positive sorted horizons required")
-        self._config: dict[str, Any] = dict(
-            capacity=capacity,
-            horizons=[int(x) for x in hs],
-            width=width,
-            stride=stride,
-            learning_rate=learning_rate,
-            half_life=half_life,
-            risk_decay=risk_decay,
-            gate=gate,
-            ridge=ridge,
-            max_capacity=max_cap,
+        """Create an empty model, copying settings into Python scalars.
+
+        Use positive integer capacity and stride, width >= 25 and an optional
+        integer max_capacity >= capacity. The oldest lag (width-1)*stride
+        must fit a signed 64-bit sample index. Horizons are a nonempty,
+        strictly increasing integer sequence from 1 to 1439 samples.
+        Learning rate, half-life, risk decay and ridge must be finite and
+        positive, with a finite reciprocal for ridge. Only gate takes a
+        boolean. Matching NumPy scalars are accepted. Invalid settings
+        raise ValueError before allocating learner state.
+        """
+        backend = checkpoint.backend_name(value=backend)
+        config = checkpoint.configuration(
+            cfg=dict(
+                capacity=capacity,
+                horizons=horizons,
+                width=width,
+                stride=stride,
+                learning_rate=learning_rate,
+                half_life=half_life,
+                risk_decay=risk_decay,
+                gate=gate,
+                ridge=ridge,
+                max_capacity=max_capacity,
+            )
         )
-        self._horizons = hs
-        self._binary = np.zeros(capacity, dtype=bool)
-        self._roles: UInt8Array = np.full(capacity, ROLE_STATE, dtype=np.uint8)
-        self._state = allocate_state(capacity, hs, width, ridge)
-        self._fourier = fourier_basis(width)
+        if backend == "numpy":
+            self._backend = backend
+        else:
+            from echo import _fast
+
+            self._backend = _fast.resolve(backend=backend)
+        self._config: checkpoint.Config = config
+        self._horizons = np.array(config["horizons"], dtype=np.int64)
+        self._binary = np.zeros(shape=config["capacity"], dtype=bool)
+        self._roles: UInt8Array = np.full(
+            shape=config["capacity"], fill_value=ROLE_STATE, dtype=np.uint8
+        )
+        self._state = allocate_state(
+            capacity=config["capacity"],
+            horizons=self._horizons,
+            width=config["width"],
+            ridge=config["ridge"],
+        )
+        self._fourier = fourier_basis(width=config["width"])
         self._registry: dict[str, int] = {}
         self._generations: dict[str, int] = {}
         self._next_generation = 0
@@ -1449,15 +1620,16 @@ class EnsembleForecaster:
     # ---- introspection ----------------------------------------------------
 
     @property
-    def config(self) -> dict[str, Any]:
-        """The forecaster configuration (constructor arguments)."""
-        return dict(self._config)
+    def config(self) -> checkpoint.Config:
+        """Return a caller-owned snapshot of the current configuration."""
+        snapshot = self._config.copy()
+        snapshot["horizons"] = self._config["horizons"].copy()
+        return snapshot
 
     @property
     def max_capacity(self) -> int | None:
         """Optional slot-capacity ceiling for auto-grow (``None`` = unbounded)."""
-        raw = self._config.get("max_capacity")
-        return None if raw is None else int(raw)
+        return self._config["max_capacity"]
 
     @property
     def registry(self) -> Mapping[str, int]:
@@ -1466,18 +1638,18 @@ class EnsembleForecaster:
 
     @property
     def horizons(self) -> IntArray:
-        """Forecast horizons in minutes."""
-        return self._horizons
+        """A copy of the forecast horizons in sample intervals."""
+        return self._horizons.copy()
 
     @property
     def binary(self) -> BoolArray:
-        """Per-slot kind flags (True = binary channel)."""
-        return self._binary
+        """A copy of per-slot kind flags (True = binary channel)."""
+        return self._binary.copy()
 
     @property
     def roles(self) -> UInt8Array:
-        """Per-slot causal role ids (see :data:`ROLES`)."""
-        return self._roles
+        """A copy of per-slot causal role ids (see :data:`ROLES`)."""
+        return self._roles.copy()
 
     @property
     def channel_roles(self) -> Mapping[str, str]:
@@ -1496,12 +1668,12 @@ class EnsembleForecaster:
 
     @property
     def timestamp(self) -> int | None:
-        """Minute of the last processed observation (None before the first)."""
+        """Sample index of the last observation (None before the first)."""
         return self._timestamp
 
     @property
     def count(self) -> int:
-        """Number of minutes processed."""
+        """Number of sample intervals processed."""
         return self._count
 
     @property
@@ -1548,21 +1720,22 @@ class EnsembleForecaster:
         """Grow slot capacity in place without modifying existing channels."""
         old_d = len(self._binary)
         new_state = resize_state(
-            self._state,
-            new_capacity,
-            self._horizons,
-            int(self._config["width"]),
-            float(self._config["ridge"]),
+            state=self._state,
+            new_capacity=new_capacity,
+            horizons=self._horizons,
+            width=self._config["width"],
+            ridge=self._config["ridge"],
         )
         new_binary = np.zeros(new_capacity, dtype=bool)
         new_binary[:old_d] = self._binary
-        new_roles: UInt8Array = np.full(new_capacity, ROLE_STATE, dtype=np.uint8)
+        new_roles: UInt8Array = np.full(shape=new_capacity, fill_value=ROLE_STATE, dtype=np.uint8)
         new_roles[:old_d] = self._roles
         self._state = new_state
         self._binary = new_binary
         self._roles = new_roles
         self._config["capacity"] = new_capacity
 
+    @telemetry.measured(operation="ensemble.register")
     def register(self, name: str, kind: str = "real", role: str | None = None) -> None:
         """Bind ``name`` to a slot; ``kind`` is ``real`` or ``binary`` and
         ``role`` is one of :data:`ROLES` (defaults to ``"control"`` for
@@ -1575,11 +1748,8 @@ class EnsembleForecaster:
         occupied, unless ``max_capacity`` is set and reached, in which case
         ``ValueError("capacity exhausted ...")`` is raised and nothing changes.
         """
-        if not name or kind not in ("real", "binary"):
-            raise ValueError("invalid name/type")
+        name, kind, role = checked_registration(name=name, kind=kind, role=role)
         resolved_role = ("control" if kind == "binary" else "state") if role is None else role
-        if resolved_role not in ROLES:
-            raise ValueError("invalid role")
         role_id = ROLES.index(resolved_role)
         if name in self._registry:
             slot = self._registry[name]
@@ -1592,7 +1762,7 @@ class EnsembleForecaster:
         free = [i for i in range(len(self._binary)) if i not in taken]
         if not free:
             old_d = len(self._binary)
-            self._grow(_next_capacity(old_d, self.max_capacity))
+            self._grow(new_capacity=_next_capacity(old_d=old_d, max_capacity=self.max_capacity))
             j = old_d
         else:
             j = free[0]
@@ -1602,77 +1772,141 @@ class EnsembleForecaster:
         self._generations[name] = self._next_generation
         self._next_generation += 1
 
-    def observe(self, timestamp: int, observations: dict[str, float | None]) -> None:
-        """Process one integer-minute report; the next call must be consecutive.
+    def _register_batch(
+        self,
+        channels: Sequence[tuple[str, str, str]],
+        *,
+        register: _BatchRegister | None = None,
+    ) -> None:
+        """Bind a prepared batch atomically for the coupled layer."""
+        names = [name for name, _, _ in channels]
+        if len(set(names)) != len(names) or any(name in self._registry for name in names):
+            raise ValueError("a batch channel already exists")
+        previous_binary = self._binary
+        previous_binary_values = previous_binary.copy()
+        previous_roles = self._roles
+        previous_role_values = previous_roles.copy()
+        previous_state = self._state
+        previous_capacity = self._config["capacity"]
+        previous_generation = self._next_generation
+        bind = self.register if register is None else register
+        try:
+            for name, kind, role in channels:
+                bind(name=name, kind=kind, role=role)
+        except BaseException:
+            for name in names:
+                self._registry.pop(name, None)
+                self._generations.pop(name, None)
+            previous_binary[:] = previous_binary_values
+            previous_roles[:] = previous_role_values
+            self._binary = previous_binary
+            self._roles = previous_roles
+            self._state = previous_state
+            self._config["capacity"] = previous_capacity
+            self._next_generation = previous_generation
+            raise
 
-        ``observations`` is ``{name: value or None}``. Unknown names raise
-        ``KeyError``; non-finite values and non-0/1 binary reports raise
-        ``ValueError``. Unreported channels simply stay nan for this minute.
+    @telemetry.measured(operation="ensemble.observe", success=None)
+    def observe(self, timestamp: int, observations: Mapping[str, float | None]) -> None:
+        """Process one report at the next consecutive integer sample index.
+
+        ``observations`` must be a mapping from channel names to values or
+        ``None`` or the call raises ``TypeError``. Unknown names raise
+        ``KeyError``. Invalid timestamps, non-real or nonfinite values and binary values
+        outside {0, 1} raise ``ValueError`` before advancing the model. Omission
+        and ``None`` both denote a missing report. See README.md for the
+        Python API contract.
         """
-        if (
-            isinstance(timestamp, bool)
-            or int(timestamp) != timestamp
-            or (self._timestamp is not None and timestamp != self._timestamp + 1)
-        ):
-            raise ValueError("integer minute events required")
+        require_mapping(value=observations, field="observations")
+        timestamp = validate_timestamp(timestamp=timestamp, previous=self._timestamp)
         row = np.full(len(self._binary), np.nan)
         for k, v in observations.items():
             if k not in self._registry:
                 raise KeyError(k)
             if v is None:
                 continue
-            v = float(v)
+            v = checked_real(value=v, field="report")
             j = self._registry[k]
-            if not np.isfinite(v) or (self._binary[j] and v not in (0.0, 1.0)):
-                raise ValueError("invalid report")
+            if not np.isfinite(v):
+                raise ValueError("invalid report: expected a finite value")
+            if self._binary[j] and v not in (0.0, 1.0):
+                raise ValueError("invalid report: expected binary 0 or 1")
             row[j] = v
-        c = self._config
-        refresh_periods(
-            self._count,
-            self._state,
-            self._binary,
-            c["width"],
-            c["ridge"],
-            share_consensus=False,
-            roles=self._roles,
-        )
-        step_impl = _acceleration.ensemble_step if self._backend == "numba" else step
-        step_impl(
-            row,
-            self._count,
-            self._binary,
-            self._horizons,
-            c["width"],
-            c["stride"],
-            c["learning_rate"],
-            c["half_life"],
-            c["risk_decay"],
-            c["gate"],
-            self._fourier,
-            self._state,
-            np.zeros((len(self._horizons), len(self._binary))),
-            roles=self._roles,
-        )
-        self._timestamp = int(timestamp)
+        # A tiny positive learning step may round to zero during a valid update.
+        with np.errstate(under="ignore"):
+            c = self._config
+            refresh_periods(
+                t=self._count,
+                s=self._state,
+                binary=self._binary,
+                width=c["width"],
+                ridge=c["ridge"],
+                share_consensus=False,
+                roles=self._roles,
+            )
+            if self._backend == "numba":
+                from echo import _fast
+
+                step_impl = _fast.ensemble_step
+            else:
+                step_impl = step
+            step_impl(
+                raw=row,
+                t=self._count,
+                binary=self._binary,
+                hs=self._horizons,
+                width=c["width"],
+                stride=c["stride"],
+                lr=c["learning_rate"],
+                half_life=c["half_life"],
+                risk_decay=c["risk_decay"],
+                gate=c["gate"],
+                fourier=self._fourier,
+                s=self._state,
+                adj=np.zeros((len(self._horizons), len(self._binary))),
+                roles=self._roles,
+            )
+        self._timestamp = timestamp
         self._count += 1
+        if telemetry.enabled():
+            ages = self._state.ages[(self._count - 1) % len(self._state.ages)]
+            telemetry.observed(
+                operation="ensemble.observe",
+                present=int(np.count_nonzero(np.isfinite(row))),
+                admitted=int(np.count_nonzero(ages == 0)),
+            )
 
     # ---- queries ----------------------------------------------------------
 
+    def _current_curve(self, arm: int, j: int) -> F32Array | FloatArray:
+        """Decode a channel's current knots, leaving the ordinary float32 view intact."""
+        s = self._state
+        codes = s.issued_scale[(self._count - 1) % len(s.issued_scale), :, j]
+        curve = s.current[arm, :, j]
+        if not np.any(codes):
+            return curve
+        return np.array(
+            [
+                unscale_forecast(value=float(v), code=int(c), arm=arm)
+                for v, c in zip(curve, codes, strict=True)
+            ]
+        )
+
+    @telemetry.measured(operation="ensemble.predict")
     def predict(self, delta_t: float, arm: str = "candidate") -> dict[str, float | None]:
-        """Per-channel blended forecast ``delta_t`` minutes ahead.
+        """Return a fresh dictionary of forecasts ``delta_t`` sample intervals ahead.
 
         For ``0 <= delta_t <= max(horizons)``, piecewise-linearly interpolates
         over the issued horizons; for ``delta_t > max(horizons)``, smoothly
         continues via damped anomaly + diurnal phase continuation.
 
-        ``arm`` names one of :data:`ARMS`; ``candidate`` is the risk-weighted
-        blend. Channels with no accepted value yet map to ``None``.
+        ``arm`` names one of :data:`ARMS`. The default ``candidate`` is the
+        risk-weighted blend. Channels with no accepted value map to ``None``.
+        Unknown arms and non-real, negative or nonfinite offsets raise ``ValueError``.
+        See the Python API contract in README.md for shared model rules.
         """
-        h = float(delta_t)
-        if not np.isfinite(h) or h < 0:
-            raise ValueError("unsupported horizon")
-        if arm not in ARMS:
-            raise ValueError(f"unsupported arm {arm!r}")
+        h = checked_horizon(value=delta_t)
+        arm = checked_choice(value=arm, choices=ARMS, message="unsupported arm")
         a = ARMS.index(arm)
         s = self._state
         h_max = float(self._horizons[-1])
@@ -1682,7 +1916,12 @@ class EnsembleForecaster:
                 k: (
                     None
                     if not np.isfinite(value := s.last[j])
-                    else knot_interp(h, knots, float(value), s.current[a, :, j])
+                    else knot_interp(
+                        delta_t=h,
+                        knots=knots,
+                        origin=float(value),
+                        values=self._current_curve(arm=a, j=j),
+                    )
                 )
                 for k, j in self._registry.items()
             }
@@ -1696,44 +1935,49 @@ class EnsembleForecaster:
             if a == 0:  # filtered_persistence stays anchored
                 out[k] = raw_last
                 continue
-            p_max = float(s.current[a, -1, j])
+            p_max = float(self._current_curve(arm=a, j=j)[-1])
             if not np.isfinite(p_max):
                 p_max = raw_last
             mu_j = (
-                0.5 * (float(s.low[j]) + float(s.high[j]))
+                midpoint(low=float(s.low[j]), high=float(s.high[j]))
                 if (np.isfinite(s.low[j]) and np.isfinite(s.high[j]))
                 else raw_last
             )
             out[k] = extrapolate_prediction(
-                s.history,
-                s.stamps,
-                t_now,
-                j,
-                h,
-                h_max,
-                p_max,
-                int(s.period[j]),
-                mu_j,
-                bool(self._binary[j]),
+                history=s.history,
+                stamps=s.stamps,
+                t_now=t_now,
+                j=j,
+                h=h,
+                h_max=h_max,
+                p_max=p_max,
+                period=int(s.period[j]),
+                mu_j=mu_j,
+                is_binary=bool(self._binary[j]),
             )
         return out
 
+    @telemetry.measured(operation="ensemble.time_to_threshold")
     def time_to_threshold(
         self,
         name: str,
         value: float,
         direction: str = "above",
         arm: str = "candidate",
-    ) -> dict[str, Any]:
-        """Minutes until ``name`` first reaches ``value`` on the chosen arm's
-        mean curve - inside the covered horizons; ``never_observed`` before
-        the first report; ``no_mean_curve_crossing`` (with ``censor_minutes``)
-        when the curve never reaches the value. An unregistered ``name``
-        raises ``KeyError`` (like ``observe``)."""
-        if direction not in ("above", "below") or not np.isfinite(value):
-            raise ValueError("invalid query")
-        if arm not in ARMS:
-            raise ValueError(f"unsupported arm {arm!r}")
+    ) -> ThresholdResult:
+        """Return the first crossing on the chosen arm's issued mean curve.
+
+        ``minutes`` and ``censor_minutes`` count sample intervals. Status is
+        ``never_observed`` before admission or ``no_mean_curve_crossing`` if
+        the threshold is missed. An unregistered name raises ``KeyError``.
+        Invalid directions, thresholds and arms raise ``ValueError``.
+        See the Python API contract in README.md for shared model rules.
+        """
+        value = checked_threshold(value=value, field="threshold")
+        direction = checked_choice(
+            value=direction, choices=("above", "below"), message="invalid query"
+        )
+        arm = checked_choice(value=arm, choices=ARMS, message="unsupported arm")
         if name not in self._registry:
             raise KeyError(f"unknown channel {name!r}")
         j = self._registry[name]
@@ -1742,15 +1986,17 @@ class EnsembleForecaster:
         sign = 1 if direction == "above" else -1
         if not np.isfinite(prev):
             return {"minutes": None, "status": "never_observed"}
-        if sign * (prev - value) >= 0:
+        if sign * prev >= sign * value:
             return {"minutes": 0.0, "status": "already_reached"}
         old_t = 0.0
-        curve = s.current[ARMS.index(arm), :, j]
+        curve = self._current_curve(arm=ARMS.index(arm), j=j)
         for h, p in zip(self._horizons, curve, strict=True):
             p_float = float(p)
-            if sign * (p_float - value) >= 0:
+            if sign * p_float >= sign * value:
                 return {
-                    "minutes": float(old_t + (value - prev) / (p_float - prev) * (h - old_t)),
+                    "minutes": crossing_time(
+                        level=value, start=prev, end=p_float, t0=old_t, t1=float(h)
+                    ),
                     "status": "issued_mean_curve_crossing",
                 }
             prev = p_float
@@ -1761,23 +2007,26 @@ class EnsembleForecaster:
             "censor_minutes": int(max(self._horizons)),
         }
 
+    @telemetry.measured(operation="ensemble.retire")
     def retire(self, name: str) -> None:
         """Unregister ``name`` and clear exactly its generation's state; other
-        channels keep every learned weight."""
+        channels keep every learned weight. An allocation failure leaves the
+        model unchanged."""
         if name not in self._registry:
             raise KeyError(name)
-        j = self._registry.pop(name)
+        j = self._registry[name]
+        fresh = allocate_state(
+            capacity=len(self._binary),
+            horizons=self._config["horizons"],
+            width=self._config["width"],
+            ridge=self._config["ridge"],
+        )
+        fresh_arrays = state_arrays(state=fresh)
+        current_arrays = state_arrays(state=self._state)
+        self._registry.pop(name)
         self._generations.pop(name)
         self._binary[j] = False
         self._roles[j] = ROLE_STATE
-        fresh = allocate_state(
-            len(self._binary),
-            self._config["horizons"],
-            self._config["width"],
-            self._config["ridge"],
-        )
-        fresh_arrays = state_arrays(fresh)
-        current_arrays = state_arrays(self._state)
         for field_name, axis in _CHANNEL_AXIS.items():
             source = fresh_arrays[field_name]
             current = current_arrays[field_name]
@@ -1789,7 +2038,7 @@ class EnsembleForecaster:
 
     def adopt_checkpoint(
         self,
-        config: dict[str, Any],
+        config: checkpoint.Config,
         binary: BoolArray,
         state: EnsembleState,
         registry: dict[str, int],
@@ -1802,7 +2051,7 @@ class EnsembleForecaster:
         """Adopt a complete checkpoint (package-internal reload surface used
         by both ``load`` and the coupled layer's composed checkpoint)."""
         hs = np.asarray(config["horizons"], dtype=np.int64)
-        if state.last.shape[0] != len(binary):
+        if state.last.shape[0] != len(binary) or len(binary) != config["capacity"]:
             raise ValueError("state must cover the configured capacity")
         if state.issued.shape[0] != int(max(hs)) + 1:
             raise ValueError("issued ring must follow the configured horizons")
@@ -1813,31 +2062,34 @@ class EnsembleForecaster:
         resolved_roles = (
             default_roles_for_binary(binary)
             if roles is None
-            else _validate_roles_array(roles, len(binary))
+            else _validate_roles_array(raw_roles=roles, capacity=len(binary))
         )
-        self._config = dict(config)
-        self._config["max_capacity"] = _validate_max_capacity(
-            len(binary), cast("int | None", config.get("max_capacity"))
-        )
+        self._config = config.copy()
+        self._config["horizons"] = config["horizons"].copy()
         self._horizons = hs
         self._binary = binary.copy()
         self._roles = resolved_roles
         self._state = state
-        self._fourier = fourier_basis(int(config["width"]))
+        self._fourier = fourier_basis(width=config["width"])
         self._registry = dict(registry)
         self._generations = dict(generations)
         self._next_generation = next_generation
         self._timestamp = timestamp
         self._count = count
 
+    @telemetry.measured(operation="ensemble.save")
     def save(self, path: str | Path) -> None:
-        """Write an ``echo.ensemble`` format-version-2 checkpoint (compressed
-        npz: metadata JSON + state arrays)."""
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        meta: dict[str, Any] = dict(
+        """Write an ``echo.ensemble`` v3 checkpoint with per-arm forecast scales.
+
+        Channel names retain their exact Python string contents, including
+        explicit surrogate code points distinct from a supplementary character.
+        The completed compressed NumPy archive replaces the destination atomically.
+        Invalid or oversized state raises ValueError before replacement.
+        See README.md, Checkpoints, for file ownership and I/O failure semantics.
+        """
+        meta: dict[str, object] = dict(
             format="echo.ensemble",
-            format_version=2,
+            format_version=checkpoint.ENSEMBLE_VERSION,
             config=self.config,
             registry=dict(self._registry),
             generations=dict(self._generations),
@@ -1845,79 +2097,372 @@ class EnsembleForecaster:
             timestamp=self._timestamp,
             count=self._count,
         )
-        payload: dict[str, Any] = {
-            "metadata": np.array(json.dumps(meta)),
+        payload: dict[str, npt.NDArray[np.generic]] = {
+            "metadata": np.array(json.dumps(meta, ensure_ascii=False)),
             "binary": self._binary,
             "roles": self._roles,
         }
         payload.update({checkpoint_key(k): v for k, v in state_arrays(self._state).items()})
-        with p.open("wb") as f:
-            np.savez_compressed(f, **payload)
+        checkpoint.write(path=path, payload=payload, restore=self._restore)
 
     @classmethod
-    def load(cls, path: str | Path, backend: str = "auto") -> EnsembleForecaster:
-        """Load a checkpoint written by :meth:`save` (v2), or a legacy
-        ``echo.ensemble`` v1 / ``causal_online_suite`` v1 checkpoint."""
-        with np.load(path, allow_pickle=False) as z:
-            meta = cast(dict[str, Any], json.loads(str(z["metadata"])))
-            fmt = meta.get("format")
-            ver = meta.get("format_version")
-            is_v2 = fmt == "echo.ensemble" and ver == 2
-            is_v1 = fmt in ("echo.ensemble", "causal_online_suite") and ver == 1
-            if not (is_v2 or is_v1):
-                raise ValueError("explicit migration required")
-            config = dict(cast(dict[str, Any], meta["config"]))
-            fresh = cls(**config, backend=backend)
-            references = state_arrays(fresh._state)
-            rebuilt = rebuild_ensemble_state(z, "", references, legacy_v1=is_v1)
-            binary_arr = np.asarray(z["binary"]).copy().astype(bool)
-            roles_arr = (
-                _validate_roles_array(z["roles"], len(binary_arr))
-                if "roles" in z.files
-                else default_roles_for_binary(binary_arr)
+    @telemetry.measured(operation="ensemble.load")
+    def load(cls, path: str | Path | BinaryIO, backend: str = "auto") -> EnsembleForecaster:
+        """Restore a local ensemble v1–v3 or causal_online_suite v1 checkpoint.
+
+        Archives are limited to 256 members, 256 MiB each, 512 MiB expanded
+        and 1 MiB each for metadata and the ZIP directory. Invalid or oversized
+        state raises ValueError.
+        See README.md, Checkpoints, for file ownership and I/O failure semantics.
+        """
+        return cls._restore(path=path, backend=backend)
+
+    @classmethod
+    def _restore(cls, *, path: str | Path | BinaryIO, backend: str) -> EnsembleForecaster:
+        backend = checkpoint.backend_name(value=backend)
+        with checkpoint.read(path=path, coupled=False, role_count=len(ROLES)) as (z, meta):
+            fresh = cls(**meta.config, backend=backend)
+            rebuilt = rebuild_ensemble_state(
+                z=z,
+                prefix="",
+                references=state_arrays(state=fresh._state),
+                legacy_v1=meta.version == 1,
+                current=meta.version == checkpoint.ENSEMBLE_VERSION,
+                metadata=meta,
             )
             fresh.adopt_checkpoint(
-                config=config,
-                binary=binary_arr,
+                config=meta.config,
+                binary=meta.binary,
                 state=rebuilt,
-                registry=dict(cast(dict[str, int], meta["registry"])),
-                generations=dict(cast(dict[str, int], meta["generations"])),
-                next_generation=int(meta["next_generation"]),
-                timestamp=meta["timestamp"],
-                count=int(meta["count"]),
-                roles=roles_arr,
+                registry=meta.registry,
+                generations=meta.generations,
+                next_generation=meta.next_generation,
+                timestamp=meta.timestamp,
+                count=meta.count,
+                roles=meta.roles,
             )
             return fresh
 
 
+def _validate_issued_scales(*, state: EnsembleState, count: int, binary: BoolArray) -> None:
+    """Check units against the physical ring and the duplicate current forecast.
+
+    Historical entries carry eleven arms. Only the newest row has a twelfth
+    scale for the blend, whose sole stored value is in ``current``.
+    """
+    codes = state.issued_scale
+    newest = (count - 1) % len(codes)
+    error = "invalid checkpoint array issued_scale"
+    if (
+        np.any(codes < 0)
+        or np.any(codes[newest] > CURRENT_SCALE_MASK)
+        or np.any(codes[:newest] > ISSUED_SCALE_MASK)
+        or np.any(codes[newest + 1 :] > ISSUED_SCALE_MASK)
+        or np.any(codes[count:])
+        or np.any(np.isinf(state.issued))
+        or np.any(np.isinf(state.current))
+        or np.any(np.isfinite(state.current) != np.isfinite(state.last))
+        or np.any(np.isnan(state.issued) != np.isnan(state.issued[..., :1]))
+        or not np.array_equal(
+            np.moveaxis(state.current[:-1], source=0, destination=-1),
+            state.issued[newest],
+            equal_nan=True,
+        )
+    ):
+        raise ValueError(error)
+
+    # Period refresh clears older rows for a channel across every horizon.
+    # Only a contiguous suffix ending at the newest issue can remain.
+    active = np.isfinite(state.issued[..., 0])
+    suffix = np.roll(active[:, 0, :], shift=-((newest + 1) % len(codes)), axis=0)
+    if np.any(active != active[:, :1]) or np.any(suffix[:-1] & ~suffix[1:]):
+        raise ValueError(error)
+    if np.any(binary):
+        for values in (state.current[:, :, binary], state.issued[:, :, binary, :]):
+            if np.any((values < 0.0) | (values > 1.0)):
+                raise ValueError(error)
+
+    # Replay the writer once per exceptional origin, independently of the
+    # recorded persistence unit. All horizons share the same physical anchor.
+    # A whole row with no scales can come from a raw float32 checkpoint, even
+    # after a subsequent save in the current format.
+    origins = count - 1 - ((newest - np.arange(len(codes))) % len(codes))
+    anchors = state.history[origins % len(state.history)]
+    expected_units = np.zeros_like(anchors, dtype=np.int64)
+    magnitude = np.abs(anchors)
+    exceptional = (magnitude > F32_MAX) | ((magnitude > 0) & (magnitude < F32_TINY))
+    for row, j in np.argwhere(exceptional & np.any(codes != 0, axis=1)):
+        expected_units[row, j] = scale_forecasts(values=anchors[row, j : j + 1])
+    with np.errstate(over="ignore", under="ignore"):
+        expected = anchors.astype(np.float32)
+    matches = (state.issued[..., 0] == expected[:, None, :]) & (
+        (codes & SCALE_MASK) == expected_units[:, None, :]
+    )
+    if np.any(active & ~matches):
+        raise ValueError(error)
+
+    # Before the first risk update the blend is the same persistence forecast.
+    fallback = (state.risk_count == 0) & active[newest]
+    blend_units = codes[newest] >> (ISSUED_ARMS * SCALE_BITS)
+    if np.any(
+        fallback
+        & ((state.current[-1] != expected[newest]) | (blend_units != expected_units[newest]))
+    ):
+        raise ValueError(error)
+    if not np.any(codes):
+        return
+    for arm in range(ISSUED_ARMS + 1):
+        blend = arm == ISSUED_ARMS
+        if not valid_forecast_scales(
+            values=state.current[arm] if blend else state.issued[..., arm],
+            codes=codes[newest] if blend else codes,
+            arm=arm,
+            binary=binary,
+        ):
+            raise ValueError(error)
+
+
+def _validate_packets(*, state: EnsembleState, j: int, recent: FloatArray, accepted: int) -> None:
+    """Compare overlapping raw and admitted suffixes, including a pre-ring hold."""
+    total = int(state.packets[j])
+    width = state.packet_buffer.shape[1]
+    indices = np.arange(max(0, total - width), total, dtype=np.int64)
+    raw = state.packet_buffer[j, indices % width]
+    first = state.first[j]
+    if total <= width and (
+        raw[0] != first or not np.any(raw == state.low[j]) or not np.any(raw == state.high[j])
+    ):
+        raise ValueError("inconsistent checkpoint first packet or channel bounds")
+    if state.rejections[j]:
+        # The gate can drop packets but cannot reorder reports. At most one
+        # accepted report can be missing for each packet that left the ring.
+        overlap = min(len(recent), max(0, accepted - (total - len(raw))))
+        cursor = len(raw)
+        for value in recent[::-1][:overlap]:
+            while cursor and raw[cursor - 1] != value:
+                cursor -= 1
+            if not cursor:
+                raise ValueError("inconsistent checkpoint packet_buffer")
+            cursor -= 1
+    else:
+        overlap = min(len(recent), len(raw))
+        if not np.array_equal(raw[-overlap:], recent[-overlap:]):
+            raise ValueError("inconsistent checkpoint packet_buffer")
+        if len(raw) > len(recent):
+            recent = raw
+
+    # The independently stored first admission may be the only point that
+    # has aged out of both windows. Every further missing extreme needs a
+    # separate earlier admission.
+    unknown = accepted - len(recent)
+    if not unknown and recent[0] != first:
+        raise ValueError("inconsistent checkpoint first observation")
+    low = min(first, np.min(recent))
+    high = max(first, np.max(recent))
+    unexplained = int(state.low[j] < low) + int(state.high[j] > high)
+    if state.low[j] > low or state.high[j] < high or unexplained > max(0, unknown - 1):
+        raise ValueError("inconsistent checkpoint channel bounds")
+
+
+def _validate_history(*, state: EnsembleState, metadata: checkpoint.Metadata) -> None:
+    """Check source readings, holds and the clock independently of forecast precision."""
+    count = metadata.count
+    span = len(state.stamps)
+    start = count - min(count, span)
+    ticks = np.arange(start, count, dtype=np.int64)
+    slots = ticks % span
+    if not np.array_equal(state.stamps[slots], ticks) or np.any(state.stamps[count:] != -1):
+        raise ValueError("invalid checkpoint count or history stamps")
+    if (
+        not np.all(np.isnan(state.history[count:]))
+        or not np.all(np.isnan(state.ages[count:]))
+        or np.any(np.isinf(state.history))
+        or np.any(np.isinf(state.ages))
+    ):
+        raise ValueError("invalid checkpoint history or ages")
+    checkpoint.validate_counts(count=count, packets=state.packets, rejections=state.rejections)
+    if np.any(state.rejections > state.packets) or (
+        not metadata.config["gate"] and np.any(state.rejections)
+    ):
+        raise ValueError("invalid checkpoint rejections")
+    filled: BoolArray = (
+        np.arange(state.packet_buffer.shape[1], dtype=np.int64) < state.packets[:, None]
+    )
+    if not np.all(np.isfinite(state.packet_buffer[filled])) or not np.all(
+        np.isnan(state.packet_buffer[~filled])
+    ):
+        raise ValueError("invalid checkpoint packet_buffer")
+    binary = metadata.binary
+    packets = state.packet_buffer[filled & binary[:, None]]
+    if (
+        np.any((packets != 0.0) & (packets != 1.0))
+        or np.any(state.rejections[binary])
+        or np.any((state.first[binary] != 0.0) & (state.first[binary] != 1.0))
+    ):
+        raise ValueError("invalid checkpoint binary readings")
+
+    accepted = state.packets - state.rejections
+    bypass = binary.copy()
+    if metadata.roles is not None:
+        bypass |= (metadata.roles == ROLE_CONTROL) | (metadata.roles == ROLE_SINK)
+    if np.any((state.rejections > 0) & (bypass | (accepted < MIN_GATE_PACKETS - 1))):
+        raise ValueError("invalid checkpoint rejections before gate activation")
+    cold = accepted == 0
+    if (
+        np.any(state.packets[cold])
+        or not np.all(np.isnan(state.last[cold]))
+        or not np.all(np.isposinf(state.low[cold]))
+        or not np.all(np.isneginf(state.high[cold]))
+        or np.any(state.last_time[cold] != 0)
+        or not np.all(np.isnan(state.history[:, cold]))
+        or not np.all(np.isnan(state.ages[:, cold]))
+    ):
+        raise ValueError("inconsistent checkpoint for an unobserved channel")
+    registered = set(metadata.registry.values())
+    for j in np.flatnonzero(~cold):
+        values = state.history[slots, j]
+        ages = state.ages[slots, j]
+        low, high = state.low[j], state.high[j]
+        if (
+            j not in registered
+            or not np.isfinite(low)
+            or not np.isfinite(high)
+            or not low <= state.first[j] <= high
+            or not low <= state.last[j] <= high
+            or state.last[j] != values[-1]
+        ):
+            raise ValueError("inconsistent checkpoint last value or channel bounds")
+        if state.scale[j] != observation_scale(value=state.first[j]):
+            raise ValueError("invalid checkpoint scale for first observation")
+
+        # A hold can predate even the oldest retained row. Every later age
+        # follows from that initial age and the zero-age admissions alone.
+        reported = ages == 0
+        prior = int(accepted[j]) - int(np.count_nonzero(reported))
+        no_observation = -1
+        latest = np.where(reported, ticks, no_observation)
+        if ages[0] > 0:
+            if not 1 <= prior <= start or ages[0] > start:
+                raise ValueError("invalid checkpoint age before history")
+            latest[0] = start - int(ages[0])
+            if prior > latest[0] + 1:
+                raise ValueError("invalid checkpoint admission count before hold")
+        elif not 0 <= prior <= start or (prior and not reported[0]):
+            raise ValueError("inconsistent checkpoint admission count")
+        np.maximum.accumulate(latest, out=latest)
+        present = latest >= 0
+        expected = np.where(present, ticks - latest, np.nan)
+        if state.last_time[j] != latest[-1] or not np.array_equal(ages, expected, equal_nan=True):
+            raise ValueError("inconsistent checkpoint last_time or ages")
+        held = ages[1:] > 0
+        observed = values[present]
+        if (
+            not np.array_equal(present, np.isfinite(values))
+            or not np.all((observed >= low) & (observed <= high))
+            or not np.array_equal(values[1:][held], values[:-1][held])
+            or (metadata.binary[j] and np.any((observed != 0.0) & (observed != 1.0)))
+            or (metadata.binary[j] and (low not in (0.0, 1.0) or high not in (0.0, 1.0)))
+        ):
+            raise ValueError("inconsistent checkpoint history")
+        reported[0] = present[0]
+        _validate_packets(state=state, j=int(j), recent=values[reported], accepted=int(accepted[j]))
+
+
+def _validate_learners(*, state: EnsembleState, metadata: checkpoint.Metadata) -> None:
+    """A cold learner also needs finite weights and valid divisors for its first update."""
+    count = metadata.count
+    prior = 1.0 / metadata.config["ridge"]
+    if prior > PRECISION_CAP:
+        # An untrained checkpoint may encode the exact reciprocal-ridge prior.
+        # Only a complete, untouched diagonal prior can use the bounded seed.
+        for matrices in (
+            state.nlinear_precision,
+            state.elf_precision,
+            state.analog_precision,
+            state.cumulative_precision,
+        ):
+            diagonal = np.diagonal(matrices, axis1=-2, axis2=-1)
+            initial = (
+                (state.risk_count == 0)
+                & np.all(diagonal == prior, axis=-1)
+                & (np.count_nonzero(matrices, axis=(-2, -1)) == matrices.shape[-1])
+            )
+            matrices[initial] = np.eye(N=matrices.shape[-1]) * PRECISION_CAP
+    checkpoint.validate_finite(period_score=state.period_score, risk=state.risk)
+    checkpoint.validate_finite(
+        limit=WEIGHT_LIMIT,
+        n_weights=state.nlinear_weights,
+        d_weights=state.dlinear_weights,
+        e_weights=state.elf_weights,
+        a_weights=state.analog_weights,
+        c_weights=state.cumulative_weights,
+    )
+    checkpoint.validate_finite(
+        limit=PRECISION_CAP,
+        n_inverse=state.nlinear_precision,
+        e_inverse=state.elf_precision,
+        a_inverse=state.analog_precision,
+        c_inverse=state.cumulative_precision,
+    )
+    checkpoint.validate_clock(
+        metadata=metadata,
+        name="risk_time",
+        clock=state.risk_time,
+        updates=state.labels,
+        ages=state.ages,
+        last_time=state.last_time,
+    )
+    if np.any((state.period < _MIN_PERIOD) | (state.period > _MAX_PERIOD)) or np.any(
+        state.period_score < 0
+    ):
+        raise ValueError("invalid checkpoint period")
+    checkpoint.validate_counts(count=count, labels=state.labels, risk_count=state.risk_count)
+    if (
+        np.any(state.labels > np.maximum(0, state.packets - state.rejections - 1))
+        or np.any(state.risk_count > state.labels)
+        or np.any((state.labels == 0) & (state.risk_time != 0))
+        or np.any(state.risk < 0)
+    ):
+        raise ValueError("inconsistent checkpoint learner counters or risk")
+
+
 def rebuild_ensemble_state(
-    z: Any,
+    z: NpzFile,
     prefix: str,
     references: Mapping[str, npt.NDArray[Any]],
-    legacy_v1: bool = False,
+    legacy_v1: bool,
+    current: bool,
+    metadata: checkpoint.Metadata,
 ) -> EnsembleState:
-    """Rebuild an :class:`EnsembleState` from checkpoint arrays (v2 strict, or
-    legacy v1 / ``causal_online_suite`` migration)."""
+    """Rebuild a checked ensemble, supplying absent fields only on legacy schemas."""
     rebuilt: dict[str, npt.NDArray[Any]] = {}
     for name in STATE_FIELDS:
         ref = references[name]
         key = f"{prefix}{checkpoint_key(name)}"
-        if name in _OPTIONAL_ENSEMBLE_FIELDS and key not in z.files:
+        if not current and name in _OPTIONAL_ENSEMBLE_FIELDS and key not in z.files:
             rebuilt[name] = ref.copy()
             continue
         if legacy_v1 and name in ("nlinear_weights", "nlinear_precision"):
             # Legacy v1 carried a 49-feat NLMS arm; start the 9-feat AR-RLS fresh.
             rebuilt[name] = ref.copy()
             continue
-        a: npt.NDArray[Any] = np.asarray(z[key]).copy()
-        if legacy_v1 and name in ("analog_weights", "cumulative_weights") and a.shape[-1] == 15:
+        if key not in z.files:
+            raise ValueError(f"missing checkpoint array {name}")
+        a: npt.NDArray[Any] = np.asarray(z[key])
+        if ref.dtype != a.dtype or a.ndim != ref.ndim:
+            raise ValueError(f"invalid checkpoint array {name}")
+        if (
+            legacy_v1
+            and name in ("analog_weights", "cumulative_weights")
+            and a.shape == (*ref.shape[:-1], 15)
+        ):
             out = ref.copy()
             out[..., :15] = a
             a = out
         elif (
             legacy_v1
             and name in ("analog_precision", "cumulative_precision")
-            and a.shape[-2:] == (15, 15)
+            and a.shape == (*ref.shape[:-2], 15, 15)
         ):
             out = ref.copy()
             out[..., :15, :15] = a
@@ -1925,4 +2470,11 @@ def rebuild_ensemble_state(
         if ref.dtype != a.dtype or ref.shape != a.shape:
             raise ValueError(f"invalid checkpoint array {name}")
         rebuilt[name] = a
-    return EnsembleState(**rebuilt)  # pyright: ignore[reportArgumentType, reportCallIssue]
+    state = EnsembleState(**rebuilt)  # pyright: ignore[reportArgumentType, reportCallIssue]
+    _validate_history(state=state, metadata=metadata)
+    _validate_learners(state=state, metadata=metadata)
+    _validate_issued_scales(state=state, count=metadata.count, binary=metadata.binary)
+    checkpoint.validate_cold_slots(
+        cold=state.packets == 0, fields=rebuilt, references=references, axes=_CHANNEL_AXIS
+    )
+    return state

@@ -12,17 +12,26 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.13"
+          uv-version: "0.9.18"
+          python-version: "3.13.0"
       - name: Sync (library + dev tools, no numba)
         run: uv sync --group dev --frozen
+      - name: Verify NumPy fallback without Numba
+        run: |
+          uv run --no-sync python - <<'PY'
+          from importlib.util import find_spec
+          from echo import CoupledForecaster
+          assert find_spec("numba") is None
+          assert CoupledForecaster(capacity=1).backend == "numpy"
+          PY
       - name: Ruff check
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
       - name: Ruff format
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check .
       - name: Type check (basedpyright strict)
-        run: uv run basedpyright src tests
+        run: uv run --no-sync basedpyright src tests
       - name: Tests (numpy backend)
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
 
   numba:
     runs-on: ubuntu-latest
@@ -30,8 +39,71 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.13"
+          uv-version: "0.9.18"
+          python-version: "3.13.0"
       - name: Sync (with the numba fast path)
         run: uv sync --group dev --extra numba --frozen
+      - name: Verify Numba fast path
+        run: |
+          uv run --no-sync python - <<'PY'
+          from echo import CoupledForecaster
+          assert CoupledForecaster(capacity=1).backend == "numba"
+          PY
       - name: Tests (all backends + parity)
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          uv-version: "0.9.18"
+          python-version: "3.13.0"
+      - name: Build wheel and source distribution
+        run: |
+          uv build --out-dir "$RUNNER_TEMP/echo-dist"
+          shopt -s nullglob
+          wheels=("$RUNNER_TEMP"/echo-dist/*.whl)
+          sdists=("$RUNNER_TEMP"/echo-dist/*.tar.gz)
+          test "${#wheels[@]}" -eq 1
+          test "${#sdists[@]}" -eq 1
+      - name: Install and smoke-test wheel outside checkout
+        run: |
+          uv export --frozen --no-dev --no-emit-project --format requirements.txt --output-file "$RUNNER_TEMP/echo-runtime.txt"
+          uv venv --python 3.13.0 "$RUNNER_TEMP/echo-wheel-venv"
+          uv pip install --python "$RUNNER_TEMP/echo-wheel-venv/bin/python" --require-hashes -r "$RUNNER_TEMP/echo-runtime.txt"
+          uv pip install --python "$RUNNER_TEMP/echo-wheel-venv/bin/python" --no-deps "$RUNNER_TEMP"/echo-dist/*.whl
+          uv pip check --python "$RUNNER_TEMP/echo-wheel-venv/bin/python"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/echo-wheel-venv/bin/python" -I - <<'PY'
+          import math
+          from pathlib import Path
+          import sys
+          from tempfile import TemporaryDirectory
+
+          import echo
+          from echo import CoupledForecaster
+
+          assert Path(echo.__file__).is_relative_to(Path(sys.prefix))
+          model = CoupledForecaster(capacity=2, horizons=(1, 3), width=25)
+          assert model.backend == "numpy"
+          model.register(name="x", kind="real")
+          model.register(name="u", kind="binary", role="control")
+          for tick in range(90):
+              model.observe(
+                  timestamp=tick,
+                  observations={"x": 70.0 + 0.05 * tick, "u": int((tick // 10) % 2)},
+              )
+          forecast = model.predict(delta_t=3)
+          assert set(forecast) == {"x", "u"}
+          assert all(value is not None and math.isfinite(value) for value in forecast.values())
+
+          with TemporaryDirectory(dir=Path.cwd()) as temp_dir:
+              checkpoint = Path(temp_dir) / "echo-smoke.npz"
+              model.save(path=checkpoint)
+              assert checkpoint.is_file()
+              restored = CoupledForecaster.load(path=checkpoint)
+              assert restored.backend == "numpy"
+              assert restored.predict(delta_t=3) == forecast
+          PY

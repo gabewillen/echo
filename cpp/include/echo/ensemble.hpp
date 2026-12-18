@@ -105,35 +105,21 @@ template <std::size_t Capacity, HistoryStore<Capacity> StoreT>
 }
 
 template <std::size_t Capacity, HistoryStore<Capacity> StoreT>
-[[nodiscard]] inline double target_base_at(
+[[nodiscard]] inline double target_base_at_rem(
     const StoreT& hist,
     std::int64_t t_now,
     std::size_t j,
-    double h,
-    std::uint16_t period,
+    std::int64_t rem,
+    std::int64_t period,
     double mu_j
 ) noexcept {
-    const std::int64_t p = static_cast<std::int64_t>(period);
-    const double h_lo_d = std::floor(h);
-    const double h_hi_d = std::ceil(h);
-    auto phase_rem = [p](double hd) noexcept -> std::int64_t {
-        if (hd < 9e15) {
-            return static_cast<std::int64_t>(hd) % p;
-        }
-        return static_cast<std::int64_t>(std::fmod(hd, static_cast<double>(p)));
-    };
-    const auto lo_pm = seasonal_phase_median<Capacity>(hist, t_now, j, phase_rem(h_lo_d), p);
-    const double w_lo = numeric::min_d(1.0, (lo_pm.support * 7.0) / 3.0);
-    const double base_lo =
-        (w_lo > 0.0 && numeric::is_finite(lo_pm.median)) ? (w_lo * lo_pm.median + (1.0 - w_lo) * mu_j) : mu_j;
-    if (h_lo_d == h_hi_d) {
-        return base_lo;
+    const auto pm = seasonal_phase_median<Capacity>(hist, t_now, j, rem, period);
+    if (!numeric::is_finite(pm.median)) {
+        return mu_j;
     }
-    const auto hi_pm = seasonal_phase_median<Capacity>(hist, t_now, j, phase_rem(h_hi_d), p);
-    const double w_hi = numeric::min_d(1.0, (hi_pm.support * 7.0) / 3.0);
-    const double base_hi =
-        (w_hi > 0.0 && numeric::is_finite(hi_pm.median)) ? (w_hi * hi_pm.median + (1.0 - w_hi) * mu_j) : mu_j;
-    return base_lo + (h - h_lo_d) * (base_hi - base_lo);
+    constexpr double kFullWeightCycles = 3.0;
+    const double cycles = numeric::min_d(kFullWeightCycles, pm.support * 7.0);
+    return numeric::segment_value(cycles, 0.0, kFullWeightCycles, mu_j, pm.median);
 }
 
 template <std::size_t Capacity, HistoryStore<Capacity> StoreT>
@@ -148,10 +134,64 @@ template <std::size_t Capacity, HistoryStore<Capacity> StoreT>
     double mu_j,
     bool is_binary
 ) noexcept {
-    const double tb_h = target_base_at<Capacity>(hist, t_now, j, h, period, mu_j);
-    const double tb_max = target_base_at<Capacity>(hist, t_now, j, h_max, period, mu_j);
+    const std::int64_t p = static_cast<std::int64_t>(period);
+    auto phase_rem_i = [p](std::int64_t tick) noexcept -> std::int64_t {
+        const std::int64_t r = tick % p;
+        return (r < 0) ? (r + p) : r;
+    };
+    const std::int64_t h_max_i = static_cast<std::int64_t>(h_max);
+    const double tb_max = target_base_at_rem<Capacity>(hist, t_now, j, phase_rem_i(h_max_i), p, mu_j);
+
+    double anchor = tb_max;
+    double other = tb_max;
+    double distance = 0.0;
+    if (h < 9e15) {
+        const std::int64_t nearest = numeric::round_half_to_even(h);
+        const double nearest_d = static_cast<double>(nearest);
+        anchor = (nearest_d == h_max)
+                     ? tb_max
+                     : target_base_at_rem<Capacity>(hist, t_now, j, phase_rem_i(nearest), p, mu_j);
+        distance = std::fabs(h - nearest_d);
+        if (distance > 0.0) {
+            const std::int64_t other_tick = nearest + ((h > nearest_d) ? 1 : -1);
+            other = target_base_at_rem<Capacity>(hist, t_now, j, phase_rem_i(other_tick), p, mu_j);
+        } else {
+            other = anchor;
+        }
+    } else {
+        const double f_rem = std::fmod(h, static_cast<double>(p));
+        const std::int64_t rem = (f_rem >= 0.0) ? static_cast<std::int64_t>(f_rem) : 0;
+        anchor = target_base_at_rem<Capacity>(hist, t_now, j, rem, p, mu_j);
+        other = anchor;
+        distance = 0.0;
+    }
+
     const double tau_p = numeric::max_d(static_cast<double>(period), h_max);
-    double pred = tb_h + std::exp(-(h - h_max) / tau_p) * (p_max - tb_max);
+    const double elapsed = (h - h_max) / tau_p;
+    constexpr double kLn2 = 0.693147180559945309417232121458176568;
+    double pred = 0.0;
+    if (elapsed <= kLn2) {
+        const double change = numeric::scaled_delta(tb_max, p_max, -std::expm1(-elapsed));
+        const double phase = numeric::scaled_delta(other, anchor, distance);
+        const std::array<double, 5> terms = {anchor, -tb_max, phase, p_max, change};
+        pred = numeric::fsum_fixed(terms);
+        if (!numeric::is_finite(pred)) {
+            const std::array<double, 5> scaled = {
+                anchor * 0.125, -tb_max * 0.125, phase * 0.125, p_max * 0.125, change * 0.125
+            };
+            pred = 8.0 * numeric::fsum_fixed(scaled);
+        }
+        pred = numeric::clamp_d(pred, -numeric::kF64Max, numeric::kF64Max);
+    } else {
+        const double tb_h = numeric::segment_value(distance, 0.0, 1.0, anchor, other);
+        const double decay = std::exp(-elapsed);
+        const double anomaly = p_max - tb_max;
+        if (numeric::is_finite(anomaly)) {
+            pred = numeric::clamp_d(tb_h + decay * anomaly, -numeric::kF64Max, numeric::kF64Max);
+        } else {
+            pred = numeric::seasonal_change(tb_h, decay * p_max, decay * tb_max);
+        }
+    }
     if (is_binary) {
         pred = numeric::clamp_d(pred, 0.0, 1.0);
     }
@@ -367,8 +407,8 @@ template <std::size_t Capacity, HistoryStore<Capacity> StoreT>
     return {
         day,
         med,
-        anchor + day - base,
-        anchor + med - mbase,
+        numeric::seasonal_change(anchor, day, base),
+        numeric::seasonal_change(anchor, med, mbase),
         base,
         mbase,
         static_cast<double>(n) / 7.0,
@@ -432,7 +472,7 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT>
     double total = 0.0;
     for (std::size_t q = 0; q < W; ++q) total += win[q];
     const double mean = total / static_cast<double>(W);
-    ctx.mean_val = first_j + scale_j * mean;
+    ctx.mean_val = numeric::physical_value(first_j, scale_j, mean);
 
     // DLinear moving-average decomposition (kernel size 25, endpoint padding)
     std::array<double, W + 1u> prefix{};
@@ -686,7 +726,7 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT, FftBackend FftT = Builtin
     }
 
     std::uint64_t changed_mask = 0ull;
-    const double inv_r = 1.0 / Cfg.ridge;
+    const double inv_r = numeric::min_d(numeric::kPrecisionCap, 1.0 / Cfg.ridge);
     const double inv_w = 1.0 / static_cast<double>(W);
     for (std::size_t j = 0; j < D; ++j) {
         const ChannelRole rj = s.role(j);
@@ -762,6 +802,14 @@ inline void step(
     constexpr std::size_t fast_idx = fast_horizon_index(Cfg.horizons);
     constexpr double ln2 = 0.693147180559945309417232121458176568;
 
+    if (t > 0) {
+        for (std::size_t h = 0; h < H; ++h) {
+            for (std::size_t j = 0; j < D; ++j) {
+                rings.issued_scale_at(h, t - 1, j) &= numeric::kIssuedScaleMask;
+            }
+        }
+    }
+
     std::array<bool, D> accepted{};
     for (std::size_t j = 0; j < D; ++j) {
         const double v = raw[j];
@@ -786,7 +834,7 @@ inline void step(
         accepted[j] = true;
         if (!numeric::is_finite(s.last[j])) {
             s.first[j] = v;
-            s.scale[j] = numeric::max_d(0.05 * std::fabs(v), 0.1);
+            s.scale[j] = numeric::observation_scale(v);
         }
     }
 
@@ -854,10 +902,12 @@ inline void step(
             double alpha = 1.0 - std::exp(-dt_risk / decay);
             if (lw_j < 1.0) alpha *= lw_j;
             const float* issued_row = rings.issued_ptr(h, origin, j);
+            const std::int64_t code = rings.issued_scale_at(h, origin, j);
             for (std::size_t k = 0; k < IA; ++k) {
                 double p = static_cast<double>(issued_row[k]);
+                if (code != 0) p = numeric::unscale_forecast(p, code, k);
                 if (!numeric::is_finite(p)) p = inv.anchor;
-                const double loss = std::fabs(actual - p);
+                const double loss = numeric::min_d(numeric::kF64Max, std::fabs(actual - p));
                 if (s.risk_count[h][j] == 0) {
                     s.risk[h][j][k] = loss;
                 } else {
@@ -871,12 +921,13 @@ inline void step(
             const double hl = numeric::max_d(scale_decay(pj, Cfg.half_life, 480.0), 16.0 * h_val);
             const double forget_ar_j = std::exp(-ln2 / ar_hl);
             const double forget_half_j = std::exp(-ln2 / hl);
+            const double residual = numeric::normalized_delta(actual, inv.anchor, s.scale[j]);
 
             numeric::rls_step<Cfg.ar_features>(
                 s.nlinear_weights[h][j].data(),
                 s.nlinear_precision[h][j],
                 inv.ax.data(),
-                (actual - inv.anchor) / s.scale[j],
+                residual,
                 forget_ar_j,
                 true,
                 20.0,
@@ -885,24 +936,24 @@ inline void step(
             numeric::nlms<Cfg.d_features()>(
                 s.dlinear_weights[h][j].data(),
                 inv.dx.data(),
-                (actual - s.first[j]) / s.scale[j],
+                numeric::normalized_delta(actual, s.first[j], s.scale[j]),
                 (lw_j >= 1.0) ? Cfg.learning_rate : (Cfg.learning_rate * lw_j)
             );
             numeric::rls_step<Cfg.elf_features>(
                 s.elf_weights[h][j].data(),
                 s.elf_precision[h][j],
                 inv.ex.data(),
-                (actual - inv.mean_val) / s.scale[j],
+                numeric::normalized_delta(actual, inv.mean_val, s.scale[j]),
                 1.0,
-                false,
-                20.0,
+                true,
+                numeric::kLearningLimit,
                 lw_j
             );
             numeric::rls_step<Cfg.s_features>(
                 s.analog_weights[h][j].data(),
                 s.analog_precision[h][j],
                 sx.data(),
-                (actual - inv.anchor) / s.scale[j],
+                residual,
                 forget_half_j,
                 true,
                 20.0,
@@ -912,7 +963,7 @@ inline void step(
                 s.cumulative_weights[h][j].data(),
                 s.cumulative_precision[h][j],
                 sx.data(),
-                (actual - inv.anchor) / s.scale[j],
+                residual,
                 1.0,
                 true,
                 20.0,
@@ -990,73 +1041,89 @@ inline void step(
                 hist, inv, t, j, s.scale[j], horizon, dwt.weights, pj, sx
             );
 
-            std::array<double, IA> pred{};
+            std::array<double, IA + 1u> pred{};
             pred[0] = anchor;
             pred[1] = sr.day;
             pred[2] = sr.median;
-            pred[3] = anchor + s.scale[j] * numeric::dot_fixed<Cfg.ar_features>(
-                                                s.nlinear_weights[h][j].data(), inv.ax.data());
-            pred[4] = s.first[j] + s.scale[j] * numeric::dot_fixed<Cfg.d_features()>(
-                                                    s.dlinear_weights[h][j].data(), inv.dx.data());
-            pred[5] = inv.mean_val + s.scale[j] * numeric::dot_fixed<Cfg.elf_features>(
-                                                      s.elf_weights[h][j].data(), inv.ex.data());
-            pred[6] = anchor + s.scale[j] * numeric::dot_fixed<Cfg.s_features>(
-                                                s.analog_weights[h][j].data(), sx.data());
-            pred[7] = anchor + s.scale[j] * numeric::dot_fixed<Cfg.s_features>(
-                                                s.cumulative_weights[h][j].data(), sx.data());
+            pred[3] = numeric::physical_value(
+                anchor,
+                s.scale[j],
+                numeric::dot_fixed<Cfg.ar_features>(s.nlinear_weights[h][j].data(), inv.ax.data())
+            );
+            pred[4] = numeric::physical_value(
+                s.first[j],
+                s.scale[j],
+                numeric::dot_fixed<Cfg.d_features()>(s.dlinear_weights[h][j].data(), inv.dx.data())
+            );
+            pred[5] = numeric::physical_value(
+                inv.mean_val,
+                s.scale[j],
+                numeric::dot_fixed<Cfg.elf_features>(s.elf_weights[h][j].data(), inv.ex.data())
+            );
+            pred[6] = numeric::physical_value(
+                anchor,
+                s.scale[j],
+                numeric::dot_fixed<Cfg.s_features>(s.analog_weights[h][j].data(), sx.data())
+            );
+            pred[7] = numeric::physical_value(
+                anchor,
+                s.scale[j],
+                numeric::dot_fixed<Cfg.s_features>(s.cumulative_weights[h][j].data(), sx.data())
+            );
             pred[8] = sr.day_change;
             pred[9] = sr.median_change;
-            pred[10] = anchor + s.scale[j] * sx[12];
+            pred[10] = numeric::physical_value(anchor, s.scale[j], sx[12]);
 
-            float* issued_dst = rings.issued_ptr(h, t, j);
             for (std::size_t k = 0; k < IA; ++k) {
                 if (is_bin) {
                     pred[k] = numeric::clamp_d(pred[k], 0.0, 1.0);
                 } else if (k >= 3u) {
                     pred[k] = numeric::clamp_d(pred[k], anchor - 2.0 * span_lim, anchor + 2.0 * span_lim);
                 }
-                const float pf = static_cast<float>(pred[k]);
-                s.current[k][h][j] = pf;
-                issued_dst[k] = pf;
             }
 
             double estimate = anchor;
             if (s.risk_count[h][j] > 0) {
                 std::array<double, IA> profile = s.risk[h][j];
+                double factor = 1.0;
                 if (Cfg.lam > 0.0 && h > fast_idx && s.risk_count[fast_idx][j] > 0) {
-                    double min_hot = s.risk[h][j][0];
-                    double min_fast = s.risk[fast_idx][j][0];
-                    for (std::size_t k = 1; k < IA; ++k) {
-                        if (s.risk[h][j][k] < min_hot) min_hot = s.risk[h][j][k];
-                        if (s.risk[fast_idx][j][k] < min_fast) min_fast = s.risk[fast_idx][j][k];
-                    }
-                    const double b_hot = numeric::max_d(min_hot, 1e-12);
-                    const double b_fast = numeric::max_d(min_fast, 1e-12);
-                    for (std::size_t k = 0; k < IA; ++k) {
-                        profile[k] = b_hot * (
-                            (1.0 - Cfg.lam) * s.risk[h][j][k] / b_hot +
-                            Cfg.lam * s.risk[fast_idx][j][k] / b_fast
-                        );
-                    }
+                    factor = numeric::mixed_risk(profile, s.risk[fast_idx][j], Cfg.lam);
                 }
                 double best = profile[0];
                 for (std::size_t k = 1; k < IA; ++k) {
                     if (profile[k] < best) best = profile[k];
                 }
                 const double temperature = numeric::max_d(
-                    numeric::max_d(0.10 * best, 0.001 * s.scale[j]),
-                    1e-10
+                    numeric::max_d(0.10 * best, factor * 0.001 * s.scale[j]),
+                    factor * 1e-10
                 );
+                const double max_gap = 50.0 * temperature;
+                const bool rescale = numeric::max_d(std::fabs(anchor), span_lim) > numeric::kF64Max / 64.0;
                 double num = 0.0;
                 double den = 0.0;
                 for (std::size_t k = 0; k < IA; ++k) {
-                    const double w = std::exp(numeric::max_d(-50.0, -(profile[k] - best) / temperature));
+                    const double excess = profile[k] - best;
+                    const double log_w = (excess > max_gap) ? -50.0 : (-excess / temperature);
+                    double w = std::exp(log_w);
+                    if (rescale) w *= 0.0625;
                     num += w * pred[k];
                     den += w;
                 }
                 estimate = num / den;
+                if (rescale) {
+                    estimate = numeric::clamp_d(estimate, -numeric::kF64Max, numeric::kF64Max);
+                }
             }
-            s.current[11][h][j] = static_cast<float>(estimate);
+            pred[IA] = estimate;
+            const std::int64_t code = numeric::scale_forecasts(pred.data(), IA + 1u);
+            rings.issued_scale_at(h, t, j) = code;
+            float* issued_dst = rings.issued_ptr(h, t, j);
+            for (std::size_t k = 0; k < IA; ++k) {
+                const float pf = static_cast<float>(pred[k]);
+                s.current[k][h][j] = pf;
+                issued_dst[k] = pf;
+            }
+            s.current[IA][h][j] = static_cast<float>(pred[IA]);
         }
     }
 }
@@ -1184,6 +1251,13 @@ public:
         const std::size_t a = static_cast<std::size_t>(arm);
         if (a >= TA) return Status::InvalidArgument; // matches Python ValueError("unsupported arm")
         const double h_max = static_cast<double>(Cfg.max_horizon());
+        const std::int64_t t_now = hot_->count - 1;
+        auto decoded_current = [&](std::size_t h, std::size_t j) noexcept -> double {
+            const double raw_v = static_cast<double>(hot_->current[a][h][j]);
+            if (t_now < 0) return raw_v;
+            const std::int64_t code = rings_->issued_scale_at(h, t_now, j);
+            return (code != 0) ? numeric::unscale_forecast(raw_v, code, a) : raw_v;
+        };
         if (delta_t <= h_max) {
             for (std::size_t j = 0; j < D; ++j) {
                 if (!hot_->is_registered(j) || !numeric::is_finite(hot_->last[j])) {
@@ -1199,10 +1273,13 @@ public:
                 double result = prev_v;
                 for (std::size_t h = 0; h < H; ++h) {
                     const double ht = static_cast<double>(Cfg.horizons[h]);
-                    const double hv = static_cast<double>(hot_->current[a][h][j]);
-                    if (delta_t <= ht) {
-                        const double frac = (delta_t - prev_t) / (ht - prev_t);
-                        result = prev_v + frac * (hv - prev_v);
+                    const double hv = decoded_current(h, j);
+                    if (delta_t == ht) {
+                        result = hv;
+                        break;
+                    }
+                    if (delta_t < ht) {
+                        result = numeric::segment_value(delta_t, prev_t, ht, prev_v, hv);
                         break;
                     }
                     prev_t = ht;
@@ -1214,7 +1291,6 @@ public:
             return Status::Ok;
         }
 
-        const std::int64_t t_now = hot_->count - 1;
         for (std::size_t j = 0; j < D; ++j) {
             if (!hot_->is_registered(j) || !numeric::is_finite(hot_->last[j])) {
                 out[j] = numeric::kNan;
@@ -1225,13 +1301,13 @@ public:
                 out[j] = raw_last;
                 continue;
             }
-            double p_max = static_cast<double>(hot_->current[a][H - 1u][j]);
+            double p_max = decoded_current(H - 1u, j);
             if (!numeric::is_finite(p_max)) {
                 p_max = raw_last;
             }
             const double mu_j =
                 (numeric::is_finite(hot_->low[j]) && numeric::is_finite(hot_->high[j]))
-                    ? (0.5 * (hot_->low[j] + hot_->high[j]))
+                    ? numeric::midpoint(hot_->low[j], hot_->high[j])
                     : raw_last;
             out[j] = extrapolate_prediction<D>(
                 history_, t_now, j, delta_t, h_max, p_max, hot_->period[j], mu_j, hot_->is_binary(j)
@@ -1258,19 +1334,24 @@ public:
             return res;
         }
         const double sign = (direction == Direction::Above) ? 1.0 : -1.0;
-        if (sign * (prev - value) >= 0.0) {
+        if (sign * prev >= sign * value) {
             res.status = ThresholdStatus::AlreadyReached;
             res.minutes = 0.0;
             return res;
         }
         double old_t = 0.0;
         const std::size_t a = static_cast<std::size_t>(arm);
+        const std::int64_t t_now = hot_->count - 1;
         for (std::size_t h = 0; h < H; ++h) {
             const double ht = static_cast<double>(Cfg.horizons[h]);
-            const double p = static_cast<double>(hot_->current[a][h][slot]);
-            if (sign * (p - value) >= 0.0) {
+            double p = static_cast<double>(hot_->current[a][h][slot]);
+            if (t_now >= 0) {
+                const std::int64_t code = rings_->issued_scale_at(h, t_now, slot);
+                if (code != 0) p = numeric::unscale_forecast(p, code, a);
+            }
+            if (sign * p >= sign * value) {
                 res.status = ThresholdStatus::Crossing;
-                res.minutes = old_t + (value - prev) / (p - prev) * (ht - old_t);
+                res.minutes = numeric::segment_value(value, prev, p, old_t, ht);
                 return res;
             }
             prev = p;

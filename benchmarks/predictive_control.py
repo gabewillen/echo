@@ -10,11 +10,12 @@ Evaluates two core control-loop capabilities head-to-head:
    Reports tracking MAE, actuator switch count, overshoot, hard-bound
    violations, and median/p90 ``plan()`` latency (ms/tick).
 
-2. Sustained unmodeled disturbance protection (ablation WITH vs WITHOUT latent
-   disturbance learning gating):
+2. Sustained unmodeled disturbance protection (normal learning vs resetting
+   the disturbance detector before each update):
    Injects a sustained unmodeled drift event into a trained coupled system,
    then measures RLS rate-weight drift (``||W_post - W_pre||_2``), active
    disturbance forecast MAE, and post-disturbance open-loop rollout MAE.
+   Both rollouts exclude estimated drift so the scores compare learned dynamics.
 
 Usage:
     uv run python -m benchmarks.predictive_control
@@ -27,23 +28,68 @@ import argparse
 import json
 import math
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import numpy as np
+import numpy.typing as npt
 
-import echo._fast as acceleration
 from echo import ActuatorHistory, ControlSpec, CoupledForecaster, StateObjective
+
+_ZONE_COUNT = 5
+_PLANT_CHANNELS = 2 * _ZONE_COUNT + 2  # State and actuator per zone, plus auxiliary and exogenous.
+_PLAN_HORIZON = 25
+_HARD_BOUND_TOLERANCE = 1e-9
+_DISTURBANCE_MODELS = 2  # Matched learners with and without gating.
+_DISTURBANCE_PROBE_STEP = 20
+_DISTURBANCE_HORIZON = 15
+_RECOVERY_STEPS = 20
+_WEIGHT_NORM_FLOOR = 1e-9
+
+
+class _Tracking(TypedDict):
+    tracking_mae: float
+    mean_overshoot: float
+    max_overshoot: float
+    switches: int
+    hard_bound_violations: int
+    hard_bound_violation_sum: float
+
+
+class _PlanTracking(_Tracking):
+    latency_median_ms: float
+    latency_p90_ms: float
+
+
+class _ClosedLoop(TypedDict):
+    backend: str
+    channels: int
+    eval_steps: int
+    echo_plan: _PlanTracking
+    reactive_bang_bang: _Tracking
+
+
+class _DisturbanceProtection(TypedDict):
+    backend: str
+    weight_drift_l2_with_gating: float
+    weight_drift_l2_without_gating: float
+    weight_drift_rel_with_gating: float
+    weight_drift_rel_without_gating: float
+    during_disturbance_mae_with_gating: float
+    during_disturbance_mae_without_gating: float
+    post_disturbance_rollout_mae_with_gating: float
+    post_disturbance_rollout_mae_without_gating: float
 
 
 def _step_coupled_plant(
-    z: np.ndarray,
-    u: np.ndarray,
-    u_lag_buf: np.ndarray,
+    z: npt.NDArray[np.float64],
+    u: npt.NDArray[np.float64],
+    u_lag_buf: npt.NDArray[np.float64],
     exo: float,
     rng: np.random.Generator,
-    extra_drift: np.ndarray | None = None,
-) -> tuple[np.ndarray, float]:
+    extra_drift: npt.NDArray[np.float64] | None = None,
+) -> tuple[npt.NDArray[np.float64], float]:
     """Domain-agnostic coupled 5-zone dynamical plant with actuator lag and shared bus."""
     n_z = len(z)
     u_aux = 1.0 if float(np.sum(u)) > 0.5 else 0.0
@@ -57,45 +103,50 @@ def _step_coupled_plant(
         coupling = 0.018 * (left - z[i]) + 0.018 * (right - z[i])
         env = 0.016 * (exo - z[i])
         dist = float(extra_drift[i]) if extra_drift is not None else 0.0
-        nz[i] = z[i] + drive + coupling + env + dist + float(rng.normal(0.0, 0.008))
+        nz[i] = z[i] + drive + coupling + env + dist + float(rng.normal(loc=0.0, scale=0.008))
     return nz, u_aux
 
 
 def _train_12ch_plant(
     train_steps: int,
-    backend: str,
     seed: int = 2026,
-) -> tuple[CoupledForecaster, np.ndarray, np.ndarray, np.ndarray, int]:
+) -> tuple[
+    CoupledForecaster,
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    int,
+]:
     """Train a 12-channel (5 states, 5 controls, 1 derived aux control, 1 exogenous) model."""
-    m = CoupledForecaster(capacity=12, backend=backend)
-    for i in range(5):
-        m.register(f"z{i}", "real", role="state")
-    for i in range(5):
-        m.register(f"u{i}", "binary", role="control")
-    m.register("u_aux", "binary", role="control")
-    m.register("exo", "real", role="exogenous")
+    m = CoupledForecaster(capacity=_PLANT_CHANNELS)
+    for i in range(_ZONE_COUNT):
+        m.register(name=f"z{i}", kind="real", role="state")
+    for i in range(_ZONE_COUNT):
+        m.register(name=f"u{i}", kind="binary", role="control")
+    m.register(name="u_aux", kind="binary", role="control")
+    m.register(name="exo", kind="real", role="exogenous")
 
     rng = np.random.default_rng(seed)
-    z = np.full(5, 20.0, dtype=np.float64)
-    u = np.zeros(5, dtype=np.float64)
-    u_lag_buf = np.zeros((6, 5), dtype=np.float64)
+    z = np.full(shape=_ZONE_COUNT, fill_value=20.0, dtype=np.float64)
+    u = np.zeros(shape=_ZONE_COUNT, dtype=np.float64)
+    u_lag_buf = np.zeros((6, _ZONE_COUNT), dtype=np.float64)
 
     for t in range(train_steps):
         exo = 12.0 + 5.0 * math.sin(2.0 * math.pi * t / 240.0)
         if t >= train_steps - 6:
             u[:] = 0.0
         else:
-            for i in range(5):
+            for i in range(_ZONE_COUNT):
                 period_i = 18 + 5 * i
                 u[i] = 1.0 if ((t + 4 * i) % period_i) < (period_i // 2) else 0.0
-        z, u_aux = _step_coupled_plant(z, u, u_lag_buf, exo, rng)
+        z, u_aux = _step_coupled_plant(z=z, u=u, u_lag_buf=u_lag_buf, exo=exo, rng=rng)
         u_lag_buf = np.roll(u_lag_buf, shift=1, axis=0)
         u_lag_buf[0] = u
-        obs: dict[str, float | None] = {"exo": round(exo, 4), "u_aux": u_aux}
-        for i in range(5):
-            obs[f"z{i}"] = round(float(z[i]), 4)
+        obs: dict[str, float | None] = {"exo": round(exo, ndigits=4), "u_aux": u_aux}
+        for i in range(_ZONE_COUNT):
+            obs[f"z{i}"] = round(float(z[i]), ndigits=4)
             obs[f"u{i}"] = float(u[i])
-        m.observe(t, obs)
+        m.observe(timestamp=t, observations=obs)
 
     return m, z, u, u_lag_buf, train_steps
 
@@ -103,13 +154,12 @@ def _train_12ch_plant(
 def run_closed_loop_control_eval(
     train_steps: int = 420,
     eval_steps: int = 120,
-) -> dict[str, Any]:
+) -> _ClosedLoop:
     """Experiment 1: Closed-loop multi-zone predictive control (ECHO plan() vs bang-bang)."""
-    backend = "numba" if acceleration.available() else "numpy"
-    m_mpc, z_init, u_init, lag_init, t0 = _train_12ch_plant(train_steps, backend=backend, seed=2026)
+    m_mpc, z_init, u_init, lag_init, t0 = _train_12ch_plant(train_steps=train_steps, seed=2026)
 
     # Scheduled target ramps per zone and shared upper hard bound
-    def _targets_at(step: int) -> np.ndarray:
+    def _targets_at(step: int) -> npt.NDArray[np.float64]:
         base = np.array([21.5, 22.0, 21.0, 22.5, 21.5], dtype=np.float64)
         if 30 <= step < 80:
             base += np.array([1.2, 0.8, 1.5, 0.6, 1.0], dtype=np.float64)
@@ -129,38 +179,38 @@ def run_closed_loop_control_eval(
             min_active_dwell=min_dwell,
             min_inactive_cooldown=min_cool,
         )
-        for i in range(5)
+        for i in range(_ZONE_COUNT)
     }
 
-    def _derived(u_map: dict[str, float] | Any) -> dict[str, float]:
-        active_any = any(float(u_map[f"u{i}"]) > 0.5 for i in range(5))
+    def _derived(u_map: Mapping[str, float]) -> dict[str, float]:
+        active_any = any(float(u_map[f"u{i}"]) > 0.5 for i in range(_ZONE_COUNT))
         return {"u_aux": 1.0 if active_any else 0.0}
 
     # --- 1A: ECHO plan() closed loop ---
-    rng_mpc = np.random.default_rng(7001)
+    rng_mpc = np.random.default_rng(seed=7001)
     z_m = z_init.copy()
     u_m = u_init.copy()
     lag_m = lag_init.copy()
-    dwell_m = np.full(5, 10, dtype=np.int64)
+    dwell_m = np.full(shape=_ZONE_COUNT, fill_value=10, dtype=np.int64)
 
     # Warm up JIT once before timing
-    warm_targets = _targets_at(0)
+    warm_targets = _targets_at(step=0)
     _ = m_mpc.plan(
         states={
             f"z{i}": StateObjective(
                 target=float(warm_targets[i]),
                 hard_max=float(warm_targets[i] + hard_max_offset),
             )
-            for i in range(5)
+            for i in range(_ZONE_COUNT)
         },
         controls=controls_spec,
         actuator_state=ActuatorHistory(
-            current={f"u{i}": float(u_m[i]) for i in range(5)},
-            dwell_steps={f"u{i}": int(dwell_m[i]) for i in range(5)},
+            current={f"u{i}": float(u_m[i]) for i in range(_ZONE_COUNT)},
+            dwell_steps={f"u{i}": int(dwell_m[i]) for i in range(_ZONE_COUNT)},
         ),
         derived_controls=_derived,
         max_active=max_active,
-        horizon=25,
+        horizon=_PLAN_HORIZON,
     )
 
     mpc_abs_err: list[float] = []
@@ -172,22 +222,24 @@ def run_closed_loop_control_eval(
 
     for k in range(eval_steps):
         t = t0 + k
-        exo_now = 12.0 + 5.0 * math.sin(2.0 * math.pi * t / 240.0)
+        # The last observation was t - 1. The first planned action advances
+        # the plant to t and is scored against the target at k.
         exo_future = [
-            12.0 + 5.0 * math.sin(2.0 * math.pi * (t + s) / 240.0) for s in range(1, 26)
+            12.0 + 5.0 * math.sin(2.0 * math.pi * (t + s) / 240.0) for s in range(_PLAN_HORIZON)
         ]
-        tgt_now = _targets_at(k)
+        exo_now = exo_future[0]
+        tgt_now = _targets_at(step=k)
         # Provide lookahead target trajectory over horizon
         state_objs = {
             f"z{i}": StateObjective(
-                target=[float(_targets_at(k + s)[i]) for s in range(1, 26)],
+                target=[float(_targets_at(step=k + s)[i]) for s in range(_PLAN_HORIZON)],
                 hard_max=float(tgt_now[i] + hard_max_offset),
             )
-            for i in range(5)
+            for i in range(_ZONE_COUNT)
         }
         hist = ActuatorHistory(
-            current={f"u{i}": float(u_m[i]) for i in range(5)},
-            dwell_steps={f"u{i}": int(dwell_m[i]) for i in range(5)},
+            current={f"u{i}": float(u_m[i]) for i in range(_ZONE_COUNT)},
+            dwell_steps={f"u{i}": int(dwell_m[i]) for i in range(_ZONE_COUNT)},
         )
 
         t_start = time.perf_counter()
@@ -198,12 +250,12 @@ def run_closed_loop_control_eval(
             exogenous={"exo": exo_future},
             derived_controls=_derived,
             max_active=max_active,
-            horizon=25,
+            horizon=_PLAN_HORIZON,
         )
         latencies_ms.append((time.perf_counter() - t_start) * 1000.0)
 
-        u_next = np.array([plan.action[f"u{i}"] for i in range(5)], dtype=np.float64)
-        for i in range(5):
+        u_next = np.array([plan.action[f"u{i}"] for i in range(_ZONE_COUNT)], dtype=np.float64)
+        for i in range(_ZONE_COUNT):
             if u_next[i] != u_m[i]:
                 mpc_switches += 1
                 dwell_m[i] = 1
@@ -211,30 +263,30 @@ def run_closed_loop_control_eval(
                 dwell_m[i] += 1
         u_m = u_next
 
-        z_m, u_aux = _step_coupled_plant(z_m, u_m, lag_m, exo_now, rng_mpc)
+        z_m, u_aux = _step_coupled_plant(z=z_m, u=u_m, u_lag_buf=lag_m, exo=exo_now, rng=rng_mpc)
         lag_m = np.roll(lag_m, shift=1, axis=0)
         lag_m[0] = u_m
 
-        obs_m: dict[str, float | None] = {"exo": round(exo_now, 4), "u_aux": u_aux}
-        for i in range(5):
-            obs_m[f"z{i}"] = round(float(z_m[i]), 4)
+        obs_m: dict[str, float | None] = {"exo": round(exo_now, ndigits=4), "u_aux": u_aux}
+        for i in range(_ZONE_COUNT):
+            obs_m[f"z{i}"] = round(float(z_m[i]), ndigits=4)
             obs_m[f"u{i}"] = float(u_m[i])
-        m_mpc.observe(t, obs_m)
+        m_mpc.observe(timestamp=t, observations=obs_m)
 
         err = z_m - tgt_now
         mpc_abs_err.append(float(np.mean(np.abs(err))))
         mpc_overshoot.append(float(np.mean(np.maximum(0.0, err))))
         hard_cap = tgt_now + hard_max_offset
         viol = np.maximum(0.0, z_m - hard_cap)
-        mpc_viol_count += int(np.sum(viol > 1e-9))
+        mpc_viol_count += int(np.sum(viol > _HARD_BOUND_TOLERANCE))
         mpc_viol_sum += float(np.sum(viol))
 
     # --- 1B: Reactive bang-bang baseline (same plant, noise seed, and actuator constraints) ---
-    rng_bb = np.random.default_rng(7001)
+    rng_bb = np.random.default_rng(seed=7001)
     z_b = z_init.copy()
     u_b = u_init.copy()
     lag_b = lag_init.copy()
-    dwell_b = np.full(5, 10, dtype=np.int64)
+    dwell_b = np.full(shape=_ZONE_COUNT, fill_value=10, dtype=np.int64)
 
     bb_abs_err: list[float] = []
     bb_overshoot: list[float] = []
@@ -246,9 +298,9 @@ def run_closed_loop_control_eval(
     for k in range(eval_steps):
         t = t0 + k
         exo_now = 12.0 + 5.0 * math.sin(2.0 * math.pi * t / 240.0)
-        tgt_now = _targets_at(k)
+        tgt_now = _targets_at(step=k)
         desired = u_b.copy()
-        for i in range(5):
+        for i in range(_ZONE_COUNT):
             if u_b[i] > 0.5:
                 if dwell_b[i] >= min_dwell and z_b[i] >= tgt_now[i] + deadband:
                     desired[i] = 0.0
@@ -256,7 +308,7 @@ def run_closed_loop_control_eval(
                 desired[i] = 1.0
         # Enforce max_active=3 by prioritizing largest under-shoot
         if int(np.sum(desired > 0.5)) > max_active:
-            act_idx = [i for i in range(5) if desired[i] > 0.5]
+            act_idx = [i for i in range(_ZONE_COUNT) if desired[i] > 0.5]
             act_idx.sort(
                 key=lambda i: (
                     0 if (u_b[i] > 0.5 and dwell_b[i] < min_dwell) else 1,
@@ -266,7 +318,7 @@ def run_closed_loop_control_eval(
             for drop_i in act_idx[max_active:]:
                 desired[drop_i] = 0.0
 
-        for i in range(5):
+        for i in range(_ZONE_COUNT):
             if desired[i] != u_b[i]:
                 bb_switches += 1
                 dwell_b[i] = 1
@@ -274,7 +326,7 @@ def run_closed_loop_control_eval(
                 dwell_b[i] += 1
         u_b = desired
 
-        z_b, _ = _step_coupled_plant(z_b, u_b, lag_b, exo_now, rng_bb)
+        z_b, _ = _step_coupled_plant(z=z_b, u=u_b, u_lag_buf=lag_b, exo=exo_now, rng=rng_bb)
         lag_b = np.roll(lag_b, shift=1, axis=0)
         lag_b[0] = u_b
 
@@ -283,12 +335,12 @@ def run_closed_loop_control_eval(
         bb_overshoot.append(float(np.mean(np.maximum(0.0, err))))
         hard_cap = tgt_now + hard_max_offset
         viol = np.maximum(0.0, z_b - hard_cap)
-        bb_viol_count += int(np.sum(viol > 1e-9))
+        bb_viol_count += int(np.sum(viol > _HARD_BOUND_TOLERANCE))
         bb_viol_sum += float(np.sum(viol))
 
     return {
-        "backend": backend,
-        "channels": 12,
+        "backend": m_mpc.backend,
+        "channels": _PLANT_CHANNELS,
         "eval_steps": eval_steps,
         "echo_plan": {
             "tracking_mae": float(np.mean(mpc_abs_err)),
@@ -298,7 +350,7 @@ def run_closed_loop_control_eval(
             "hard_bound_violations": mpc_viol_count,
             "hard_bound_violation_sum": mpc_viol_sum,
             "latency_median_ms": float(np.median(latencies_ms)),
-            "latency_p90_ms": float(np.percentile(latencies_ms, 90)),
+            "latency_p90_ms": float(np.percentile(a=latencies_ms, q=90)),
         },
         "reactive_bang_bang": {
             "tracking_mae": float(np.mean(bb_abs_err)),
@@ -315,35 +367,37 @@ def run_disturbance_protection_eval(
     train_steps: int = 360,
     disturb_steps: int = 45,
     post_steps: int = 30,
-) -> dict[str, Any]:
+) -> _DisturbanceProtection:
     """Experiment 2: Sustained unmodeled disturbance protection (WITH vs WITHOUT gating)."""
-    backend = "numba" if acceleration.available() else "numpy"
 
     def _build_pair() -> tuple[CoupledForecaster, CoupledForecaster, float, int]:
         models: list[CoupledForecaster] = []
         room_end = 0.0
-        for _ in range(2):
-            m = CoupledForecaster(capacity=6, backend=backend)
-            m.register("x", "real", role="state")
-            m.register("exo", "real", role="exogenous")
-            m.register("u", "binary", role="control")
-            rng = np.random.default_rng(404)
+        for _ in range(_DISTURBANCE_MODELS):
+            m = CoupledForecaster(capacity=6)
+            m.register(name="x", kind="real", role="state")
+            m.register(name="exo", kind="real", role="exogenous")
+            m.register(name="u", kind="binary", role="control")
+            rng = np.random.default_rng(seed=404)
             x = 50.0
             for t in range(train_steps):
                 exo = 40.0 + 6.0 * math.sin(2.0 * math.pi * t / 180.0)
                 u = 0.0 if t >= train_steps - 5 else float((t // 15) % 2)
-                x += 0.16 * u + 0.012 * (exo - x) + float(rng.normal(0.0, 0.004))
-                m.observe(t, {"x": round(x, 4), "exo": round(exo, 4), "u": u})
+                x += 0.16 * u + 0.012 * (exo - x) + float(rng.normal(loc=0.0, scale=0.004))
+                m.observe(
+                    timestamp=t,
+                    observations={"x": round(x, ndigits=4), "exo": round(exo, ndigits=4), "u": u},
+                )
             models.append(m)
             room_end = x
         return models[0], models[1], room_end, train_steps
 
     m_gated, m_ungated, x0, t_cur = _build_pair()
     slot_x = m_gated.registry["x"]
-    w_pre = m_gated.fusion.rate_weights[slot_x].copy()
+    w_pre: npt.NDArray[np.float64] = m_gated.fusion.rate_weights[slot_x].copy()
 
     # Inject sustained unmodeled negative drift (-0.22 / tick)
-    rng_d = np.random.default_rng(909)
+    rng_d = np.random.default_rng(seed=909)
     x = x0
     true_drift = -0.22
     during_err_gated: list[float] = []
@@ -352,68 +406,68 @@ def run_disturbance_protection_eval(
         t = t_cur + k
         exo = 40.0 + 6.0 * math.sin(2.0 * math.pi * t / 180.0)
         u = float((k // 10) % 2)
-        x += 0.16 * u + 0.012 * (exo - x) + true_drift + float(rng_d.normal(0.0, 0.004))
-        obs = {"x": round(x, 4), "exo": round(exo, 4), "u": u}
+        x += 0.16 * u + 0.012 * (exo - x) + true_drift + float(rng_d.normal(loc=0.0, scale=0.004))
+        obs = {"x": round(x, ndigits=4), "exo": round(exo, ndigits=4), "u": u}
 
         # Gated model runs standard ECHO (automatic disturbance inference + learning gating)
-        m_gated.observe(t, obs)
+        m_gated.observe(timestamp=t, observations=obs)
 
         # Ungated baseline ablates disturbance filter so RLS trains blindly on disturbed data
         m_ungated.fusion.dist_count[:] = 0
         m_ungated.fusion.dist_prob[:] = 0.0
         m_ungated.fusion.dist_drift[:] = 0.0
-        m_ungated.observe(t, obs)
+        m_ungated.observe(timestamp=t, observations=obs)
 
-        if k == 20:
+        if k == _DISTURBANCE_PROBE_STEP:
             # Evaluate 15-step forecast accuracy DURING active disturbance
             x_sim = x
-            preds_g = m_gated.rollout({"u": 1.0, "exo": exo}, include_disturbance=True)
-            preds_u = m_ungated.rollout({"u": 1.0, "exo": exo}, include_disturbance=False)
-            for h in range(1, 16):
+            preds_g = m_gated.rollout(hold={"u": 1.0, "exo": exo}, include_disturbance=False)
+            preds_u = m_ungated.rollout(hold={"u": 1.0, "exo": exo}, include_disturbance=False)
+            for h in range(1, _DISTURBANCE_HORIZON + 1):
                 x_sim += 0.16 * 1.0 + 0.012 * (exo - x_sim) + true_drift
-                pg = preds_g.at(h)["x"]
-                pu = preds_u.at(h)["x"]
+                pg = preds_g.at(t=h)["x"]
+                pu = preds_u.at(t=h)["x"]
                 assert pg is not None and pu is not None
                 during_err_gated.append(abs(pg - x_sim))
                 during_err_nogate.append(abs(pu - x_sim))
 
-    w_post_gated = m_gated.fusion.rate_weights[slot_x].copy()
-    w_post_ungated = m_ungated.fusion.rate_weights[slot_x].copy()
-    w_norm = max(float(np.linalg.norm(w_pre)), 1e-9)
+    w_post_gated: npt.NDArray[np.float64] = m_gated.fusion.rate_weights[slot_x].copy()
+    w_post_ungated: npt.NDArray[np.float64] = m_ungated.fusion.rate_weights[slot_x].copy()
+    w_norm = max(float(np.linalg.norm(w_pre)), _WEIGHT_NORM_FLOOR)
     drift_gated_l2 = float(np.linalg.norm(w_post_gated - w_pre))
     drift_ungated_l2 = float(np.linalg.norm(w_post_ungated - w_pre))
 
     # Recovery: disturbance ends; observe clean recovery ticks then score open-loop rollout MAE
-    for k in range(20):
+    for k in range(_RECOVERY_STEPS):
         t = t_cur + disturb_steps + k
         exo = 40.0 + 6.0 * math.sin(2.0 * math.pi * t / 180.0)
         u = float((k // 10) % 2)
-        x += 0.16 * u + 0.012 * (exo - x) + float(rng_d.normal(0.0, 0.004))
-        obs = {"x": round(x, 4), "exo": round(exo, 4), "u": u}
-        m_gated.observe(t, obs)
+        x += 0.16 * u + 0.012 * (exo - x) + float(rng_d.normal(loc=0.0, scale=0.004))
+        obs = {"x": round(x, ndigits=4), "exo": round(exo, ndigits=4), "u": u}
+        m_gated.observe(timestamp=t, observations=obs)
         m_ungated.fusion.dist_count[:] = 0
         m_ungated.fusion.dist_prob[:] = 0.0
         m_ungated.fusion.dist_drift[:] = 0.0
-        m_ungated.observe(t, obs)
+        m_ungated.observe(timestamp=t, observations=obs)
 
     # Post-disturbance counterfactual rollout MAE over `post_steps` under u=1.0 and u=0.0
     post_err_gated: list[float] = []
     post_err_ungated: list[float] = []
     exo_hold = 40.0
     for u_val in (0.0, 1.0):
-        r_g = m_gated.rollout({"u": u_val, "exo": exo_hold})
-        r_u = m_ungated.rollout({"u": u_val, "exo": exo_hold})
+        r_g = m_gated.rollout(hold={"u": u_val, "exo": exo_hold}, include_disturbance=False)
+        r_u = m_ungated.rollout(hold={"u": u_val, "exo": exo_hold}, include_disturbance=False)
         x_true = x
         for h in range(1, post_steps + 1):
             x_true += 0.16 * u_val + 0.012 * (exo_hold - x_true)
-            pg = r_g.at(h)["x"]
-            pu = r_u.at(h)["x"]
+            pg = r_g.at(t=h)["x"]
+            pu = r_u.at(t=h)["x"]
             assert pg is not None and pu is not None
             post_err_gated.append(abs(pg - x_true))
             post_err_ungated.append(abs(pu - x_true))
 
     return {
-        "backend": backend,
+        "backend": m_gated.backend,
         "weight_drift_l2_with_gating": drift_gated_l2,
         "weight_drift_l2_without_gating": drift_ungated_l2,
         "weight_drift_rel_with_gating": drift_gated_l2 / w_norm,
@@ -456,6 +510,7 @@ def main() -> None:
     )
     print()
     print("=== Experiment 2: Sustained Unmodeled Disturbance Protection ===")
+    print("  Both forecasts exclude estimated drift. The baseline resets the detector each tick.")
     print(
         f"  RLS Weight Drift L2     : WITH gating={exp2['weight_drift_l2_with_gating']:.4f} "
         f"({100.0 * exp2['weight_drift_rel_with_gating']:.1f}%) vs "

@@ -291,16 +291,14 @@ def _summarize_suite(
         exact = sum(1 for d in items if d["abs"] == 0.0)
         worst_abs = max(items, key=lambda d: d["abs"])
         worst_rel = max(items, key=lambda d: d.get("rel", 0.0))
-        flagged = [
-            d
-            for d in items
-            if d["abs"] > abs_tol and d.get("rel", 0.0) > rel_tol
-        ]
+        flagged = [d for d in items if d["abs"] > abs_tol and d.get("rel", 0.0) > rel_tol]
         # Also flag any exact-count / bool / win-rate mismatch or >0.02 abs on gain/MAE
         for d in items:
             if (
-                (d["path"].endswith(("_pct", "wins_vs_frozen", "wins_vs_rls", "in15_pct"))
-                 or isinstance(d["ref"], bool))
+                (
+                    d["path"].endswith(("_pct", "wins_vs_frozen", "wins_vs_rls", "in15_pct"))
+                    or isinstance(d["ref"], bool)
+                )
                 and d["abs"] > abs_tol
                 and d not in flagged
             ):

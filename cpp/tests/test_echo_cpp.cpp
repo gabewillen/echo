@@ -448,13 +448,14 @@ void test_runtime_schema_retire_and_checkpoint() {
     BufferReader bad_reader{g_ckpt_buf.data(), writer.pos, 0};
     CHECK(echo::checkpoint::deserialize(m2, bad_reader) == echo::Status::CorruptCheckpoint);
 
-    // Retire slot 2 and re-register as binary
+    // Retire slot 2 and re-register as binary: surviving channel keeps its public forecast curve
+    // (residual remains valid), while the retired slot is cleared.
     CHECK(m1.retire(2) == echo::Status::Ok);
     CHECK(m1.register_channel(2, echo::ChannelKind::Binary) == echo::Status::Ok);
-    // Error immediately after retire should have no residual (cpl.valid_since == count)
     std::array<echo::ForecastError, 4> errs{};
     CHECK(m1.error(20.0, errs) == echo::Status::Ok);
-    CHECK(errs[0].valid && !errs[0].has_residual);
+    CHECK(errs[0].valid && errs[0].has_residual);
+    CHECK(!errs[2].valid && !errs[2].has_residual);
 }
 
 echo::EnsembleHot<kCfg64> g_ens64;
@@ -1684,6 +1685,336 @@ void test_safe_hypot() {
     CHECK(std::isnan(safe_hypot(echo::numeric::kNan, 0.0)));
 }
 
+echo::observations::ObservationGuardState<kCfg4> g_guard4;
+echo::observations::ObservationGuardState<kCfg4> g_guard4_b;
+
+void test_wave2_frog_boiling_and_stuck_flatline() {
+    echo::coupled::CoupledForecaster<kCfg4> f(
+        g_hot4, g_rings4, echo::RamHistoryStore<kCfg4>(g_hist4)
+    );
+    f.init();
+    CHECK(f.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
+    CHECK(f.register_channel(3, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
+
+    double x = 20.0;
+    double y = 20.0;
+    for (std::int64_t t = 0; t < 1200; ++t) {
+        const double u = ((t / 30) % 2 == 0) ? 1.0 : 0.0;
+        const double e = 15.0 + 4.0 * std::sin(2.0 * 3.141592653589793 * static_cast<double>(t) / 240.0);
+        const double noise = 0.004 * std::sin(static_cast<double>(t) * 1.7);
+        y += 0.04 * (e - y) + 0.06 * u + noise;
+        x += 0.04 * (y - x) + 0.01 * (e - x) - noise;
+        CHECK(f.observe(t, std::array<double, 4>{x, y, e, u}) == echo::Status::Ok);
+    }
+
+    // Copy state into second zero-heap arena for independent branch testing
+    g_hot4_b = g_hot4;
+    g_rings4_b = g_rings4;
+    g_hist4_b = g_hist4;
+
+    // Branch 1: slow-drift frog-boiling test
+    double xd = x;
+    double yd = y;
+    bool drift_detected = false;
+    for (std::int64_t t = 1200; t < 1500; ++t) {
+        const double u = ((t / 30) % 2 == 0) ? 1.0 : 0.0;
+        const double e = 15.0 + 4.0 * std::sin(2.0 * 3.141592653589793 * static_cast<double>(t) / 240.0);
+        const double noise = 0.004 * std::sin(static_cast<double>(t) * 1.7);
+        yd += 0.04 * (e - yd) + 0.06 * u + noise;
+        xd += 0.04 * (yd - xd) + 0.01 * (e - xd) + 0.08 - noise;
+        CHECK(f.observe(t, std::array<double, 4>{xd, yd, e, u}) == echo::Status::Ok);
+        std::array<echo::DisturbanceEstimate, 4> dists{};
+        f.disturbances(dists);
+        if (dists[0].valid && dists[0].active) {
+            drift_detected = true;
+            break;
+        }
+    }
+    CHECK(drift_detected);
+
+    // Branch 2: native stuck-flatline (observation_guard = nullptr) when peers move away
+    echo::coupled::CoupledForecaster<kCfg4> ff(
+        g_hot4_b, g_rings4_b, echo::RamHistoryStore<kCfg4>(g_hist4_b)
+    );
+    const double frozen_x = x;
+    double yf = y;
+    bool flat_detected = false;
+    for (std::int64_t t = 1200; t < 1500; ++t) {
+        const double e = 30.0 + 5.0 * std::sin(2.0 * 3.141592653589793 * static_cast<double>(t) / 240.0);
+        yf += 0.05 * (e - yf) + 0.08;
+        CHECK(ff.observe(t, std::array<double, 4>{frozen_x, yf, e, 1.0}) == echo::Status::Ok);
+        std::array<echo::DisturbanceEstimate, 4> dists{};
+        ff.disturbances(dists);
+        if (dists[0].valid && dists[0].active) {
+            flat_detected = true;
+            break;
+        }
+    }
+    CHECK(flat_detected);
+}
+
+void test_asinh_knee_linearize_and_glitch_immunity() {
+    echo::coupled::CoupledForecaster<kCfg4> f(
+        g_hot4, g_rings4, echo::RamHistoryStore<kCfg4>(g_hist4)
+    );
+    f.init();
+    CHECK(f.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
+    CHECK(f.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Control) == echo::Status::Ok);
+    CHECK(f.register_channel(3, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
+
+    double x = 20.0;
+    for (std::int64_t t = 0; t < 500; ++t) {
+        const double e = 10.0 + 2.0 * std::sin(static_cast<double>(t) / 30.0);
+        const double u = ((t / 25) % 2 == 0) ? 1.0 : 0.0;
+        const double b = ((t / 40) % 2 == 0) ? 1.0 : 0.0;
+        x += 0.04 * (e - x) + 0.15 * u + 0.05 * b;
+        CHECK(f.observe(t, std::array<double, 4>{x, e, u, b}) == echo::Status::Ok);
+    }
+
+    // Linearize at normal operating point AND at huge control excursion (engages asinh_knee)
+    echo::fusion::LinearizedDynamics<kCfg4> lin_nom{};
+    CHECK(f.linearize(lin_nom, true) == echo::Status::Ok);
+    CHECK(lin_nom.n_states == 1u);
+    CHECK(lin_nom.n_controls == 2u);
+    CHECK(lin_nom.state_slots[0] == 0u);
+    CHECK(lin_nom.control_slots[0] == 2u);
+    CHECK(lin_nom.control_slots[1] == 3u);
+    CHECK(echo::numeric::is_finite(lin_nom.A[0][0]));
+    CHECK(echo::numeric::is_finite(lin_nom.B[0][0]));
+    CHECK(echo::numeric::is_finite(lin_nom.B[0][1]));
+    CHECK(echo::numeric::is_finite(lin_nom.c[0]));
+
+    // Local linearization must agree with 1-step rollout at the operating point
+    echo::fusion::RolloutCursor<kCfg4> cur{};
+    CHECK(f.make_rollout(cur, true) == echo::Status::Ok);
+    std::array<double, 4> x1{};
+    CHECK(cur.eval(1.0, x1) == echo::Status::Ok);
+    const double lin_x1 =
+        lin_nom.A[0][0] * lin_nom.x0[0] +
+        lin_nom.B[0][0] * lin_nom.u0[0] +
+        lin_nom.B[0][1] * lin_nom.u0[1] +
+        lin_nom.c[0];
+    CHECK_NEAR(lin_x1, x1[0], 1e-9);
+
+    std::array<echo::fusion::ChannelHold, 4> big_holds{};
+    big_holds[2] = {.active = true, .scalar = 100.0};
+    echo::fusion::LinearizedDynamics<kCfg4> lin_big{};
+    CHECK(f.linearize(big_holds, lin_big, false) == echo::Status::Ok);
+    CHECK(echo::numeric::is_finite(lin_big.A[0][0]));
+    CHECK(echo::numeric::is_finite(lin_big.B[0][0]));
+    CHECK(std::fabs(lin_big.B[0][0]) < std::fabs(lin_nom.B[0][0]));
+
+    // Sustained 100x exogenous glitch does not explode predictions
+    for (std::int64_t t = 500; t < 515; ++t) {
+        x += 0.04 * (10.0 - x) + 0.15;
+        CHECK(f.observe(t, std::array<double, 4>{x, 1000.0, 1.0, 1.0}) == echo::Status::Ok);
+    }
+    std::array<double, 4> pred{};
+    CHECK(f.predict(20.0, pred) == echo::Status::Ok);
+    CHECK(echo::numeric::is_finite(pred[0]));
+}
+
+void test_observation_guard_and_v5_checkpoint() {
+    echo::coupled::CoupledForecaster<kCfg4> f(
+        g_hot4, g_rings4, echo::RamHistoryStore<kCfg4>(g_hist4), nullptr, {}, &g_guard4
+    );
+    f.init();
+    CHECK(f.observation_guard() == &g_guard4);
+    CHECK(f.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+
+    auto sample = [](std::int64_t t) noexcept {
+        const std::int64_t phase = (t / 4) % 40;
+        const std::int64_t tri = (phase < 40 - phase) ? phase : (40 - phase);
+        const double x = 10.0 + 0.5 * static_cast<double>(tri);
+        return std::array<double, 4>{x, 3.0 * x, -2.0 + 0.75 * x, echo::numeric::kNan};
+    };
+
+    for (std::int64_t t = 0; t < 320; ++t) {
+        CHECK(f.observe(t, sample(t)) == echo::Status::Ok);
+    }
+
+    // Freeze x on its quantized grid while peers y and z move -> flatline fault
+    const double frozen_x = sample(319)[0];
+    bool flagged_flat = false;
+    for (std::int64_t t = 320; t < 440; ++t) {
+        auto obs = sample(t);
+        obs[0] = frozen_x;
+        CHECK(f.observe(t, obs) == echo::Status::Ok);
+        std::array<echo::observations::ObservationFault, 4> faults{};
+        f.observation_faults(faults);
+        if (faults[0] == echo::observations::ObservationFault::Flatline) {
+            flagged_flat = true;
+            break;
+        }
+    }
+    CHECK(flagged_flat);
+
+    // v5 checkpoint with ObservationGuard round-trips cleanly and preserves guard state
+    BufferWriter writer{g_ckpt_buf.data(), g_ckpt_buf.size(), 0};
+    CHECK(echo::checkpoint::serialize(f, writer) == echo::Status::Ok);
+
+    echo::coupled::CoupledForecaster<kCfg4> f2(
+        g_hot4_b, g_rings4_b, echo::RamHistoryStore<kCfg4>(g_hist4_b), nullptr, {}, &g_guard4_b
+    );
+    f2.init();
+    BufferReader reader{g_ckpt_buf.data(), writer.pos, 0};
+    CHECK(echo::checkpoint::deserialize(f2, reader) == echo::Status::Ok);
+    std::array<echo::observations::ObservationFault, 4> faults2{};
+    f2.observation_faults(faults2);
+    CHECK(faults2[0] == echo::observations::ObservationFault::Flatline);
+
+    // Guard-enabled checkpoint must reject restore into a guardless forecaster (ConfigMismatch)
+    echo::coupled::CoupledForecaster<kCfg4> f_noguard(
+        g_hot4_b, g_rings4_b, echo::RamHistoryStore<kCfg4>(g_hist4_b)
+    );
+    f_noguard.init();
+    BufferReader reader2{g_ckpt_buf.data(), writer.pos, 0};
+    CHECK(echo::checkpoint::deserialize(f_noguard, reader2) == echo::Status::ConfigMismatch);
+}
+
+void test_extreme_float64_overflow_safety() {
+    echo::coupled::CoupledForecaster<kCfg4> f(
+        g_hot4, g_rings4, echo::RamHistoryStore<kCfg4>(g_hist4)
+    );
+    f.init();
+    CHECK(f.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(2, echo::ChannelKind::Real, echo::ChannelRole::Exogenous) == echo::Status::Ok);
+    CHECK(f.register_channel(3, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
+
+    const double base_hi = 1e300;
+    const double base_lo = -1e300;
+    for (std::int64_t t = 0; t < 160; ++t) {
+        const double s = std::sin(static_cast<double>(t) / 15.0);
+        const double u = ((t / 20) % 2 == 0) ? 1.0 : 0.0;
+        const double x = base_hi * (1.0 + 0.01 * s);
+        const double y = base_lo * (1.0 + 0.01 * std::cos(static_cast<double>(t) / 17.0));
+        const double e = base_hi * (0.5 + 0.02 * s);
+        CHECK(f.observe(t, std::array<double, 4>{x, y, e, u}) == echo::Status::Ok);
+    }
+
+    for (double dt : {0.0, 10.0, 30.0, 480.0, 1000.0}) {
+        std::array<double, 4> pred{};
+        CHECK(f.predict(dt, pred) == echo::Status::Ok);
+        CHECK(echo::numeric::is_finite(pred[0]));
+        CHECK(echo::numeric::is_finite(pred[1]));
+        CHECK(echo::numeric::is_finite(pred[2]));
+    }
+    std::array<echo::ForecastError, 4> errs{};
+    CHECK(f.error(20.0, errs) == echo::Status::Ok);
+    CHECK(errs[0].valid && echo::numeric::is_finite(errs[0].uncertainty));
+    CHECK(errs[0].has_residual && echo::numeric::is_finite(errs[0].residual) &&
+          echo::numeric::is_finite(errs[0].z_score));
+
+    echo::fusion::RolloutCursor<kCfg4> cur{};
+    CHECK(f.make_rollout(cur, true) == echo::Status::Ok);
+    std::array<double, 4> rvals{};
+    CHECK(cur.eval(15.0, rvals) == echo::Status::Ok);
+    CHECK(echo::numeric::is_finite(rvals[0]));
+    CHECK(echo::numeric::is_finite(rvals[1]));
+
+    echo::fusion::LinearizedDynamics<kCfg4> lin{};
+    CHECK(f.linearize(lin, true) == echo::Status::Ok);
+    CHECK(lin.n_states == 2u);
+    CHECK(echo::numeric::is_finite(lin.A[0][0]));
+    CHECK(echo::numeric::is_finite(lin.c[0]));
+}
+
+void test_directional_forgetting_and_set_inputs() {
+    // 1. Directional forgetting: unexcited column stays pinned at its initial prior over 1000 ticks.
+    echo::numeric::SymMatrix<4> P{};
+    P.set_identity(1.0);
+    std::array<double, 4> w{0.0, 0.0, 0.0, 0.0};
+    for (int t = 0; t < 240; ++t) {
+        const double u = (t % 2 == 0) ? 1.0 : 0.0;
+        const std::array<double, 4> x{1.0, u, 0.0, 0.0};
+        echo::numeric::rls_step<4>(w.data(), P, x.data(), 0.05 + 0.4 * u, 0.995, true, 20.0);
+    }
+    const double w1_trained = w[1];
+    CHECK(P.get(1, 1) < 0.05);
+    CHECK_NEAR(P.get(3, 3), 1.0, 1e-15);
+
+    for (int t = 0; t < 1000; ++t) {
+        const double u2 = (t % 4 < 2) ? 1.0 : 0.0;
+        const std::array<double, 4> x{1.0, 0.0, u2, 0.0};
+        echo::numeric::rls_step<4>(w.data(), P, x.data(), 0.05 - 0.2 * u2, 0.995, true, 20.0);
+    }
+    CHECK_NEAR(P.get(3, 3), 1.0, 1e-15);
+    CHECK(P.get(1, 1) < 0.06);
+    CHECK_NEAR(w[1], w1_trained, 0.05 * std::fabs(w1_trained));
+
+    // 2. Per-target set_inputs blocks collinear control on target 0 (exact 0.0 rollout change)
+    //    and survives checkpoint serialization.
+    static echo::HotState<kCfg8> s_hot8;
+    static echo::HorizonRings<kCfg8> s_rings8;
+    static echo::HistoryRing<kCfg8> s_hist8;
+    echo::coupled::CoupledForecaster<kCfg8> f(
+        s_hot8, s_rings8, echo::RamHistoryStore<kCfg8>(s_hist8), &g_scratch
+    );
+    f.init();
+    // 0: y0 (state), 1: y1 (state), 2: u_shared (bin ctrl), 3: u0 (bin ctrl), 4: u1 (bin ctrl)
+    CHECK(f.register_channel(0, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(1, echo::ChannelKind::Real, echo::ChannelRole::State) == echo::Status::Ok);
+    CHECK(f.register_channel(2, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
+    CHECK(f.register_channel(3, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
+    CHECK(f.register_channel(4, echo::ChannelKind::Binary, echo::ChannelRole::Control) == echo::Status::Ok);
+    CHECK(f.set_inputs(0, (1ull << 1) | (1ull << 3)) == echo::Status::Ok);
+    CHECK(f.set_inputs(1, (1ull << 4)) == echo::Status::Ok);
+    CHECK(f.set_inputs(7, 0ull) == echo::Status::SlotNotRegistered);
+    CHECK(f.set_inputs(99, 0ull) == echo::Status::InvalidSlot);
+
+    double y0 = 20.0;
+    double y1 = 22.0;
+    for (std::int64_t t = 0; t < 300; ++t) {
+        const double u0 = (t % 30 < 12) ? 1.0 : 0.0;
+        const double u1 = ((t + 10) % 28 < 10) ? 1.0 : 0.0;
+        y0 += 0.25 * u0 + 0.02 * (y1 - y0) - 0.05 * (y0 - 20.0);
+        y1 += 0.20 * u1 - 0.05 * (y1 - 22.0);
+        std::array<double, 8> obs{};
+        obs.fill(echo::numeric::kNan);
+        obs[0] = y0;
+        obs[1] = y1;
+        obs[2] = u0; // collinear with u0
+        obs[3] = u0;
+        obs[4] = u1;
+        CHECK(f.observe(t, obs) == echo::Status::Ok);
+    }
+
+    auto eval_y0 = [&](double u_shared, double u0, double u1) {
+        std::array<echo::fusion::ChannelHold, 8> holds{};
+        holds[1] = {.active = true, .scalar = y1};
+        holds[2] = {.active = true, .scalar = u_shared};
+        holds[3] = {.active = true, .scalar = u0};
+        holds[4] = {.active = true, .scalar = u1};
+        echo::fusion::RolloutCursor<kCfg8> cur{};
+        CHECK(f.make_rollout(holds, cur, false) == echo::Status::Ok);
+        std::array<double, 8> out{};
+        CHECK(cur.eval(30.0, out) == echo::Status::Ok);
+        return out[0];
+    };
+    const double base_v = eval_y0(0.0, 0.0, 0.0);
+    const double shared_v = eval_y0(1.0, 0.0, 0.0);
+    const double u1_v = eval_y0(0.0, 0.0, 1.0);
+    const double u0_v = eval_y0(0.0, 1.0, 0.0);
+    CHECK(shared_v - base_v == 0.0);
+    CHECK(u1_v - base_v == 0.0);
+    CHECK(u0_v - base_v > 0.5);
+
+    // Checkpoint round-trip preserves input restrictions
+    BufferWriter bw{g_ckpt_buf.data(), g_ckpt_buf.size()};
+    CHECK(echo::checkpoint::serialize(f, bw) == echo::Status::Ok);
+    f.init();
+    BufferReader br{g_ckpt_buf.data(), bw.pos};
+    CHECK(echo::checkpoint::deserialize(f, br) == echo::Status::Ok);
+    CHECK(eval_y0(1.0, 0.0, 0.0) - eval_y0(0.0, 0.0, 0.0) == 0.0);
+    CHECK(eval_y0(0.0, 1.0, 0.0) == u0_v);
+}
+
 int main() {
     test_sym_matrix_and_rls();
     test_safe_hypot();
@@ -1705,6 +2036,11 @@ int main() {
     test_active_ctrl_novelty_excess();
     test_novel_control_regime_change_keeps_learning();
     test_parked_control_fault_detected();
+    test_wave2_frog_boiling_and_stuck_flatline();
+    test_asinh_knee_linearize_and_glitch_immunity();
+    test_observation_guard_and_v5_checkpoint();
+    test_extreme_float64_overflow_safety();
+    test_directional_forgetting_and_set_inputs();
     print_arena_sizes();
 
     if (g_failures == 0) {

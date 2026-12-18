@@ -126,7 +126,7 @@ def test_coupled_backends_float32_issued_parity() -> None:
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
 def test_coupled_backends_issue_from_parity() -> None:
-    paths: dict[str, list[tuple[int, float]]] = {}
+    paths: dict[str, list[tuple[int, float | None]]] = {}
     for backend in ("numpy", "numba"):
         m = _train_coupled(budget=1.0, gate_alpha=0.1, backend=backend)
         raw_path = m.predict_from({"u": 1}).get("x")
@@ -134,20 +134,22 @@ def test_coupled_backends_issue_from_parity() -> None:
         paths[backend] = raw_path
     for (ta, va), (tb, vb) in zip(paths["numpy"], paths["numba"], strict=True):
         assert ta == tb
+        assert va is not None and vb is not None
         assert va == pytest.approx(vb, rel=1e-6, abs=1e-9)
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
 def test_coupled_checkpoint_backend_interop(tmp_path: Path) -> None:
     """A checkpoint written by numpy must serve and continue identically on numba."""
     m = _train_coupled(budget=1.0, gate_alpha=0.1, backend="numpy", minutes=180)
     path = tmp_path / "ck.npz"
-    m.save(path)
-    reloaded = CoupledForecaster.load(path, backend="numba")
+    m.save(path=path)
+    reloaded = CoupledForecaster.load(path=path, backend="numba")
     assert reloaded.backend == "numba"
     for dt in (10, 40, 240):
-        native = m.predict(dt, "coupled")
-        cross = reloaded.predict(dt, "coupled")
+        native = m.predict(delta_t=dt, arm="coupled")
+        cross = reloaded.predict(delta_t=dt, arm="coupled")
         for name, value in native.items():
             other = cross[name]
             if value is None or other is None:
@@ -157,10 +159,10 @@ def test_coupled_checkpoint_backend_interop(tmp_path: Path) -> None:
     # Continued training across backends stays within FP envelope
     for t in range(180, 200):
         obs = {"x": 70.1 + 0.02 * (t - 180), "u": int((t // 10) % 2)}
-        m.observe(t, obs)
-        reloaded.observe(t, obs)
-    for name, value in m.predict(40, "coupled").items():
-        other = reloaded.predict(40, "coupled")[name]
+        m.observe(timestamp=t, observations=obs)
+        reloaded.observe(timestamp=t, observations=obs)
+    for name, value in m.predict(delta_t=40, arm="coupled").items():
+        other = reloaded.predict(delta_t=40, arm="coupled")[name]
         if value is None or other is None:
             assert value is None and other is None
         else:
@@ -231,15 +233,15 @@ def test_coupled_real_predict_from_backend_parity() -> None:
     """Real, mixed, and trajectory predict_from() rollouts match across backends."""
     models = {bk: CoupledForecaster(6, backend=bk) for bk in ("numpy", "numba")}
     for m in models.values():
-        m.register("theta", "real")
-        m.register("omega", "real")
-        m.register("kappa", "binary")
+        m.register(name="theta", kind="real")
+        m.register(name="omega", kind="real")
+        m.register(name="kappa", kind="binary")
     rng = np.random.default_rng(31)
     theta = 70.0
     for t in range(260):
         omega = 42.0 + 12.0 * np.sin(2.0 * np.pi * t / 180.0)
         kappa = int((t // 20) % 2)
-        theta += 0.06 * kappa + 0.004 * (omega - theta) + float(rng.normal(0.0, 0.005))
+        theta += 0.06 * kappa + 0.004 * (omega - theta) + float(rng.normal(loc=0.0, scale=0.005))
         obs = {"theta": round(theta, 3), "omega": round(omega, 2), "kappa": float(kappa)}
         for m in models.values():
             m.observe(t, obs)
@@ -249,8 +251,8 @@ def test_coupled_real_predict_from_backend_parity() -> None:
         {"omega": [40.0 - 0.1 * k for k in range(120)], "kappa": 0.0},
     ]
     for hold in holds:
-        p_np = models["numpy"].predict_from(hold)["theta"]
-        p_nb = models["numba"].predict_from(hold)["theta"]
+        p_np = models["numpy"].predict_from(hold=hold)["theta"]
+        p_nb = models["numba"].predict_from(hold=hold)["theta"]
         assert p_np is not None and p_nb is not None
         for (ta, va), (tb, vb) in zip(p_np, p_nb, strict=True):
             assert ta == tb

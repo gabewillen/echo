@@ -201,16 +201,17 @@ ECHO_API int echo_ens_time_to_threshold(
 
 // ---- Coupled Forecaster (capacity = 4, 6, 8, 16, 32) -----------------------
 
-ECHO_API void* echo_cpl_create(int capacity) noexcept {
+ECHO_API void* echo_cpl_create_ex(int capacity, int observation_guard) noexcept {
     auto* h = new (std::nothrow) CplHandle();
     if (!h) return nullptr;
     h->capacity = capacity;
+    const bool og = (observation_guard != 0);
     switch (capacity) {
-        case 4:  h->m4  = echo::OwningCoupledForecaster<kCplCfg4>::create(true);  break;
-        case 6:  h->m6  = echo::OwningCoupledForecaster<kCplCfg6>::create(true);  break;
-        case 8:  h->m8  = echo::OwningCoupledForecaster<kCplCfg8>::create(true);  break;
-        case 16: h->m16 = echo::OwningCoupledForecaster<kCplCfg16>::create(true); break;
-        case 32: h->m32 = echo::OwningCoupledForecaster<kCplCfg32>::create(true); break;
+        case 4:  h->m4  = echo::OwningCoupledForecaster<kCplCfg4>::create(true, {}, og);  break;
+        case 6:  h->m6  = echo::OwningCoupledForecaster<kCplCfg6>::create(true, {}, og);  break;
+        case 8:  h->m8  = echo::OwningCoupledForecaster<kCplCfg8>::create(true, {}, og);  break;
+        case 16: h->m16 = echo::OwningCoupledForecaster<kCplCfg16>::create(true, {}, og); break;
+        case 32: h->m32 = echo::OwningCoupledForecaster<kCplCfg32>::create(true, {}, og); break;
         default:
             delete h;
             return nullptr;
@@ -220,6 +221,10 @@ ECHO_API void* echo_cpl_create(int capacity) noexcept {
         return nullptr;
     }
     return h;
+}
+
+ECHO_API void* echo_cpl_create(int capacity) noexcept {
+    return echo_cpl_create_ex(capacity, 0);
 }
 
 ECHO_API void* echo_cpl_clone(void* ptr) noexcept {
@@ -288,6 +293,22 @@ ECHO_API int echo_cpl_retire(void* ptr, int slot) noexcept {
     });
 }
 
+ECHO_API int echo_cpl_set_inputs(void* ptr, int target_slot, std::uint64_t source_mask) noexcept {
+    if (!ptr || target_slot < 0) return static_cast<int>(echo::Status::InvalidSlot);
+    auto* h = static_cast<CplHandle*>(ptr);
+    return dispatch_cpl(h, [&](auto& f) noexcept {
+        return static_cast<int>(f.set_inputs(static_cast<std::size_t>(target_slot), source_mask));
+    });
+}
+
+ECHO_API int echo_cpl_clear_inputs(void* ptr, int target_slot) noexcept {
+    if (!ptr || target_slot < 0) return static_cast<int>(echo::Status::InvalidSlot);
+    auto* h = static_cast<CplHandle*>(ptr);
+    return dispatch_cpl(h, [&](auto& f) noexcept {
+        return static_cast<int>(f.clear_inputs(static_cast<std::size_t>(target_slot)));
+    });
+}
+
 ECHO_API int echo_cpl_observe(void* ptr, std::int64_t ts, const double* obs, int len) noexcept {
     auto* h = static_cast<CplHandle*>(ptr);
     if (len != h->capacity) return static_cast<int>(echo::Status::InvalidArgument);
@@ -319,6 +340,91 @@ ECHO_API int echo_cpl_observe_learn(
         std::array<double, D> lw{};
         for (std::size_t j = 0; j < D; ++j) lw[j] = learn_weights[j];
         return static_cast<int>(f.observe(ts, row, nullptr, lw));
+    });
+}
+
+ECHO_API int echo_cpl_observation_faults(void* ptr, int* out_faults, int len) noexcept {
+    if (!ptr || !out_faults) return static_cast<int>(echo::Status::InvalidArgument);
+    auto* h = static_cast<CplHandle*>(ptr);
+    if (len != h->capacity) return static_cast<int>(echo::Status::InvalidArgument);
+    return dispatch_cpl(h, [&](auto& f) noexcept {
+        constexpr std::size_t D = std::remove_reference_t<decltype(f)>::D;
+        std::array<echo::observations::ObservationFault, D> faults{};
+        f.observation_faults(faults);
+        for (std::size_t j = 0; j < D; ++j) {
+            out_faults[j] = static_cast<int>(faults[j]);
+        }
+        return 0;
+    });
+}
+
+ECHO_API int echo_cpl_set_guard_while_frozen(void* ptr, int enabled) noexcept {
+    if (!ptr) return static_cast<int>(echo::Status::InvalidArgument);
+    auto* h = static_cast<CplHandle*>(ptr);
+    return dispatch_cpl(h, [&](auto& f) noexcept {
+        f.set_guard_while_frozen(enabled != 0);
+        return 0;
+    });
+}
+
+ECHO_API int echo_cpl_linearize(
+    void* ptr,
+    const int* hold_active,
+    const double* hold_scalar,
+    int include_disturbance,
+    int* out_n_states,
+    int* out_n_controls,
+    int* out_state_slots,
+    int* out_ctrl_slots,
+    double* out_A,
+    double* out_B,
+    double* out_c,
+    double* out_x0,
+    double* out_u0,
+    int len
+) noexcept {
+    if (!ptr || !out_n_states || !out_n_controls || !out_state_slots || !out_ctrl_slots ||
+        !out_A || !out_B || !out_c || !out_x0 || !out_u0) {
+        return static_cast<int>(echo::Status::InvalidArgument);
+    }
+    auto* h = static_cast<CplHandle*>(ptr);
+    if (len != h->capacity) return static_cast<int>(echo::Status::InvalidArgument);
+    return dispatch_cpl(h, [&](auto& f) noexcept {
+        using FType = std::remove_reference_t<decltype(f)>;
+        constexpr auto Cfg = FType::config;
+        constexpr std::size_t D = FType::D;
+        std::array<echo::fusion::ChannelHold, D> holds{};
+        if (hold_active != nullptr && hold_scalar != nullptr) {
+            for (std::size_t j = 0; j < D; ++j) {
+                if (hold_active[j] != 0) {
+                    holds[j].active = true;
+                    holds[j].scalar = hold_scalar[j];
+                }
+            }
+        }
+        echo::fusion::LinearizedDynamics<Cfg> lin{};
+        const auto st = f.linearize(holds, lin, include_disturbance != 0);
+        if (st != echo::Status::Ok) return static_cast<int>(st);
+        const std::size_t ns = lin.n_states;
+        const std::size_t nc = lin.n_controls;
+        *out_n_states = static_cast<int>(ns);
+        *out_n_controls = static_cast<int>(nc);
+        for (std::size_t i = 0; i < ns; ++i) {
+            out_state_slots[i] = static_cast<int>(lin.state_slots[i]);
+            out_c[i] = lin.c[i];
+            out_x0[i] = lin.x0[i];
+            for (std::size_t j = 0; j < ns; ++j) {
+                out_A[i * ns + j] = lin.A[i][j];
+            }
+            for (std::size_t j = 0; j < nc; ++j) {
+                out_B[i * nc + j] = lin.B[i][j];
+            }
+        }
+        for (std::size_t j = 0; j < nc; ++j) {
+            out_ctrl_slots[j] = static_cast<int>(lin.control_slots[j]);
+            out_u0[j] = lin.u0[j];
+        }
+        return 0;
     });
 }
 

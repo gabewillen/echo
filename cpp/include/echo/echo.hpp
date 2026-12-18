@@ -9,4 +9,5 @@
 #include "echo/fft.hpp"
 #include "echo/fusion.hpp"
 #include "echo/numeric.hpp"
+#include "echo/observations.hpp"
 #include "echo/storage.hpp"

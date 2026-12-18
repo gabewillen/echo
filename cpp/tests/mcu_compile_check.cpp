@@ -119,6 +119,10 @@ int echo_mcu_query_error_and_rollout(double* out_unc, double* out_time) noexcept
     if constexpr (kMcuCfg.capacity >= 2) {
         holds[1] = {.active = true, .scalar = 1.0};
     }
+    echo::fusion::LinearizedDynamics<kMcuCfg> lin{};
+    const auto lin_st = f.linearize(holds, lin, true);
+    const double lin_acc = (lin_st == echo::Status::Ok && lin.n_states > 0u) ? lin.c[0] : 0.0;
+
     echo::fusion::RolloutCursor<kMcuCfg> cursor{};
     if (f.make_rollout(holds, cursor, true) == echo::Status::Ok) {
         auto cloned = cursor.clone();
@@ -142,9 +146,9 @@ int echo_mcu_query_error_and_rollout(double* out_unc, double* out_time) noexcept
         (void)cursor.time_to(0, 72.0, mins, echo::Direction::Above);
         *out_time = mins + (at1000[0] * 0.0) + (unc60[0] * 0.0) + (epi60[0] * 0.0) +
                     (bxhat[0] * 0.0) + (bepi[0] * 0.0) + (dists[0].probability * 0.0) +
-                    (sk[0] * 0.0) + (eh[0] * 0.0) + (pred_far[0] * 0.0);
+                    (sk[0] * 0.0) + (eh[0] * 0.0) + (pred_far[0] * 0.0) + (lin_acc * 0.0);
     } else {
-        *out_time = 0.0;
+        *out_time = lin_acc * 0.0;
     }
 
     NullWriter w{};

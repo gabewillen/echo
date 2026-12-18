@@ -143,7 +143,7 @@ struct EnsembleHot {
     }
 
     void reset_channel(std::size_t j) noexcept {
-        const double inv_r = 1.0 / Cfg.ridge;
+        const double inv_r = numeric::min_d(numeric::kPrecisionCap, 1.0 / Cfg.ridge);
         const double inv_w = 1.0 / static_cast<double>(W);
         last[j] = numeric::kNan;
         last_time[j] = 0.0;
@@ -371,6 +371,19 @@ struct FusionHot {
     std::array<double, R> dist_cusum_pos;
     std::array<double, R> dist_cusum_neg;
     std::array<double, R> dist_bias;
+    // Huber-clipped, quiet-frozen shadow MAE for rate noise scale
+    std::array<double, R> shadow_noise;
+
+    // Optional per-target driver sparsity (bit j enables allowed_inputs[j])
+    std::uint64_t input_restricted_mask;
+    std::array<std::uint64_t, D> allowed_inputs;
+
+    [[nodiscard]] constexpr bool allows_input(std::size_t target, std::size_t source) const noexcept {
+        if (((input_restricted_mask >> target) & 1ull) == 0ull) {
+            return true;
+        }
+        return ((allowed_inputs[target] >> source) & 1ull) != 0ull;
+    }
 
     void reset_real_row(std::size_t r) noexcept {
         for (std::size_t k = 0; k < NF_R; ++k) {
@@ -408,6 +421,7 @@ struct FusionHot {
         dist_cusum_pos[r] = 0.0;
         dist_cusum_neg[r] = 0.0;
         dist_bias[r] = 0.0;
+        shadow_noise[r] = 0.0;
     }
 
     void init() noexcept {
@@ -424,6 +438,10 @@ struct FusionHot {
         }
         for (std::size_t r = 0; r < R; ++r) {
             reset_real_row(r);
+        }
+        input_restricted_mask = 0ull;
+        for (std::size_t j = 0; j < D; ++j) {
+            allowed_inputs[j] = 0ull;
         }
     }
 };
@@ -461,6 +479,9 @@ struct EnsembleRings {
     // Ragged per-horizon issued arms (916 x D x 11 float32 for default horizons)
     std::array<std::array<std::array<float, IA>, D>, ISSUED_TOTAL> issued;
 
+    // Ragged per-horizon packed power-of-two forecast scales (5 bits per arm, 12 arms max)
+    std::array<std::array<std::int64_t, D>, ISSUED_TOTAL> issued_scale;
+
     [[nodiscard]] std::uint16_t age_at(std::int64_t tick, std::size_t j) const noexcept {
         return ages[static_cast<std::size_t>(tick) % B][j];
     }
@@ -481,12 +502,21 @@ struct EnsembleRings {
         return issued[issued_slot(h, tick)][j].data();
     }
 
+    [[nodiscard]] std::int64_t& issued_scale_at(std::size_t h, std::int64_t tick, std::size_t j) noexcept {
+        return issued_scale[issued_slot(h, tick)][j];
+    }
+
+    [[nodiscard]] std::int64_t issued_scale_at(std::size_t h, std::int64_t tick, std::size_t j) const noexcept {
+        return issued_scale[issued_slot(h, tick)][j];
+    }
+
     void clear_channel_issued(std::size_t j) noexcept {
         const float nan32 = static_cast<float>(numeric::kNan);
         for (std::size_t s = 0; s < ISSUED_TOTAL; ++s) {
             for (std::size_t k = 0; k < IA; ++k) {
                 issued[s][j][k] = nan32;
             }
+            issued_scale[s][j] = 0;
         }
     }
 
@@ -509,6 +539,7 @@ struct EnsembleRings {
                 for (std::size_t k = 0; k < IA; ++k) {
                     issued[s][j][k] = nan32;
                 }
+                issued_scale[s][j] = 0;
             }
         }
     }
@@ -532,9 +563,14 @@ struct CoupledRings {
     // Ragged coupled issued ring (916 x D float64 for default horizons)
     std::array<std::array<double, D>, ISSUED_TOTAL> issued;
 
-    // Ragged bases & blended rings (1386 x D float64 each for exact error(delta_t) interpolation)
+    // Ragged bases & blended rings (1386 x D float64 each)
     std::array<std::array<double, D>, INTERP_TOTAL> bases;
     std::array<std::array<double, D>, INTERP_TOTAL> blended;
+
+    // Public coupled forecast curve ring for exact error(delta_t) residuals:
+    // fused anchor at tick t (B x D) + post-gate shifted coupled knots (INTERP_TOTAL x D).
+    std::array<std::array<double, D>, B> forecast_anchor;
+    std::array<std::array<double, D>, INTERP_TOTAL> forecast_knots;
 
     static constexpr std::size_t issued_slot(std::size_t h, std::int64_t tick) noexcept {
         return kIssuedOffsets[h] + (static_cast<std::size_t>(tick) % Cfg.issued_ring_len(h));
@@ -565,9 +601,24 @@ struct CoupledRings {
         return blended[interp_slot(h, tick)][j];
     }
 
+    [[nodiscard]] double& forecast_anchor_at(std::int64_t tick, std::size_t j) noexcept {
+        return forecast_anchor[static_cast<std::size_t>(tick) % B][j];
+    }
+    [[nodiscard]] double forecast_anchor_at(std::int64_t tick, std::size_t j) const noexcept {
+        return forecast_anchor[static_cast<std::size_t>(tick) % B][j];
+    }
+
+    [[nodiscard]] double& forecast_knot_at(std::size_t h, std::int64_t tick, std::size_t j) noexcept {
+        return forecast_knots[interp_slot(h, tick)][j];
+    }
+    [[nodiscard]] double forecast_knot_at(std::size_t h, std::int64_t tick, std::size_t j) const noexcept {
+        return forecast_knots[interp_slot(h, tick)][j];
+    }
+
     void clear_channel(std::size_t j) noexcept {
         for (std::size_t b = 0; b < B; ++b) {
             bounds[b][j] = 0.0;
+            forecast_anchor[b][j] = numeric::kNan;
         }
         for (std::size_t s = 0; s < ISSUED_TOTAL; ++s) {
             issued[s][j] = numeric::kNan;
@@ -575,13 +626,17 @@ struct CoupledRings {
         for (std::size_t s = 0; s < INTERP_TOTAL; ++s) {
             bases[s][j] = numeric::kNan;
             blended[s][j] = numeric::kNan;
+            forecast_knots[s][j] = numeric::kNan;
         }
     }
 
     void init() noexcept {
         for (std::size_t b = 0; b < B; ++b) {
             for (std::size_t f = 0; f < F; ++f) contexts[b][f] = 0.0;
-            for (std::size_t j = 0; j < D; ++j) bounds[b][j] = 0.0;
+            for (std::size_t j = 0; j < D; ++j) {
+                bounds[b][j] = 0.0;
+                forecast_anchor[b][j] = numeric::kNan;
+            }
         }
         for (std::size_t s = 0; s < ISSUED_TOTAL; ++s) {
             for (std::size_t j = 0; j < D; ++j) issued[s][j] = numeric::kNan;
@@ -590,6 +645,7 @@ struct CoupledRings {
             for (std::size_t j = 0; j < D; ++j) {
                 bases[s][j] = numeric::kNan;
                 blended[s][j] = numeric::kNan;
+                forecast_knots[s][j] = numeric::kNan;
             }
         }
     }

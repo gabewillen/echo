@@ -12,11 +12,31 @@
 #include "echo/fft.hpp"
 #include "echo/fusion.hpp"
 #include "echo/numeric.hpp"
+#include "echo/observations.hpp"
 #include "echo/storage.hpp"
 
 namespace echo::coupled {
 
 inline constexpr std::array<double, 6> kShrinkGrid = {0.0, 0.25, 0.5, 0.75, 1.0, 1.15};
+inline constexpr double kControlSwitchFloor = 1e-6;
+inline constexpr double kControlSwitchFraction = 0.05;
+inline constexpr double kNoScaleThreshold = 1e-9;
+inline constexpr double kNoScaleRejectionGain = 1000.0;
+inline constexpr double kNoScaleRejectionFloor = 500.0;
+inline constexpr double kRejectionDataGain = 30.0;
+inline constexpr double kRejectionReferenceGain = 40.0;
+inline constexpr double kRejectionMadGain = 60.0;
+inline constexpr double kRejectionSpeedGain = 100.0;
+inline constexpr double kReferenceMadGain = 1.5;
+inline constexpr double kReferenceScaleFraction = 0.05;
+inline constexpr double kRampStepGain = 1.35;
+inline constexpr double kRampClipGain = 1.5;
+inline constexpr double kBlendRiskFraction = 0.1;
+inline constexpr double kBlendScaleFraction = 0.001;
+inline constexpr double kBlendTemperatureFloor = 1e-9;
+inline constexpr double kBlendLogitLimit = 30.0;
+inline constexpr double kMaxSinkSeed = 1e12;
+inline constexpr double kMinAdmissionRadius = 1e-9;
 
 template <std::size_t F>
 inline void shrink_weights(std::array<double, F>& weights, double cap = 6.0) noexcept {
@@ -141,27 +161,27 @@ inline std::array<double, Cfg.capacity> admit(
             const std::uint8_t rj = base.real_slot(j);
             const double spd_phys =
                 (rj != kInvalidSlot && fus.step_speed[rj] > 0.0 && base.scale[j] > 0.0)
-                    ? (fus.step_speed[rj] * base.scale[j])
+                    ? numeric::min_d(numeric::kF64Max, fus.step_speed[rj] * base.scale[j])
                     : 0.0;
             const double radius = numeric::max_d(
                 numeric::max_d(12.0 * mad63, 4.0 * ref_scale),
-                numeric::max_d(8.0 * spd_phys, 1e-9)
+                numeric::max_d(8.0 * spd_phys, kMinAdmissionRadius)
             );
-            double obs_span = (numeric::is_finite(base.low[j]) && numeric::is_finite(base.high[j]))
-                                  ? (base.high[j] - base.low[j])
-                                  : 0.0;
-            if (obs_span < 0.0) obs_span = 0.0;
+            const double obs_span =
+                (numeric::is_finite(base.low[j]) && numeric::is_finite(base.high[j]))
+                    ? (base.high[j] - base.low[j])
+                    : 0.0;
             const double data_scale = numeric::max_d(
                 numeric::max_d(obs_span, 2.0 * mad63),
                 numeric::max_d(std::fabs(loc), 2.0 * spd_phys)
             );
             double absurd_cap = 0.0;
-            if (data_scale <= 1e-9) {
-                absurd_cap = numeric::max_d(1000.0 * ref_scale, 500.0);
+            if (data_scale <= kNoScaleThreshold) {
+                absurd_cap = numeric::max_d(kNoScaleRejectionGain * ref_scale, kNoScaleRejectionFloor);
             } else {
                 absurd_cap = numeric::max_d(
-                    numeric::max_d(30.0 * data_scale, 40.0 * ref_scale),
-                    numeric::max_d(60.0 * mad63, 100.0 * spd_phys)
+                    numeric::max_d(kRejectionDataGain * data_scale, kRejectionReferenceGain * ref_scale),
+                    numeric::max_d(kRejectionMadGain * mad63, kRejectionSpeedGain * spd_phys)
                 );
             }
             locs[j] = loc;
@@ -200,14 +220,14 @@ inline std::array<double, Cfg.capacity> admit(
         }
         if (role_j == ChannelRole::Sink) {
             if (state.seed_count[j] < 21) {
-                if (std::fabs(v) > 1e12) {
+                if (std::fabs(v) > kMaxSinkSeed) {
                     state.rejected_extreme[j] += 1;
                     state.clipped[j] += 1;
                     continue;
                 }
                 state.seed_buffer[j][0] = v;
                 state.seed_count[j] = 21;
-                state.reference_scale[j] = numeric::max_d(0.05 * std::fabs(v), 0.1);
+                state.reference_scale[j] = numeric::observation_scale(v);
                 state.trusted_buffer[j][0] = v;
                 state.trusted_count[j] = 1;
                 for (std::size_t q = 0; q < 7u; ++q) state.buffer[j][q] = v;
@@ -225,8 +245,12 @@ inline std::array<double, Cfg.capacity> admit(
             state.pending_count[j] = 0;
             const double ref_scale = state.reference_scale[j];
             const double mad63 = mads[j];
-            const double new_ref = numeric::max_d(
-                numeric::max_d(ref_scale, 0.05 * std::fabs(v)), 1.5 * mad63
+            const double new_ref = numeric::min_d(
+                numeric::kF64Max,
+                numeric::max_d(
+                    numeric::max_d(ref_scale, kReferenceScaleFraction * std::fabs(v)),
+                    kReferenceMadGain * mad63
+                )
             );
             if (new_ref > ref_scale) {
                 state.reference_scale[j] = new_ref;
@@ -249,7 +273,7 @@ inline std::array<double, Cfg.capacity> admit(
             double med = 0.0;
             double mad = 0.0;
             numeric::median_and_mad<21>(state.seed_buffer[j].data(), sc, med, mad);
-            const double scale0 = numeric::max_d(0.05 * std::fabs(med), 0.1);
+            const double scale0 = numeric::observation_scale(med);
             const double tol = numeric::max_d(6.0 * mad, 1e-6 * numeric::max_d(1.0, std::fabs(med)));
             bool early_ok = false;
             if (sc < 21u) {
@@ -265,7 +289,9 @@ inline std::array<double, Cfg.capacity> admit(
                     continue;
                 }
             }
-            state.reference_scale[j] = numeric::max_d(scale0, 1.5 * mad);
+            state.reference_scale[j] = numeric::min_d(
+                numeric::kF64Max, numeric::max_d(scale0, kReferenceMadGain * mad)
+            );
             for (std::size_t k = 0; k < sc; ++k) {
                 if (std::fabs(state.seed_buffer[j][k] - med) <= tol) {
                     const std::size_t slot = static_cast<std::size_t>(state.trusted_count[j]) % 63u;
@@ -304,7 +330,7 @@ inline std::array<double, Cfg.capacity> admit(
 
         bool corroborated = false;
         for (std::size_t k = 0; k < D; ++k) {
-            if (k != j && can_drive(base.role(k), role_j) &&
+            if (k != j && can_drive(base.role(k), role_j) && fus.allows_input(j, k) &&
                 (ctrl_switched[k] || peer_shift[k])) {
                 corroborated = true;
                 break;
@@ -342,14 +368,15 @@ inline std::array<double, Cfg.capacity> admit(
                 for (std::size_t k = 0; k < D; ++k) {
                     const ChannelRole role_k = base.role(k);
                     if (k == j || base.is_binary(k) || role_k == ChannelRole::Control ||
-                        !can_drive(role_k, role_j)) {
+                        !can_drive(role_k, role_j) || !fus.allows_input(j, k)) {
                         continue;
                     }
                     if (!numeric::is_finite(base.first[k]) || base.scale[k] <= 0.0) continue;
                     const double lv = clean_in[k] ? raw[k] : fus.xhat[k];
                     if (clean_in[k]) ++n_clean;
                     if (numeric::is_finite(lv)) {
-                        const double ze = ((lv - base.first[k]) / base.scale[k]) / 3.0;
+                        const double ze =
+                            numeric::normalized_delta(lv, base.first[k], base.scale[k]) / 3.0;
                         phi_e[1u + k] = numeric::clamp_d(ze, -eq_lin_cap, eq_lin_cap);
                     }
                 }
@@ -361,20 +388,10 @@ inline std::array<double, Cfg.capacity> admit(
                         -eq_lin_cap,
                         eq_lin_cap
                     );
-                    const double z_eq = base.first[j] + base.scale[j] * (se * 3.0);
-                    const double eq_mae_phys = 3.0 * base.scale[j] * fus.eq_err[rj];
-                    const double jump_v = std::fabs(v - loc);
-                    const double err_eq = std::fabs(v - z_eq);
-                    const double eq_move = std::fabs(z_eq - loc);
-                    if (eq_skill >= 0.65 &&
-                        err_eq <= numeric::max_d(0.5 * radius, 4.0 * eq_mae_phys) &&
-                        eq_move >= 0.5 * jump_v) {
-                        eq_strong = true;
-                    }
-                    if (err_eq <= numeric::max_d(numeric::max_d(radius, 5.0 * eq_mae_phys), 0.35 * jump_v) &&
-                        eq_move >= 0.30 * jump_v) {
-                        eq_mod = true;
-                    }
+                    const double z_eq = numeric::physical_value(base.first[j], base.scale[j], se * 3.0);
+                    numeric::equilibrium_support(
+                        v, loc, z_eq, eq_skill, radius, base.scale[j], fus.eq_err[rj], eq_strong, eq_mod
+                    );
                 }
             }
         }
@@ -391,7 +408,7 @@ inline std::array<double, Cfg.capacity> admit(
             if (pc > 0u) {
                 const double p0 = state.pending_buffer[j][0];
                 const double prev_p = state.pending_buffer[j][pc - 1u];
-                const bool same_side = ((v - loc) * (p0 - loc)) > 0.0;
+                const bool same_side = (v > loc && p0 > loc) || (v < loc && p0 < loc);
                 const bool step_ok =
                     std::fabs(v - prev_p) <= numeric::max_d(0.75 * std::fabs(v - loc), 4.0 * ref_scale);
                 if (!same_side || !step_ok) pc = 0;
@@ -422,16 +439,23 @@ inline std::array<double, Cfg.capacity> admit(
             }
             state.trusted_count[j] = static_cast<std::int64_t>(pc);
             for (std::size_t q = 0; q < 7u; ++q) state.buffer[j][q] = v;
-            state.reference_scale[j] =
-                numeric::max_d(numeric::max_d(ref_scale, 0.05 * std::fabs(p_med)), 0.1 * jump);
+            state.reference_scale[j] = numeric::max_d(
+                numeric::max_d(ref_scale, kReferenceScaleFraction * std::fabs(p_med)),
+                std::fabs(numeric::scaled_delta(p_med, loc, 0.1))
+            );
             state.pending_count[j] = 0;
             out[j] = v;
             continue;
         }
 
         state.pending_count[j] = 0;
-        const double new_ref =
-            numeric::max_d(numeric::max_d(ref_scale, 0.05 * std::fabs(v)), 1.5 * mad63);
+        const double new_ref = numeric::min_d(
+            numeric::kF64Max,
+            numeric::max_d(
+                numeric::max_d(ref_scale, kReferenceScaleFraction * std::fabs(v)),
+                kReferenceMadGain * mad63
+            )
+        );
         if (new_ref > ref_scale) {
             ref_scale = new_ref;
             state.reference_scale[j] = ref_scale;
@@ -453,11 +477,12 @@ inline std::array<double, Cfg.capacity> admit(
             if (numeric::is_finite(prev1) && numeric::is_finite(prev2)) {
                 const double step1 = v - prev1;
                 const double step0 = prev1 - prev2;
-                if ((step1 * step0) > 0.0 &&
+                if (((step1 > 0.0 && step0 > 0.0) || (step1 < 0.0 && step0 < 0.0)) &&
                     std::fabs(step0) > 0.5 * r_clip &&
-                    std::fabs(step1) <= numeric::max_d(1.35 * std::fabs(step0), 1.5 * r_clip)) {
+                    std::fabs(step1) <=
+                        numeric::max_d(kRampStepGain * std::fabs(step0), kRampClipGain * r_clip)) {
                     ramp_ok = true;
-                } else if (((prev1 - med) * (v - med)) > 0.0 &&
+                } else if (((prev1 > med && v > med) || (prev1 < med && v < med)) &&
                            std::fabs(prev1 - med) > r_clip &&
                            std::fabs(step1) <= r_clip) {
                     ramp_ok = true;
@@ -496,9 +521,9 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT>
             eff_scales[j] = base.scale[j];
         } else {
             const double sp_j = (numeric::is_finite(base.low[j]) && numeric::is_finite(base.high[j]))
-                                    ? (base.high[j] - base.low[j])
+                                    ? numeric::scaled_delta(base.high[j], base.low[j], 0.15)
                                     : 0.0;
-            eff_scales[j] = numeric::max_d(base.scale[j], 0.15 * sp_j);
+            eff_scales[j] = numeric::max_d(base.scale[j], sp_j);
         }
     }
 
@@ -522,14 +547,14 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT>
         if (base.is_binary(j)) {
             x[0] = std::tanh((base.last[j] - base.first[j]) / es);
         } else {
-            x[0] = std::asinh((base.last[j] - base.first[j]) / es) / 3.0;
+            x[0] = std::asinh(numeric::normalized_delta(base.last[j], base.first[j], es)) / 3.0;
         }
         for (std::size_t k = 0; k < 6u; ++k) {
             const double v = ensemble::history_value<D>(hist, t - lags[k], j, base.last[j]);
             if (base.is_binary(j)) {
                 x[k + 1u] = std::tanh((base.last[j] - v) / es);
             } else {
-                x[k + 1u] = std::asinh((base.last[j] - v) / es) / 3.0;
+                x[k + 1u] = std::asinh(numeric::normalized_delta(base.last[j], v, es)) / 3.0;
             }
         }
         for (std::size_t k = 0; k < 7u; ++k) {
@@ -565,13 +590,15 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT>
         } else {
             ++nr;
             const double es = eff_scales[j];
-            const double level = std::asinh((base.last[j] - base.first[j]) / es) / 3.0;
+            const double level =
+                std::asinh(numeric::normalized_delta(base.last[j], base.first[j], es)) / 3.0;
             if (level > lhi) lhi = level;
             if (level < llo) llo = level;
             lsum += level;
             const double v =
                 ensemble::history_value<D>(hist, t - static_cast<std::int64_t>(base.period[j]), j, base.last[j]);
-            const double deviation = std::asinh((base.last[j] - v) / es) / 3.0;
+            const double deviation =
+                std::asinh(numeric::normalized_delta(base.last[j], v, es)) / 3.0;
             if (deviation > dhi) dhi = deviation;
             if (deviation < dlo) dlo = deviation;
             dsum += deviation;
@@ -595,7 +622,8 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT>
         if (base.is_binary(j)) {
             ans[NPOOL + j] = 2.0 * base.last[j] - 1.0;
         } else {
-            ans[NPOOL + j] = std::asinh((base.last[j] - base.first[j]) / eff_scales[j]) / 3.0;
+            ans[NPOOL + j] =
+                std::asinh(numeric::normalized_delta(base.last[j], base.first[j], eff_scales[j])) / 3.0;
         }
     }
 
@@ -616,12 +644,15 @@ template <auto Cfg, HistoryStore<Cfg.capacity> StoreT>
                                             : (2.0 * base.last[j] - 1.0);
         } else if (numeric::is_finite(state.ewma_fast[j]) && numeric::is_finite(state.ewma_slow[j])) {
             const double es = eff_scales[j];
-            const double fast_m = std::asinh((base.last[j] - state.ewma_fast[j]) / es);
-            const double slow_m = std::asinh((base.last[j] - state.ewma_slow[j]) / es);
+            const double fast_m =
+                std::asinh(numeric::normalized_delta(base.last[j], state.ewma_fast[j], es));
+            const double slow_m =
+                std::asinh(numeric::normalized_delta(base.last[j], state.ewma_slow[j], es));
             ans[NPOOL + D + j] = 0.5 * fast_m + 0.5 * slow_m;
         } else {
             const double v = ensemble::history_value<D>(hist, t - 15, j, base.last[j]);
-            ans[NPOOL + D + j] = std::asinh((base.last[j] - v) / eff_scales[j]);
+            ans[NPOOL + D + j] =
+                std::asinh(numeric::normalized_delta(base.last[j], v, eff_scales[j]));
         }
     }
     return ans;
@@ -721,6 +752,7 @@ inline void step(
 
         std::array<double, F> projection{};
         bool has_proj = false;
+        double q_phys = 0.0;
         double den = 1.0;
         std::array<double, F> proj_sink{};
         bool has_proj_sink = false;
@@ -753,7 +785,6 @@ inline void step(
                 // Replaces cpl.anchor_ring[ring, j]: identical to history[origin, j]!
                 const double anchor_then = hist.read(origin, j);
                 if (numeric::is_finite(predicted) && numeric::is_finite(anchor_then)) {
-                    const double dp = predicted - anchor_then;
                     const double dt_g = numeric::min_d(
                         60.0,
                         numeric::max_d(1.0, static_cast<double>(t) - state.gate_clock[h][j])
@@ -761,7 +792,9 @@ inline void step(
                     double ga = 1.0 - std::exp(-dt_g / g_decay_j);
                     if (lw_j < 1.0) ga *= lw_j;
                     for (std::size_t gi = 0; gi < 6u; ++gi) {
-                        const double loss = std::fabs(y - (anchor_then + kShrinkGrid[gi] * dp));
+                        const double estimate =
+                            numeric::linear_value(anchor_then, predicted, kShrinkGrid[gi]);
+                        const double loss = numeric::min_d(numeric::kF64Max, std::fabs(y - estimate));
                         if (state.gate_count[h][j] == 0) {
                             state.gate_mae[h][j][gi] = loss;
                         } else {
@@ -779,8 +812,9 @@ inline void step(
             );
             double alpha = 1.0 - std::exp(-dt_c / decay_j);
             if (lw_j < 1.0) alpha *= lw_j;
-            const double s0 = std::fabs(y - base_value);
-            const double s1 = std::fabs(y - rings.cpl.issued_at(h, origin, j));
+            const double s0 = numeric::min_d(numeric::kF64Max, std::fabs(y - base_value));
+            const double s1 =
+                numeric::min_d(numeric::kF64Max, std::fabs(y - rings.cpl.issued_at(h, origin, j)));
             if (state.counts[h][j] == 0) {
                 state.risk[h][j][0] = s0;
                 state.risk[h][j][1] = s1;
@@ -797,7 +831,7 @@ inline void step(
                     den_exo = 1.0 + CoupledHot<Cfg>::kPrecInit *
                                         numeric::dot_fixed<F>(x_exo.data(), x_exo.data());
                 }
-                double error = (y - base_value) / bound -
+                double error = numeric::normalized_delta(y, base_value, bound) -
                                numeric::dot_fixed<F>(state.weights[h][j].data(), x_exo.data());
                 error = numeric::clamp_d(error, -1.0, 1.0);
                 double step_s = CoupledHot<Cfg>::kPrecInit * (error / den_exo);
@@ -810,7 +844,10 @@ inline void step(
             } else if (role_j == ChannelRole::Sink) {
                 if (!has_proj_sink) {
                     if (!has_proj) {
-                        den = state.precision[h].rls_project(x_phys_ptr, projection.data());
+                        q_phys = state.precision[h].rls_quad(x_phys_ptr, projection.data());
+                        const double raw_den = 1.0 + q_phys;
+                        den = raw_den > numeric::kRlsDenominatorFloor ? raw_den
+                                                                      : numeric::kRlsDenominatorFloor;
                         has_proj = true;
                     }
                     proj_sink = projection;
@@ -827,7 +864,7 @@ inline void step(
                     }
                     has_proj_sink = true;
                 }
-                double error = (y - base_value) / bound -
+                double error = numeric::normalized_delta(y, base_value, bound) -
                                numeric::dot_fixed<F>(state.weights[h][j].data(), x_ctx.data());
                 error = numeric::clamp_d(error, -1.0, 1.0);
                 double step_s = error / den_sink;
@@ -839,10 +876,13 @@ inline void step(
                 state.labels[h][j] += 1;
             } else {
                 if (!has_proj) {
-                    den = state.precision[h].rls_project(x_phys_ptr, projection.data());
+                    q_phys = state.precision[h].rls_quad(x_phys_ptr, projection.data());
+                    const double raw_den = 1.0 + q_phys;
+                    den = raw_den > numeric::kRlsDenominatorFloor ? raw_den
+                                                                  : numeric::kRlsDenominatorFloor;
                     has_proj = true;
                 }
-                double error = (y - base_value) / bound -
+                double error = numeric::normalized_delta(y, base_value, bound) -
                                numeric::dot_fixed<F>(state.weights[h][j].data(), x_phys_ptr);
                 error = numeric::clamp_d(error, -1.0, 1.0);
                 double step_s = error / den;
@@ -858,7 +898,7 @@ inline void step(
         }
         if (n_upd > 0u && has_proj) {
             state.precision[h].rls_update_precision(
-                projection.data(), den, forget_sum / static_cast<double>(n_upd)
+                projection.data(), q_phys, forget_sum / static_cast<double>(n_upd)
             );
         }
     }
@@ -879,8 +919,8 @@ inline void step(
                 state.ewma_fast[j] = v_l;
                 state.ewma_slow[j] = v_l;
             } else {
-                state.ewma_fast[j] += af * (v_l - state.ewma_fast[j]);
-                state.ewma_slow[j] += as_ * (v_l - state.ewma_slow[j]);
+                state.ewma_fast[j] = numeric::linear_value(state.ewma_fast[j], v_l, af);
+                state.ewma_slow[j] = numeric::linear_value(state.ewma_slow[j], v_l, as_);
             }
         }
     }
@@ -943,12 +983,13 @@ inline void step(
     for (std::size_t j = 0; j < D; ++j) {
         double bound = 0.0;
         if (base.is_binary(j)) {
-            bound = Cfg.budget * base.scale[j];
+            bound = numeric::min_d(numeric::kF64Max, Cfg.budget * base.scale[j]);
         } else {
-            const double span_j = (numeric::is_finite(base.low[j]) && numeric::is_finite(base.high[j]))
-                                      ? (base.high[j] - base.low[j])
-                                      : 0.0;
-            bound = Cfg.budget * numeric::max_d(base.scale[j], 0.12 * span_j);
+            const double scaled_span =
+                (numeric::is_finite(base.low[j]) && numeric::is_finite(base.high[j]))
+                    ? numeric::scaled_delta(base.high[j], base.low[j], 0.12)
+                    : 0.0;
+            bound = numeric::min_d(numeric::kF64Max, Cfg.budget * numeric::max_d(base.scale[j], scaled_span));
         }
         rings.cpl.bounds[ring][j] = bound;
 
@@ -959,17 +1000,17 @@ inline void step(
                 : ((role_j == ChannelRole::Sink) ? x.data() : x_phys_now_ptr);
 
         for (std::size_t h = 0; h < H; ++h) {
-            const double candidate = static_cast<double>(base.current[11][h][j]);
+            const std::int64_t code = rings.ens.issued_scale_at(h, t, j);
+            const double candidate = numeric::unscale_forecast(
+                static_cast<double>(base.current[11][h][j]), code, numeric::kIssuedArms
+            );
             rings.cpl.base_at(h, t, j) = candidate;
             if (!numeric::is_finite(candidate)) continue;
 
-            double coupled_prediction =
-                candidate +
-                bound * numeric::clamp_d(
-                            numeric::dot_fixed<F>(state.weights[h][j].data(), x_j_ptr),
-                            -1.0,
-                            1.0
-                        );
+            const double correction = numeric::clamp_d(
+                numeric::dot_fixed<F>(state.weights[h][j].data(), x_j_ptr), -1.0, 1.0
+            );
+            double coupled_prediction = numeric::physical_value(candidate, bound, correction);
             if (base.is_binary(j)) {
                 coupled_prediction = numeric::clamp_d(coupled_prediction, 0.0, 1.0);
             }
@@ -977,19 +1018,17 @@ inline void step(
 
             double blend = 0.0;
             if (state.counts[h][j] > 0) {
+                const double r0 = state.risk[h][j][0];
+                const double r1 = state.risk[h][j][1];
                 const double temp = numeric::max_d(
-                    numeric::max_d(0.1 * state.risk[h][j][0], 0.001 * base.scale[j]),
-                    1e-9
+                    numeric::max_d(kBlendRiskFraction * r0, kBlendScaleFraction * base.scale[j]),
+                    kBlendTemperatureFloor
                 );
-                const double v = numeric::clamp_d(
-                    (state.risk[h][j][0] - state.risk[h][j][1]) / temp,
-                    -30.0,
-                    30.0
-                );
+                const double v = numeric::clamp_d((r0 - r1) / temp, -kBlendLogitLimit, kBlendLogitLimit);
                 blend = 1.0 / (1.0 + std::exp(-v));
             }
             state.current[0][h][j] = candidate;
-            double blended = candidate + blend * (coupled_prediction - candidate);
+            double blended = numeric::linear_value(candidate, coupled_prediction, blend);
             rings.cpl.blended_at(h, t, j) = blended;
 
             if (Cfg.gate_alpha > 0.0 && h > fast_idx && numeric::is_finite(base.last[j]) &&
@@ -1017,7 +1056,7 @@ inline void step(
                         if (g_f < 0.55 && g_f < g) g = g_f;
                     }
                 }
-                blended = base.last[j] + g * (blended - base.last[j]);
+                blended = numeric::linear_value(base.last[j], blended, g);
             }
             state.current[1][h][j] = blended;
         }
@@ -1025,6 +1064,27 @@ inline void step(
 
     // Phase 5: Cross-channel state fusion (receives caller's learn_weights; applies its own disturbance gate)
     fusion::step<Cfg>(std::span<const double, D>(safe), t, base, fus, learn_weights);
+
+    // Record final post-gate + fused forecast curve into forecast_ring for public residuals.
+    for (std::size_t j = 0; j < D; ++j) {
+        const double last_j = base.last[j];
+        const double fused_j = fus.xhat[j];
+        const double anchor =
+            (!base.is_binary(j) && numeric::is_finite(fused_j)) ? fused_j : last_j;
+        rings.cpl.forecast_anchor_at(t, j) = anchor;
+        const double shift = anchor - last_j;
+        const bool shift_inf = std::isinf(shift);
+        for (std::size_t h = 0; h < H; ++h) {
+            const double val = state.current[1][h][j];
+            double shifted = shift_inf ? ((val - last_j) + anchor) : (val + shift);
+            if (numeric::is_finite(shifted)) {
+                shifted = numeric::clamp_d(shifted, -numeric::kF64Max, numeric::kF64Max);
+            } else if (std::isinf(shifted)) {
+                shifted = (shifted > 0.0) ? numeric::kF64Max : -numeric::kF64Max;
+            }
+            rings.cpl.forecast_knot_at(h, t, j) = shifted;
+        }
+    }
 }
 
 // ============================================================================
@@ -1049,14 +1109,23 @@ public:
         HorizonRings<Cfg>& rings,
         HistoryStoreT history,
         PeriodScratch<>* scratch = nullptr,
-        FftT fft = {}
+        FftT fft = {},
+        observations::ObservationGuardState<Cfg>* guard = nullptr
     ) noexcept
-        : hot_(&hot), rings_(&rings), history_(history), scratch_(scratch), fft_(fft) {}
+        : hot_(&hot),
+          rings_(&rings),
+          history_(history),
+          scratch_(scratch),
+          fft_(fft),
+          guard_(guard) {}
 
     void init() noexcept {
         hot_->init();
         rings_->init();
         history_.reset();
+        if (guard_ != nullptr) {
+            guard_->init();
+        }
     }
 
     Status register_channel(std::size_t slot, ChannelKind kind = ChannelKind::Real) noexcept {
@@ -1113,6 +1182,28 @@ public:
         }
     }
 
+    Status set_inputs(std::size_t target_slot, std::uint64_t source_mask) noexcept {
+        if (target_slot >= D) return Status::InvalidSlot;
+        auto& ens = hot_->ens;
+        if (!ens.is_registered(target_slot)) return Status::SlotNotRegistered;
+        auto& fus = hot_->fus;
+        fus.input_restricted_mask |= (1ull << target_slot);
+        fus.allowed_inputs[target_slot] = source_mask & echo::detail::full_mask<D>();
+        ens.schema_generation += 1u;
+        return Status::Ok;
+    }
+
+    Status clear_inputs(std::size_t target_slot) noexcept {
+        if (target_slot >= D) return Status::InvalidSlot;
+        auto& ens = hot_->ens;
+        if (!ens.is_registered(target_slot)) return Status::SlotNotRegistered;
+        auto& fus = hot_->fus;
+        fus.input_restricted_mask &= ~(1ull << target_slot);
+        fus.allowed_inputs[target_slot] = 0ull;
+        ens.schema_generation += 1u;
+        return Status::Ok;
+    }
+
     Status retire(std::size_t slot) noexcept {
         if constexpr (Cfg.static_schema) {
             return Status::StaticSchemaImmutable;
@@ -1132,6 +1223,9 @@ public:
             ens.reset_channel(slot);
             rings_->ens.clear_channel(slot);
             history_.clear_channel(slot);
+            if (guard_ != nullptr) {
+                guard_->clear_slot(slot);
+            }
 
             cpl.reset_channel(slot);
             rings_->cpl.clear_channel(slot);
@@ -1173,6 +1267,21 @@ public:
             }
         }
         return observe_impl(timestamp, observations, learn_weights.data(), scratch_override);
+    }
+
+    void observation_faults(
+        std::span<observations::ObservationFault, D> out
+    ) const noexcept {
+        for (std::size_t j = 0; j < D; ++j) {
+            out[j] = observations::ObservationFault::None;
+        }
+        if (guard_ == nullptr) return;
+        const auto& ens = hot_->ens;
+        for (std::size_t j = 0; j < D; ++j) {
+            if (ens.is_registered(j)) {
+                out[j] = guard_->fault(j);
+            }
+        }
     }
 
     void disturbances(std::span<DisturbanceEstimate, D> out) const noexcept {
@@ -1231,6 +1340,7 @@ public:
                 const double raw_last = ens.last[j];
                 const double anchor = (a == 1u) ? fused_anchor(j) : raw_last;
                 const double shift = (a == 1u) ? (anchor - raw_last) : 0.0;
+                const bool shift_inf = (a == 1u) && std::isinf(shift);
                 if (delta_t == 0.0) {
                     out[j] = anchor;
                     continue;
@@ -1240,10 +1350,17 @@ public:
                 double result = anchor;
                 for (std::size_t h = 0; h < H; ++h) {
                     const double ht = static_cast<double>(Cfg.horizons[h]);
-                    const double hv = cpl.current[a][h][j] + shift;
+                    double hv = cpl.current[a][h][j];
+                    if (a == 1u) {
+                        hv = shift_inf ? ((hv - raw_last) + anchor) : (hv + shift);
+                        if (numeric::is_finite(hv)) {
+                            hv = numeric::clamp_d(hv, -numeric::kF64Max, numeric::kF64Max);
+                        } else if (std::isinf(hv)) {
+                            hv = (hv > 0.0) ? numeric::kF64Max : -numeric::kF64Max;
+                        }
+                    }
                     if (delta_t <= ht) {
-                        const double frac = (delta_t - prev_t) / (ht - prev_t);
-                        result = prev_v + frac * (hv - prev_v);
+                        result = numeric::segment_value(delta_t, prev_t, ht, prev_v, hv);
                         break;
                     }
                     prev_t = ht;
@@ -1267,7 +1384,17 @@ public:
             if (a == 1u) {
                 const double anchor = fused_anchor(j);
                 const double shift = anchor - raw_last;
-                p_max = numeric::is_finite(p_raw) ? (p_raw + shift) : anchor;
+                if (numeric::is_finite(p_raw)) {
+                    double shifted = std::isinf(shift) ? ((p_raw - raw_last) + anchor) : (p_raw + shift);
+                    if (numeric::is_finite(shifted)) {
+                        shifted = numeric::clamp_d(shifted, -numeric::kF64Max, numeric::kF64Max);
+                    } else if (std::isinf(shifted)) {
+                        shifted = (shifted > 0.0) ? numeric::kF64Max : -numeric::kF64Max;
+                    }
+                    p_max = shifted;
+                } else {
+                    p_max = anchor;
+                }
             } else {
                 p_max = numeric::is_finite(p_raw) ? p_raw : raw_last;
             }
@@ -1276,7 +1403,7 @@ public:
             if (!ens.is_binary(j) && rj != kInvalidSlot && numeric::is_finite(fus.obs_mean[rj])) {
                 mu_j = fus.obs_mean[rj];
             } else if (numeric::is_finite(ens.low[j]) && numeric::is_finite(ens.high[j])) {
-                mu_j = 0.5 * (ens.low[j] + ens.high[j]);
+                mu_j = numeric::midpoint(ens.low[j], ens.high[j]);
             }
             out[j] = ensemble::extrapolate_prediction<D>(
                 history_, t_now, j, delta_t, h_max, p_max, ens.period[j], mu_j, ens.is_binary(j)
@@ -1296,7 +1423,6 @@ public:
         for (std::size_t j = 0; j < D; ++j) out[j] = ForecastError{};
 
         const auto& ens = hot_->ens;
-        const auto& cpl = hot_->cpl;
         const auto& fus = hot_->fus;
         const std::int64_t t_now = ens.count - 1;
         if (t_now < 0) return Status::Ok;
@@ -1312,7 +1438,7 @@ public:
                 const double sigma_inf = channel_dispersion_for(j);
                 const double u_inf = (sigma_inf > u_max) ? sigma_inf : u_max;
                 const double tau_u = numeric::max_d(static_cast<double>(ens.period[j]), h_max);
-                const double unc = u_inf - (u_inf - u_max) * std::exp(-(delta_t - h_max) / tau_u);
+                const double unc = numeric::exponential_tail(u_max, u_inf, delta_t - h_max, tau_u);
                 out[j] = {true, false, numeric::kNan, unc, numeric::kNan};
             }
             return Status::Ok;
@@ -1324,9 +1450,11 @@ public:
         }
         const std::int64_t step_h = numeric::round_half_to_even(delta_t);
         const std::int64_t origin = t_now - step_h;
+        // Retirement invalidates shared learning contexts; surviving channels keep their curves.
         const bool origin_valid =
-            origin >= cpl.valid_since &&
+            origin >= 0 &&
             origin <= t_now &&
+            history_.has_tick(origin) &&
             (t_now - origin) < static_cast<std::int64_t>(B);
         const double max_stale = numeric::max_d(static_cast<double>(step_h), 180.0);
 
@@ -1349,28 +1477,15 @@ public:
                 continue;
             }
 
-            double uncertainty = 0.0;
-            double frac = 0.0;
-            int lo_h_idx = -1;
-            if (delta_t <= static_cast<double>(Cfg.horizons[0])) {
-                bool ok_hi = false;
-                const double u_hi = horizon_mae(0u, j, arm, ok_hi);
-                if (!ok_hi) continue;
-                frac = delta_t / static_cast<double>(Cfg.horizons[0]);
-                uncertainty = frac * u_hi;
-                lo_h_idx = -1;
-            } else {
-                bool ok_lo = false;
-                bool ok_hi = false;
-                const double u_lo = horizon_mae(hi_idx - 1u, j, arm, ok_lo);
-                const double u_hi = horizon_mae(hi_idx, j, arm, ok_hi);
-                if (!ok_lo || !ok_hi) continue;
-                const double k_lo = static_cast<double>(Cfg.horizons[hi_idx - 1u]);
-                const double k_hi = static_cast<double>(Cfg.horizons[hi_idx]);
-                frac = (delta_t - k_lo) / (k_hi - k_lo);
-                uncertainty = u_lo + frac * (u_hi - u_lo);
-                lo_h_idx = static_cast<int>(hi_idx - 1u);
-            }
+            const int lo_h_idx = static_cast<int>(hi_idx) - 1;
+            const double k_lo = (hi_idx > 0u) ? static_cast<double>(Cfg.horizons[hi_idx - 1u]) : 0.0;
+            const double k_hi = static_cast<double>(Cfg.horizons[hi_idx]);
+            bool ok_lo = true;
+            const double u_lo = (hi_idx > 0u) ? horizon_mae(hi_idx - 1u, j, arm, ok_lo) : 0.0;
+            bool ok_hi = false;
+            const double u_hi = horizon_mae(hi_idx, j, arm, ok_hi);
+            if (!ok_lo || !ok_hi) continue;
+            const double uncertainty = numeric::segment_value(delta_t, k_lo, k_hi, u_lo, u_hi);
 
             ForecastError fe{};
             fe.valid = true;
@@ -1379,24 +1494,28 @@ public:
                 const std::uint16_t orig_age = rings_->ens.age_at(origin, j);
                 if (orig_age != kAgeNan && static_cast<double>(orig_age) <= max_stale) {
                     const double v_lo =
-                        (lo_h_idx < 0)
-                            ? history_.read(origin, j)
-                            : ((arm == CoupledArm::Base)
-                                   ? rings_->cpl.base_at(static_cast<std::size_t>(lo_h_idx), origin, j)
-                                   : rings_->cpl.blended_at(static_cast<std::size_t>(lo_h_idx), origin, j));
+                        (arm == CoupledArm::Base)
+                            ? ((lo_h_idx < 0)
+                                   ? history_.read(origin, j)
+                                   : rings_->cpl.base_at(static_cast<std::size_t>(lo_h_idx), origin, j))
+                            : ((lo_h_idx < 0)
+                                   ? rings_->cpl.forecast_anchor_at(origin, j)
+                                   : rings_->cpl.forecast_knot_at(
+                                         static_cast<std::size_t>(lo_h_idx), origin, j
+                                     ));
                     const double v_hi = (arm == CoupledArm::Base)
                                             ? rings_->cpl.base_at(hi_idx, origin, j)
-                                            : rings_->cpl.blended_at(hi_idx, origin, j);
+                                            : rings_->cpl.forecast_knot_at(hi_idx, origin, j);
                     if (numeric::is_finite(v_lo) && numeric::is_finite(v_hi)) {
-                        const double y_hat = v_lo + frac * (v_hi - v_lo);
-                        const double residual = ens.last[j] - y_hat;
+                        const double y_hat = numeric::segment_value(delta_t, k_lo, k_hi, v_lo, v_hi);
+                        const double residual = numeric::scaled_delta(ens.last[j], y_hat, 1.0);
                         const double denom = numeric::max_d(
                             numeric::max_d(uncertainty, 1e-6 * ens.scale[j]),
                             1e-9
                         );
                         fe.has_residual = true;
                         fe.residual = residual;
-                        fe.z_score = residual / denom;
+                        fe.z_score = numeric::normalized_delta(residual, 0.0, denom);
                     }
                 }
             }
@@ -1431,7 +1550,9 @@ public:
                     const std::uint8_t rj = ens.real_slot(j);
                     if (rj != kInvalidSlot && fus.shadow_count[rj] > 0 &&
                         numeric::is_finite(fus.shadow_err[rj]) && fus.shadow_frz[rj] > 1e-9) {
-                        out[j] = 1.0 - fus.shadow_err[rj] / fus.shadow_frz[rj];
+                        out[j] = numeric::max_d(
+                            -numeric::kF64Max, 1.0 - fus.shadow_err[rj] / fus.shadow_frz[rj]
+                        );
                     }
                 }
             }
@@ -1450,29 +1571,21 @@ public:
             const double sigma_inf = channel_dispersion_for(j);
             if (delta_t <= h_max) {
                 if (!persist_envelope(j, hi_idx, env)) continue;
-                double u_mod = 0.0;
-                double u_pers = 0.0;
-                if (delta_t <= static_cast<double>(Cfg.horizons[0])) {
-                    bool ok_hi = false;
-                    const double u_hi = horizon_mae(0u, j, arm, ok_hi);
-                    if (!ok_hi) continue;
-                    const double frac = delta_t / static_cast<double>(Cfg.horizons[0]);
-                    u_mod = frac * u_hi;
-                    u_pers = frac * env[0];
-                } else {
-                    bool ok_lo = false;
-                    bool ok_hi = false;
-                    const double u_lo = horizon_mae(hi_idx - 1u, j, arm, ok_lo);
-                    const double u_hi = horizon_mae(hi_idx, j, arm, ok_hi);
-                    if (!ok_lo || !ok_hi) continue;
-                    const double k_lo = static_cast<double>(Cfg.horizons[hi_idx - 1u]);
-                    const double k_hi = static_cast<double>(Cfg.horizons[hi_idx]);
-                    const double frac = (delta_t - k_lo) / (k_hi - k_lo);
-                    u_mod = u_lo + frac * (u_hi - u_lo);
-                    u_pers = env[hi_idx - 1u] + frac * (env[hi_idx] - env[hi_idx - 1u]);
-                }
+                const double k_lo = (hi_idx > 0u) ? static_cast<double>(Cfg.horizons[hi_idx - 1u]) : 0.0;
+                const double k_hi = static_cast<double>(Cfg.horizons[hi_idx]);
+                bool ok_lo = true;
+                const double u_lo = (hi_idx > 0u) ? horizon_mae(hi_idx - 1u, j, arm, ok_lo) : 0.0;
+                bool ok_hi = false;
+                const double u_hi = horizon_mae(hi_idx, j, arm, ok_hi);
+                if (!ok_lo || !ok_hi) continue;
+                const double u_mod = numeric::segment_value(delta_t, k_lo, k_hi, u_lo, u_hi);
+                const double u_pers = numeric::segment_value(
+                    delta_t, k_lo, k_hi, (hi_idx > 0u) ? env[hi_idx - 1u] : 0.0, env[hi_idx]
+                );
                 const double u_base = (u_pers < sigma_inf) ? u_pers : sigma_inf;
-                out[j] = (u_base <= 1e-12) ? 0.0 : (1.0 - u_mod / u_base);
+                out[j] = (u_base <= 1e-12)
+                             ? 0.0
+                             : numeric::max_d(-numeric::kF64Max, 1.0 - u_mod / u_base);
             } else {
                 const std::size_t last_hi = H - 1u;
                 bool ok_max = false;
@@ -1480,11 +1593,14 @@ public:
                 if (!ok_max || !persist_envelope(j, last_hi, env)) continue;
                 const double b_max = (env[last_hi] < sigma_inf) ? env[last_hi] : sigma_inf;
                 const double tau_u = numeric::max_d(static_cast<double>(ens.period[j]), h_max);
-                const double decay_e = std::exp(-(delta_t - h_max) / tau_u);
                 const double u_inf = (sigma_inf > u_max) ? sigma_inf : u_max;
-                const double u_mod = u_inf - (u_inf - u_max) * decay_e;
-                const double u_base = sigma_inf - (sigma_inf - b_max) * decay_e;
-                out[j] = (u_base <= 1e-12) ? 0.0 : (1.0 - u_mod / u_base);
+                const double u_mod =
+                    numeric::exponential_tail(u_max, u_inf, delta_t - h_max, tau_u);
+                const double u_base =
+                    numeric::exponential_tail(b_max, sigma_inf, delta_t - h_max, tau_u);
+                out[j] = (u_base <= 1e-12)
+                             ? 0.0
+                             : numeric::max_d(-numeric::kF64Max, 1.0 - u_mod / u_base);
             }
         }
         return Status::Ok;
@@ -1553,16 +1669,20 @@ public:
                     out[j] = h_max;
                     continue;
                 }
-                const double denom_e = (b_max - u_max) + min_skill * (sigma_inf - b_max);
-                const double ratio_e = (min_skill * sigma_inf) / denom_e;
-                if (ratio_e >= 1.0) {
-                    out[j] = h_max;
-                } else if (ratio_e <= 0.0) {
-                    out[j] = numeric::kInf;
+                const double denom_e =
+                    numeric::min_d(sigma_inf, (b_max - u_max) + min_skill * (sigma_inf - b_max));
+                const double numerator = min_skill * sigma_inf;
+                double log_ratio = 0.0;
+                if (numerator < numeric::kF64Tiny) {
+                    log_ratio = std::log(min_skill) + std::log(sigma_inf) - std::log(denom_e);
+                } else if (numerator < 0.5 * denom_e) {
+                    log_ratio = std::log(numerator / denom_e);
                 } else {
-                    const double tau_u = numeric::max_d(static_cast<double>(ens.period[j]), h_max);
-                    out[j] = h_max - tau_u * std::log(ratio_e);
+                    const double excess = (b_max - u_max) - min_skill * b_max;
+                    log_ratio = -std::log1p(numeric::max_d(0.0, excess) / numerator);
                 }
+                const double tau_u = numeric::max_d(static_cast<double>(ens.period[j]), h_max);
+                out[j] = h_max - tau_u * numeric::min_d(0.0, log_ratio);
                 continue;
             }
 
@@ -1584,9 +1704,8 @@ public:
             double t_b = t_hi;
             double f_b = f_hi;
             if (p_lo < sigma_inf && sigma_inf < p_hi) {
-                const double frac_k = (sigma_inf - p_lo) / (p_hi - p_lo);
-                const double t_k = t_lo + frac_k * (t_hi - t_lo);
-                const double u_k = u_lo + frac_k * (u_hi - u_lo);
+                const double t_k = numeric::segment_value(sigma_inf, p_lo, p_hi, t_lo, t_hi);
+                const double u_k = numeric::segment_value(sigma_inf, p_lo, p_hi, u_lo, u_hi);
                 const double f_k = u_k - c_target * sigma_inf;
                 if (f_k <= 0.0) {
                     t_a = t_k;
@@ -1596,8 +1715,7 @@ public:
                     f_b = f_k;
                 }
             }
-            const double denom = f_b - f_a;
-            out[j] = (denom > 0.0) ? (t_a + ((-f_a) / denom) * (t_b - t_a)) : t_a;
+            out[j] = (f_b > f_a) ? numeric::segment_value(0.0, f_a, f_b, t_a, t_b) : t_a;
         }
         return Status::Ok;
     }
@@ -1625,6 +1743,27 @@ public:
         std::array<fusion::ChannelHold, D> empty_holds{};
         return make_rollout(
             std::span<const fusion::ChannelHold, D>(empty_holds), out_cursor, include_disturbance
+        );
+    }
+
+    [[nodiscard]] Status linearize(
+        std::span<const fusion::ChannelHold, D> holds,
+        fusion::LinearizedDynamics<Cfg>& out,
+        bool include_disturbance = true
+    ) const noexcept {
+        if (hot_->ens.has_timestamp == 0) return Status::NotReady;
+        return fusion::linearize_dynamics<Cfg>(
+            hot_->fus, hot_->ens.count - 1, hot_->ens, holds, out, include_disturbance
+        );
+    }
+
+    [[nodiscard]] Status linearize(
+        fusion::LinearizedDynamics<Cfg>& out,
+        bool include_disturbance = true
+    ) const noexcept {
+        std::array<fusion::ChannelHold, D> empty_holds{};
+        return linearize(
+            std::span<const fusion::ChannelHold, D>(empty_holds), out, include_disturbance
         );
     }
 
@@ -1769,6 +1908,18 @@ public:
     [[nodiscard]] HorizonRings<Cfg>& rings() noexcept { return *rings_; }
     [[nodiscard]] const HistoryStoreT& history() const noexcept { return history_; }
     [[nodiscard]] HistoryStoreT& history() noexcept { return history_; }
+    [[nodiscard]] const observations::ObservationGuardState<Cfg>* observation_guard() const noexcept {
+        return guard_;
+    }
+    [[nodiscard]] observations::ObservationGuardState<Cfg>* observation_guard() noexcept {
+        return guard_;
+    }
+    void set_guard_while_frozen(bool enabled) noexcept {
+        guard_while_frozen_ = enabled;
+    }
+    [[nodiscard]] bool guard_while_frozen() const noexcept {
+        return guard_while_frozen_;
+    }
 
 private:
     Status observe_impl(
@@ -1795,6 +1946,19 @@ private:
                 return Status::InvalidArgument;
             }
             raw[j] = v;
+        }
+
+        if (guard_ != nullptr) {
+            observations::screen<Cfg>(
+                *guard_,
+                std::span<double, D>(raw),
+                ens.count,
+                ens,
+                history_,
+                learn_weights,
+                &hot_->fus,
+                guard_while_frozen_
+            );
         }
 
         bool any_learn = (learn_weights == nullptr);
@@ -1834,6 +1998,9 @@ private:
         step<Cfg>(
             std::span<const double, D>(raw), ens.count, *hot_, *rings_, history_, learn_weights
         );
+        if (guard_ != nullptr) {
+            guard_->record_ages(ens.count, ens);
+        }
         ens.timestamp = timestamp;
         ens.has_timestamp = 1;
         ens.count += 1;
@@ -1873,12 +2040,12 @@ private:
             const double r0 = cpl.risk[hi][j][0];
             const double r1 = cpl.risk[hi][j][1];
             const double temp = numeric::max_d(
-                numeric::max_d(0.1 * r0, 0.001 * ens.scale[j]),
-                1e-9
+                numeric::max_d(kBlendRiskFraction * r0, kBlendScaleFraction * ens.scale[j]),
+                kBlendTemperatureFloor
             );
-            const double v = numeric::clamp_d((r0 - r1) / temp, -30.0, 30.0);
+            const double v = numeric::clamp_d((r0 - r1) / temp, -kBlendLogitLimit, kBlendLogitLimit);
             const double blend = 1.0 / (1.0 + std::exp(-v));
-            return (1.0 - blend) * r0 + blend * r1;
+            return numeric::min_d(numeric::kF64Max, (1.0 - blend) * r0 + blend * r1);
         }
         return 0.0;
     }
@@ -1913,6 +2080,8 @@ private:
     [[no_unique_address]] HistoryStoreT history_;
     PeriodScratch<>* scratch_;
     [[no_unique_address]] FftT fft_;
+    observations::ObservationGuardState<Cfg>* guard_;
+    bool guard_while_frozen_ = false;
 };
 
 } // namespace echo::coupled

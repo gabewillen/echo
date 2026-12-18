@@ -35,21 +35,28 @@ class OwningCoupledForecaster {
         std::unique_ptr<HorizonRings<Cfg>> rings;
         std::unique_ptr<HistoryRing<Cfg>> history;
         std::unique_ptr<PeriodScratch<>> scratch;
+        std::unique_ptr<observations::ObservationGuardState<Cfg>> guard;
     };
 
 public:
     // Allocates and init()s a forecaster; nullptr on allocation failure.
     [[nodiscard]] static std::unique_ptr<OwningCoupledForecaster> create(
         bool enable_period_detection = true,
-        FftT fft = {}
+        FftT fft = {},
+        bool enable_observation_guard = false
     ) noexcept {
         Arenas a{
             detail::nothrow_value_new<HotState<Cfg>>(),
             detail::nothrow_value_new<HorizonRings<Cfg>>(),
             detail::nothrow_value_new<HistoryRing<Cfg>>(),
             enable_period_detection ? detail::nothrow_value_new<PeriodScratch<>>() : nullptr,
+            enable_observation_guard
+                ? detail::nothrow_value_new<observations::ObservationGuardState<Cfg>>()
+                : nullptr,
         };
-        if (!a.hot || !a.rings || !a.history || (enable_period_detection && !a.scratch)) {
+        if (!a.hot || !a.rings || !a.history ||
+            (enable_period_detection && !a.scratch) ||
+            (enable_observation_guard && !a.guard)) {
             return nullptr;
         }
         auto* raw = new (std::nothrow) OwningCoupledForecaster(static_cast<Arenas&&>(a), fft);
@@ -65,11 +72,17 @@ public:
             detail::nothrow_copy_new(*rings_),
             detail::nothrow_copy_new(*history_),
             scratch_ ? detail::nothrow_value_new<PeriodScratch<>>() : nullptr,
+            guard_ ? detail::nothrow_copy_new(*guard_) : nullptr,
         };
-        if (!a.hot || !a.rings || !a.history || (scratch_ && !a.scratch)) {
+        if (!a.hot || !a.rings || !a.history ||
+            (scratch_ && !a.scratch) ||
+            (guard_ && !a.guard)) {
             return nullptr;
         }
         auto* raw = new (std::nothrow) OwningCoupledForecaster(static_cast<Arenas&&>(a), fft_);
+        if (raw != nullptr) {
+            raw->forecaster_.set_guard_while_frozen(forecaster_.guard_while_frozen());
+        }
         return std::unique_ptr<OwningCoupledForecaster>(raw);
     }
 
@@ -90,13 +103,17 @@ private:
           rings_(static_cast<std::unique_ptr<HorizonRings<Cfg>>&&>(a.rings)),
           history_(static_cast<std::unique_ptr<HistoryRing<Cfg>>&&>(a.history)),
           scratch_(static_cast<std::unique_ptr<PeriodScratch<>>&&>(a.scratch)),
+          guard_(static_cast<std::unique_ptr<observations::ObservationGuardState<Cfg>>&&>(a.guard)),
           fft_(fft),
-          forecaster_(*hot_, *rings_, RamHistoryStore<Cfg>(*history_), scratch_.get(), fft_) {}
+          forecaster_(
+              *hot_, *rings_, RamHistoryStore<Cfg>(*history_), scratch_.get(), fft_, guard_.get()
+          ) {}
 
     std::unique_ptr<HotState<Cfg>> hot_;
     std::unique_ptr<HorizonRings<Cfg>> rings_;
     std::unique_ptr<HistoryRing<Cfg>> history_;
     std::unique_ptr<PeriodScratch<>> scratch_;
+    std::unique_ptr<observations::ObservationGuardState<Cfg>> guard_;
     [[no_unique_address]] FftT fft_;
     coupled::CoupledForecaster<Cfg, RamHistoryStore<Cfg>, FftT> forecaster_;
 };

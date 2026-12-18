@@ -1,6 +1,13 @@
 # ECHO Benchmarks
 
-Every benchmark in this document evaluates `echo.CoupledForecaster` **out of the box** — zero pretraining, zero domain hints, zero sensor-name rules, and zero per-dataset hyperparameter tuning. All public-dataset, synthetic, stress, control, and scaling scripts under [`benchmarks/`](benchmarks/) are 100% reproducible.
+The public-data benchmarks evaluate `echo.CoupledForecaster` without pretraining
+or per-dataset tuning. The synthetic scenarios also test explicit channel roles,
+actuator limits and known external inputs. The [benchmark scripts](benchmarks/)
+specify their datasets, seeds and scoring windows. Runtime depends on hardware,
+the Python environment and system load. Each suite reports a snapshot.
+Sections 3 and 4C use the December 11, 2026 public-data and stress runs.
+The other suites and the combined control dashboard are separate snapshots
+and may give different values from a rerun of the current package.
 
 ---
 
@@ -71,7 +78,8 @@ All **7/7 public datasets are net positive** — and ECHO beats unguarded `Onlin
 
 ### Online History-Length Learning Curve (Mean 6-Horizon Coupled Gain vs. Persistence)
 
-Strictly online with zero pretraining — forecast accuracy climbs monotonically as ECHO accumulates history from 500 to 11,500 steps:
+The last window outperforms the first on all four datasets. Intermediate
+windows vary, particularly on Jena Weather.
 
 | Dataset | Cadence | `500–1.5k` steps | `1.5k–3k` steps | `3k–5k` steps | `5k–8k` steps | `8k–11k+` steps |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -82,48 +90,88 @@ Strictly online with zero pretraining — forecast accuracy climbs monotonically
 
 ---
 
-## 3. Rolling-Origin Public Sensor Blackouts (80 Non-Overlapping Windows, 5 Baselines)
+## 3. Rolling-Origin Public Sensor Blackouts
 
-To prevent single-window cherry-picking, every public dataset target is evaluated across **5 evenly spaced, non-overlapping rolling origins** (`16 targets × 5 origins = 80 real-world blackout windows`). At each origin, the causal forecaster is forked (`deepcopy`) and evaluated head-to-head against:
+ECHO had lower mean absolute error (MAE) than the frozen reading in
+**69/80** windows and online recursive least squares (RLS) in **55/80**.
+It improved mean MAE over the frozen reading in **14/16 cases**. The
+unweighted mean of the 16 reported gains was **+59.2%**.
 
-1. **Frozen (LOCF)** — last observed value hold (`arm="base"`)
-2. **Seasonal Naive** — observed value one physical diurnal cycle earlier
-3. **Online RLS (static)** — standard online L2-regularized cross-channel linear regression (no dynamics, no admission gate, no asymmetric bounds)
-4. **Offline Batch Ridge (ref)** — closed-form L2 ridge fit on the entire warmup window using only the channels that stay live during the blackout (oracle static linear upper bound)
-5. **ECHO Fused** — `predict(0.0, arm="coupled")`
+The [benchmark](benchmarks/public_datasets.py) uses seven public datasets.
+Each case has five non-overlapping windows. Some cases share a target and
+time range but hide different sets of channels. At each origin the benchmark
+copies the online models after training on the preceding observations. The
+hidden channels stay unavailable throughout the window.
 
-![Rolling-Origin Public Sensor Blackout Benchmarks](docs/charts/public_datasets_gains.svg)
+ECHO uses the coupled estimate at the current tick. The four baselines
+are the frozen reading, the last available pre-window daily cycle, online
+RLS and batch ridge regression. Ridge uses the preceding data and only
+those predictors that stay available during the blackout.
 
-![Real Public Sensor Blackout Trajectories](docs/charts/public_blackout_traces.svg)
+![Gains and wins against the frozen reading](docs/charts/public_datasets_gains.svg)
 
-| Domain | Target & Blackout (`5` windows) | Cadence | Frozen MAE | Seasonal MAE | Online RLS MAE | Batch Ridge (ref) | ECHO Fused (Mean ± Std) | Gain vs Frozen | Win Rate | Pearson `r` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wind Turbine | HF Wind SCADA: Gen Air A (60h) | 10m | 14.37 °C | 15.25 °C | 2.71 °C | 0.70 °C | **0.74 ± 0.13 °C** | **+94.9%** | 5/5 | +0.99 |
-| Power Grid | ETTm1: High Load `HUFL` (5d) | 15m | 4.31 MW | 2.04 MW | 0.71 MW | 0.24 MW | **0.27 ± 0.02 MW** | **+93.7%** | 5/5 | +0.99 |
-| Server Ops | eBay PSM: `metric_4` (10h) | 1m | 0.09 u | 0.03 u | **0.01 u** | 0.01 u | **0.01 ± 0.00 u** | **+89.8%** | 5/5 | +0.98 |
-| Meteorology | Jena Met: RH (60h, 5 inst) | 10m | 18.02 % | 12.85 % | 4.11 % | 1.92 % | **1.97 ± 0.42 %** | **+89.1%** | 5/5 | +0.99 |
-| Meteorology | Jena Met: Temp (60h, 5 inst) | 10m | 3.53 °C | 2.75 °C | 1.34 °C | 0.44 °C | **0.44 ± 0.09 °C** | **+87.5%** | 5/5 | +0.99 |
-| Air Quality | UCI AirQ: Benzene `C6H6` (10d) | 1h | 6.02 ug | 4.95 ug | **0.85 ug** | 0.96 ug | **1.08 ± 0.32 ug** | **+82.1%** | 5/5 | +0.96 |
-| Wind Turbine | HF Wind SCADA: Both Gen A+B (60h) | 10m | 14.37 °C | 15.25 °C | 6.40 °C | 1.84 °C | **2.88 ± 0.85 °C** | **+80.0%** | 5/5 | +0.93 |
-| Building | Belgian House: Living `T2` (60h) | 10m | 1.34 °C | 0.98 °C | 0.53 °C | 0.39 °C | **0.44 ± 0.13 °C** | **+67.2%** | 5/5 | +0.90 |
-| Building RH | Belgian House: Kitchen `RH_1` (60h) | 10m | 2.55 % | 3.05 % | 1.27 % | 0.79 % | **0.95 ± 0.28 %** | **+62.8%** | 4/5 | +0.61 |
-| Server Ops | eBay PSM: `metric_12` (10h) | 1m | 0.01 u | 0.00 u | **0.00 u** | 0.00 u | **0.00 ± 0.00 u** | **+62.4%** | 5/5 | +0.80 |
-| Wind Turbine | HF Wind SCADA: Hub Temp (60h) | 10m | 3.72 °C | 3.99 °C | 1.66 °C | 1.41 °C | **1.59 ± 0.70 °C** | **+57.2%** | 4/5 | +0.68 |
-| Building | Belgian House: 3 rooms `T1–T3` (60h) | 10m | 1.34 °C | 0.98 °C | 0.90 °C | 0.45 °C | **0.60 ± 0.13 °C** | **+55.5%** | 4/5 | +0.76 |
-| Air Quality | UCI AirQ: NOx (10d) | 1h | 159.07 ppb | 144.28 ppb | **85.91 ppb** | 85.23 ppb | **129.61 ± 66.44 ppb** | **+18.5%** | 4/5 | +0.74 |
-| Indoor CO₂ | UCI Office: CO₂ (8h, workdays+wknd) | 1m | 96.16 ppm | 292.66 ppm | 198.00 ppm | 201.84 ppm | **78.36 ± 113.19 ppm** | **+18.5%** | 2/5 | +0.41 |
-| Power Grid | ETTm1: Oil Temp `OT` (5d)\* | 15m | 4.03 °C | **3.81 °C** | 6.29 °C | 5.77 °C | **4.10 ± 1.39 °C** | -1.8% *(safe)* | 3/5 | +0.16 |
-| Indoor CO₂ | UCI Office: Temp (8h) | 1m | **0.49 °C** | 0.79 °C | 0.68 °C | 0.89 °C | **0.57 ± 0.51 °C** | -15.9% | 1/5 | +0.51 |
+![Sampled trajectories from the first origin of four cases](docs/charts/public_blackout_traces.svg)
 
-- **Overall across 80 rolling windows:** ECHO beats Frozen in **67/80 (83.8%)** windows (**14/16 targets positive**, mean gain **`+58.8%`**) and beats static Online RLS in **54/80 (67.5%)** windows — tying or matching the offline oracle `Batch Ridge` on `Jena Temp` (`0.44°C`), `Jena RH` (`1.97%` vs. `1.92%`), `ETTm1 HUFL` (`0.27` vs. `0.24 MW`), and `HF Wind Gen Air A` (`0.74` vs. `0.70°C`), and now beating Online RLS on `HF Wind Hub Temp` (`1.59°C` vs. `1.66°C`) while still crushing Online RLS on actuated/dynamic systems and spike-corrupted streams.
-- \* On **ETTm1 Oil Temp (`OT`)**, transformer oil temperature is strongly driven by ambient outdoor weather (absent from ETTm1's load-only columns); static regressors degrade sharply (`Batch Ridge 5.77°C`, `Online RLS 6.29°C`), while ECHO's online shadow-blackout predictability gate automatically shrinks propagation toward safe persistence (`4.08°C`, `-1.3%` vs. Frozen `4.03°C`, winning `3/5` windows).
-- **No algebraic clones:** Derived columns are stripped before training (Jena keeps only 5 physical instruments `p, T, Tdew, rh, wv`; UCI Occupancy drops derived `HumidityRatio`; UCI Appliances drops synthetic `rv1, rv2`).
+Errors are means of the five window MAEs in the listed units. The ± value
+is the population standard deviation of ECHO's window MAEs. Gain is
+`100 × (1 − mean ECHO MAE / mean frozen MAE)`, calculated before rounding.
+Wins count windows with strictly lower MAE. Pearson’s `r` is the mean
+within-window correlation between ECHO and the hidden target.
+
+| Case | Cadence | Outage | Unit | Frozen | Seasonal | RLS | Ridge | ECHO MAE ± SD | Gain | Wins vs frozen | Wins vs RLS | Pearson `r` |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wind SCADA, generator air A | 10m | 60 h | °C | 14.3700 | 15.2498 | 2.7066 | 0.7032 | 0.7278 ± 0.1215 | +94.9% | 5/5 | 5/5 | +0.986 |
+| ETTm1, high load (HUFL) | 15m | 5 d | MW | 4.3057 | 2.0448 | 0.7092 | 0.2355 | 0.2625 ± 0.0209 | +93.9% | 5/5 | 5/5 | +0.989 |
+| eBay PSM, metric_4 | 1m | 10 h | u | 0.0857 | 0.0284 | 0.0121 | 0.0062 | 0.0087 ± 0.0016 | +89.9% | 5/5 | 3/5 | +0.983 |
+| Jena, relative humidity | 10m | 60 h | %RH | 18.0229 | 12.8463 | 4.1088 | 1.9221 | 1.9691 ± 0.4216 | +89.1% | 5/5 | 5/5 | +0.992 |
+| Jena, temperature | 10m | 60 h | °C | 3.5277 | 2.7511 | 1.3355 | 0.4415 | 0.4411 ± 0.0902 | +87.5% | 5/5 | 5/5 | +0.989 |
+| UCI Air Quality, benzene | 1h | 10 d | ug | 6.0160 | 4.9460 | 0.8534 | 0.9591 | 1.0338 ± 0.3024 | +82.8% | 5/5 | 2/5 | +0.972 |
+| Wind SCADA, generator air A with B also hidden | 10m | 60 h | °C | 14.3700 | 15.2498 | 6.3975 | 1.8394 | 3.1247 ± 1.0601 | +78.3% | 5/5 | 5/5 | +0.926 |
+| Belgian house, living room T2 | 10m | 60 h | °C | 1.3375 | 0.9778 | 0.5291 | 0.3872 | 0.4373 ± 0.1365 | +67.3% | 5/5 | 4/5 | +0.895 |
+| Belgian house, kitchen RH_1 | 10m | 60 h | %RH | 2.5455 | 3.0495 | 1.2744 | 0.7919 | 0.8671 ± 0.2304 | +65.9% | 5/5 | 4/5 | +0.655 |
+| eBay PSM, metric_12 | 1m | 10 h | u | 0.0065 | 0.0048 | 0.0017 | 0.0011 | 0.0025 ± 0.0003 | +62.2% | 5/5 | 0/5 | +0.797 |
+| Wind SCADA, hub temperature | 10m | 60 h | °C | 3.7213 | 3.9900 | 1.6630 | 1.4064 | 1.5214 ± 0.1639 | +59.1% | 5/5 | 2/5 | +0.817 |
+| Belgian house, T2 with T1 and T3 also hidden | 10m | 60 h | °C | 1.3375 | 0.9778 | 0.8980 | 0.4512 | 0.5945 ± 0.1129 | +55.6% | 5/5 | 3/5 | +0.734 |
+| UCI Air Quality, NOx | 1h | 10 d | ppb | 159.0741 | 144.2826 | 85.9146 | 85.2323 | 123.4229 ± 59.1018 | +22.4% | 4/5 | 0/5 | +0.791 |
+| UCI Office, CO₂ | 1m | 8 h | ppm | 96.1571 | 292.6649 | 197.9957 | 201.8419 | 77.9440 ± 114.8916 | +18.9% | 2/5 | 5/5 | +0.413 |
+| ETTm1, oil temperature (OT) | 15m | 5 d | °C | 4.0321 | 3.8082 | 6.2924 | 5.7747 | 4.2250 ± 1.3774 | -4.8% | 2/5 | 4/5 | +0.079 |
+| UCI Office, temperature | 1m | 8 h | °C | 0.4892 | 0.7851 | 0.6787 | 0.8897 | 0.5698 ± 0.5084 | -16.5% | 1/5 | 3/5 | +0.448 |
+
+<details>
+<summary>Mean of the five window RMSEs in the same units</summary>
+
+| Case | Frozen | RLS | ECHO |
+| --- | ---: | ---: | ---: |
+| Wind SCADA, generator air A | 18.3706 | 3.2176 | 0.9855 |
+| ETTm1, high load (HUFL) | 5.0240 | 0.8645 | 0.3790 |
+| eBay PSM, metric_4 | 0.0980 | 0.0144 | 0.0106 |
+| Jena, relative humidity | 21.1901 | 4.8841 | 2.4161 |
+| Jena, temperature | 4.3712 | 1.5336 | 0.5756 |
+| UCI Air Quality, benzene | 7.7333 | 1.1363 | 1.6825 |
+| Wind SCADA, generator air A with B also hidden | 18.3706 | 7.4321 | 4.4576 |
+| Belgian house, living room T2 | 1.5655 | 0.6097 | 0.5442 |
+| Belgian house, kitchen RH_1 | 3.0327 | 1.5512 | 1.2525 |
+| eBay PSM, metric_12 | 0.0081 | 0.0023 | 0.0035 |
+| Wind SCADA, hub temperature | 4.7340 | 2.0409 | 1.9459 |
+| Belgian house, T2 with T1 and T3 also hidden | 1.5655 | 1.0326 | 0.7451 |
+| UCI Air Quality, NOx | 198.4041 | 114.6643 | 161.6346 |
+| UCI Office, CO₂ | 115.2155 | 230.7341 | 93.2950 |
+| ETTm1, oil temperature (OT) | 4.6522 | 7.0093 | 4.8058 |
+| UCI Office, temperature | 0.6476 | 0.7248 | 0.7428 |
+
+</details>
+
+ECHO lost to the frozen reading on average for oil temperature and office
+temperature. The office CO₂ case illustrates why the table also reports wins.
+ECHO reduced mean error by 18.9% but won just two of the five windows.
 
 ---
 
 ## 4. Multi-Domain Synthetic Systems, Closed-Loop Control & Stress Suite
 
-Static linear regression (`Online RLS`) excels on static algebraic correlations, but breaks down on **integrator dynamics, binary actuators, simultaneous multi-sensor blackouts, closed-loop feedback control, and sensor spikes**. Here ECHO beats Online RLS in **9/9 synthetic domains**, **2/2 closed-loop control schedules**, and **14.8× on adversarial spike stress**.
+In these simulations, ECHO had lower MAE than online RLS in nine synthetic
+domains and both closed-loop schedules. Section 4C reports the spike test
+separately.
 
 ![Closed-Loop Control, Stress Resilience, Multi-Domain and Scaling Dashboard](docs/charts/control_stress_perf.svg)
 
@@ -154,17 +202,105 @@ Static `Online RLS` catastrophically overheats (`10.38°F` / `5.34°F` MAE) beca
 
 ### 4C. Adversarial Spikes, Multi-Sensor Degradation & Cold-Start Warmup
 
-- **Adversarial Spike Injection (272 injected `100σ` live spikes + `1e6` post-outage return spike):**
-  - Frozen: `1.038 °C` MAE · Unprotected Online RLS: `1.833 °C` MAE (max `5.8 °C`) · **ECHO Fused: `0.126 °C` MAE (max `0.43 °C`, 14.5× better than RLS)**.
-  - Post-outage `1e6` return spike rejected: **`True`** · Legitimate post-outage recovery error: **`0.0000 °C`** (0-step lag).
-- **Simultaneous Failure Degradation (6-cell Li-ion pack):** `1/6` dead `+89.3%` → `2/6` `+90.4%` → `3/6` `+88.8%` → `4/6` `+91.2%` → `5/6` `+86.6%` → `6/6` cells dead `+51.5%` → **all 8 real sensors dead (binary load + fan only): `+70.7%`**.
-- **Warmup Sample Efficiency:** `60` steps `0.0%` (cold) → `150` steps `+73.7%` → `300` steps `+89.2%` → `600` steps `+95.5%` → `1,500` steps `+97.1%`.
+The [stress test](benchmarks/stress_tests.py) injected 272 spikes.
+ECHO's MAE was **0.1271 °C**, compared with 1.0379 °C for the frozen reading
+and 1.8331 °C for online RLS. RLS had 14.4 times ECHO's error. ECHO rejected
+the post-outage spike of `1e6` and recovered on the next valid reading.
+
+| Hidden sensors | 1 cell | 2 cells | 3 cells | 4 cells | 5 cells | 6 cells | All 8 real sensors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gain vs frozen | +89.2% | +90.2% | +88.6% | +90.9% | +86.3% | +51.6% | +76.9% |
+
+| Warmup steps | 60 | 150 | 300 | 600 | 1,500 | 3,000 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gain vs frozen | 0.0% | +73.7% | +88.7% | +95.3% | +97.1% | +92.3% |
+
+### 4D. Causal roles, 2026-12-11
+
+The synthetic runs in sections 4D and 4E use Python 3.13.0, NumPy 2.5.3 and Numba
+0.67.0 on arm64. Each row compares a declared role against the default role
+for the channel's type. Lower is better for each metric.
+
+| Scenario and metric | Explicit role | Default role |
+| --- | ---: | ---: |
+| Downstream setpoint, maximum feedback into state at 120 steps | 0.0000 | 2.1270 |
+| External driver, maximum reverse feedback at 120 steps | 0.0000 | 1.1564 |
+| External driver, conditioned rollout MAE at 120 steps | 2.6990 | 2.6107 |
+| Continuously varying control, counterfactual MAE at 40 steps | 0.2560 | 4.1600 |
+| Binary external input, tracking MAE during an outage | 0.4397 | 0.5112 |
+
+The `sink` and `exogenous` assignments removed reverse feedback in these
+scenarios. The default role still gave slightly lower conditioned rollout
+error for the external driver.
+
+### 4E. Predictive control and disturbance learning, 2026-12-11
+
+After 420 training steps on a 12-channel simulated system, both controllers
+start from the same state, with the same noise sequence, three-step minimum
+dwell and cooldown, and at most three active controls. The planner receives
+25 steps of future targets and external inputs. The reactive controller uses
+the current target. Each run covers 120 steps across five state channels.
+
+| Metric | ECHO plan | Reactive controller |
+| --- | ---: | ---: |
+| Tracking MAE | 1.0957 | 1.0851 |
+| Mean overshoot | 0.1647 | 0.1661 |
+| Control switches | 65 | 109 |
+| Observed upper-bound violations across 600 state samples | 9 | 37 |
+| Sum of bound excesses | 1.2955 | 15.7763 |
+
+The planner switched less often and reduced observed violations. Its
+tracking MAE was slightly higher. Bounds on simulated trajectories do not
+guarantee the corresponding measured states stay within bounds.
+
+The second experiment trains two identical models for 360 steps and adds
+an unobserved drift of −0.22 per step for 45 steps. The baseline clears the
+detector count, probability and drift before each update through recovery.
+**Both models use `include_disturbance=False` for every scored rollout.**
+This isolates differences in learned dynamics from direct drift projection.
+
+| Metric | Automatic gating | Detector reset |
+| --- | ---: | ---: |
+| Relative change in rate weights after 45 disturbed steps | 2.48% | 62.63% |
+| Active-event MAE, 15 future steps after the 21st disturbed sample | 1.3017 | 1.0230 |
+| Recovery MAE after 20 clean samples, 30 steps for each binary command | 0.3946 | 0.6627 |
+
+Gating preserved the learned weights and improved recovery in this run.
+The baseline adapted more to the ongoing drift and had lower error during
+the event. Default rollouts can project a constant probability-weighted
+drift, so their active-event errors may differ from these measurements.
 
 ---
 
 ## 5. Runtime Latency, Throughput, Memory & Checkpoint Scaling
 
-Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d ∈ {8, 16, 32, 64}` (`benchmarks/perf_scaling.py`):
+### Default array storage, 2026-12-11
+
+These measurements use `CoupledForecaster(capacity=d)` on arm64 with Python
+3.13.0 and NumPy 2.5.3. NumPy and Numba use the same number of bytes at
+each capacity. `state_bytes` counts model arrays and excludes interpreter
+overhead, temporary allocations and compressed checkpoints.
+
+| Capacity | `state_bytes` | MiB | Scale codes, bytes | Issued coupled curves, bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 4,330,200 | 4.13 | 184,704 | 215,488 |
+| 16 | 8,629,928 | 8.23 | 369,408 | 430,976 |
+| 32 | 18,246,216 | 17.40 | 738,816 | 861,952 |
+| 64 | 44,986,760 | 42.90 | 1,477,632 | 1,723,904 |
+
+The totals include both columns on the right. The ensemble forecast
+buffers store float32 values and one eight-byte integer per
+origin, horizon and slot. The integer packs a separate scale for each arm
+so very small and very large values can share a forecast row. With six
+default horizons and 481 origins, the scale codes use
+`8 × 6 × 481 = 23,088` bytes per allocated slot. The coupled residual
+history holds the fused anchor and six final forecast knots in float64,
+using `8 × 7 × 481 = 26,936` bytes per slot.
+
+### Scaling benchmark recorded 2026-11-29
+
+The table records the Apple Silicon measurements published in revision
+`3e585a9` (`arm64`, Python 3.13, NumPy 2.x).
 
 | Capacity `d` | Backend | `observe()` p50 | `observe()` p95 | Throughput | `predict(0)` | `predict_from()` | Held RAM | `.npz` Checkpoint |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -181,15 +317,15 @@ Measured on Apple Silicon (`arm64`, Python 3.13, NumPy 2.x) across capacities `d
 
 ## 6. Known Limitations & Failure Modes
 
-1. **Confirmation Lag on Uncorroborated Step-Regime Transitions:** ECHO's admission gate (`admit()`) blocks isolated or simultaneous 1-tick `100σ` spikes and stuck `1e6` sentinels (`14.5×` better than unprotected RLS under 272 spikes), and re-anchors in **1–2 ticks** when live peer sensors or binary actuators corroborate a physical shift (or **5 consecutive coherent ticks** when a single sensor shifts uncorroborated).
-2. **Unobserved External Drivers:** When a dead sensor is governed primarily by an unmeasured external variable (e.g. `ETTm1` transformer oil temperature driven by ambient weather missing from the dataset), no cross-channel regressor can recover the missing driver; ECHO's online shadow-blackout predictability gate detects the low cross-channel skill and shrinks safely toward persistence (`-1.8%` vs. Frozen, compared to `-43%` / `-56%` for Batch Ridge / Online RLS).
-3. **Noisy Moderate-Skill Static Gas Arrays (`UCI AirQ NOx`):** While ECHO's dynamic unactuated equilibrium blending matches offline `Batch Ridge` on high-skill arrays (`Jena Temp/RH`, `ETTm1 HUFL`, `HF Wind Gen A`) and cuts `UCI AirQ Benzene` MAE to `1.08 ug (+82.1%)`, on noisier moderate-skill gas correlations (`UCI AirQ NOx`) a dedicated static `Online RLS` regressor still edges ECHO (`85.9` vs. `129.6 ppb`).
-4. **Channel Capacity Scaling (`O(d³)` fusion precision):** While coupled precision is shared per horizon (`O(d²)`) and held RAM is compact (`3.8 MB` at `d=8`, `15.9 MB` at `d=32`, `39.8 MB` at `d=64`), per-channel fusion precision still scales as `O(d³)`, so ECHO is designed for edge/zone telemetry systems with `d ≤ 128` channels, not thousands of channels.
+1. **Delayed admission.** A real shift can initially resemble a faulty reading. Without corroboration from other channels, the admission gate can withhold valid measurements. The spike result in section 4C covers the injected pattern only.
+2. **Missing predictors.** ETTm1 omits ambient weather. For oil temperature, ECHO averaged 4.2250 °C MAE against 4.0321 °C for the frozen reading (-4.8% gain, 2/5 wins). Seasonal persistence performed best at 3.8082 °C.
+3. **Static correlations.** On UCI Air Quality NOx, ECHO improved over the frozen reading by 22.4%, but online RLS had lower MAE in all five windows. RLS averaged 85.9146 ppb and ECHO 123.4229 ppb.
+4. **Channel capacity.** Coupled precision is shared per horizon and grows as `O(d²)`. Per-channel fusion precision grows as `O(d³)`. Use `max_capacity` to limit automatic growth.
 5. **Uniform Integer-Step Clock:** `observe(t, ...)` requires strictly consecutive integer ticks; irregular event timestamps must be bucketed or resampled onto a uniform grid first.
 
 ---
 
-## 7. Reproducing Every Number
+## 7. Running the benchmarks
 
 ```bash
 # 1. Runtime latency, throughput, RAM & checkpoint scaling (~20s)
@@ -204,7 +340,7 @@ uv run python -m benchmarks.stress_tests --out benchmarks/.cache/stress.json
 # 4. Live multi-horizon forecasting (h=10..480) + history-length sweeps across 7 public datasets
 uv run python -m benchmarks.forecasting_horizons --download --out benchmarks/.cache/horizons.json
 
-# 5. Rolling-origin public sensor blackouts (80 windows, 5 baselines)
+# 5. Rolling-origin public sensor blackouts (80 windows, 4 baselines)
 uv run python -m benchmarks.public_datasets --download --windows 5 --out benchmarks/.cache/public.json
 
 # 6. 9-contender library bakeoff (ECHO vs LightGBM, sklearn RidgeCV, DLinear, StatsForecast, River)
@@ -220,4 +356,20 @@ uv run python -m benchmarks.generate_charts \
   --stress benchmarks/.cache/stress.json \
   --perf benchmarks/.cache/perf.json \
   --out-dir docs/charts
+
+# 8. Synthetic roles, closed-loop control and disturbance learning
+uv run --extra numba python -m benchmarks.causal_roles --out benchmarks/.cache/roles.json
+uv run --extra numba python -m benchmarks.predictive_control --out benchmarks/.cache/control.json
+
+# 9. Seeded Python checks for forecasts, checkpoints, held inputs and plans
+uv run --extra numba python -m benchmarks.stateful_fuzz --seed 4100 --cases 384
+
+# 10. Planner timing and lazy rollout speed on an idle Apple Silicon runner
+uv run --extra numba python -m benchmarks.control_latency --backend numba
+uv run python -m benchmarks.control_latency --backend numpy
 ```
+
+The seeded checks compare NumPy and Numba on the same synthetic streams.
+Each failure reports the seed, backend and traceback, and the process exits
+with a nonzero status. To replay a single seed, use `--seed N --cases 1`.
+Use `--backend numpy` to run without Numba.

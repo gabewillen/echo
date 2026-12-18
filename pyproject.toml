@@ -8,14 +8,14 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Gabriel Willen", email = "gabewillen@gmail.com" }
 ]
-keywords = ["forecasting", "online-learning", "time-series", "ensemble", "thermostat"]
+keywords = ["forecasting", "online-learning", "time-series", "ensemble"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.13,<3.14"
 dependencies = [
     "numpy>=2.0",
 ]
@@ -28,14 +28,16 @@ Issues = "https://github.com/gabewillen/echo/issues"
 numba = [
     "numba>=0.67",
 ]
+telemetry = ["opentelemetry-api>=1.30,<2"]
 
 [build-system]
-requires = ["uv_build>=0.9.18,<0.10.0"]
+requires = ["uv_build==0.9.18"]
 build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
     "basedpyright>=1.31",
+    "opentelemetry-sdk>=1.30,<2",
     "pytest>=9.1.1",
     "ruff>=0.16.7",
 ]
@@ -54,3 +56,4 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["integration: exercises interactions across components or persistent storage"]

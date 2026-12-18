@@ -79,6 +79,8 @@ def _load_c_api() -> ctypes.CDLL:
 
     lib.echo_cpl_create.argtypes = [c_i]
     lib.echo_cpl_create.restype = c_vp
+    lib.echo_cpl_create_ex.argtypes = [c_i, c_i]
+    lib.echo_cpl_create_ex.restype = c_vp
     lib.echo_cpl_destroy.argtypes = [c_vp]
     lib.echo_cpl_destroy.restype = None
     lib.echo_cpl_register.argtypes = [c_vp, c_i, c_i]
@@ -87,10 +89,22 @@ def _load_c_api() -> ctypes.CDLL:
     lib.echo_cpl_register_role.restype = c_i
     lib.echo_cpl_retire.argtypes = [c_vp, c_i]
     lib.echo_cpl_retire.restype = c_i
+    lib.echo_cpl_set_inputs.argtypes = [c_vp, c_i, ctypes.c_uint64]
+    lib.echo_cpl_set_inputs.restype = c_i
+    lib.echo_cpl_clear_inputs.argtypes = [c_vp, c_i]
+    lib.echo_cpl_clear_inputs.restype = c_i
     lib.echo_cpl_observe.argtypes = [c_vp, c_i64, p_d, c_i]
     lib.echo_cpl_observe.restype = c_i
     lib.echo_cpl_observe_learn.argtypes = [c_vp, c_i64, p_d, p_d, c_i]
     lib.echo_cpl_observe_learn.restype = c_i
+    lib.echo_cpl_observation_faults.argtypes = [c_vp, p_i, c_i]
+    lib.echo_cpl_observation_faults.restype = c_i
+    lib.echo_cpl_set_guard_while_frozen.argtypes = [c_vp, c_i]
+    lib.echo_cpl_set_guard_while_frozen.restype = c_i
+    lib.echo_cpl_linearize.argtypes = [
+        c_vp, p_i, p_d, c_i, p_i, p_i, p_i, p_i, p_d, p_d, p_d, p_d, p_d, c_i
+    ]
+    lib.echo_cpl_linearize.restype = c_i
     lib.echo_cpl_disturbances.argtypes = [c_vp, p_i, p_d, p_d, p_i, p_d, c_i]
     lib.echo_cpl_disturbances.restype = c_i
     lib.echo_cpl_predict.argtypes = [c_vp, c_d, c_i, p_d, c_i]
@@ -204,11 +218,24 @@ class _CppEnsemble:
 
 
 class _CppCoupled:
-    def __init__(self, lib: ctypes.CDLL, capacity: int) -> None:
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        capacity: int,
+        *,
+        observation_guard: bool = False,
+        guard_while_frozen: bool = False,
+    ) -> None:
         self._lib = lib
         self._cap = capacity
-        self._ptr = lib.echo_cpl_create(capacity)
+        if observation_guard:
+            self._ptr = lib.echo_cpl_create_ex(capacity, 1)
+        else:
+            self._ptr = lib.echo_cpl_create(capacity)
         assert self._ptr
+        if guard_while_frozen:
+            rc = int(lib.echo_cpl_set_guard_while_frozen(self._ptr, 1))
+            assert rc == 0
 
     def close(self) -> None:
         if self._ptr:
@@ -227,6 +254,16 @@ class _CppCoupled:
         rc = int(self._lib.echo_cpl_retire(self._ptr, slot))
         assert rc == 0
 
+    def set_inputs(self, target_slot: int, source_slots: Sequence[int] | None) -> None:
+        if source_slots is None:
+            rc = int(self._lib.echo_cpl_clear_inputs(self._ptr, target_slot))
+        else:
+            mask = 0
+            for s in source_slots:
+                mask |= 1 << s
+            rc = int(self._lib.echo_cpl_set_inputs(self._ptr, target_slot, ctypes.c_uint64(mask)))
+        assert rc == 0
+
     def observe(
         self, t: int, row: Sequence[float], learn_weights: Sequence[float] | None = None
     ) -> None:
@@ -237,6 +274,74 @@ class _CppCoupled:
             lw = (ctypes.c_double * self._cap)(*learn_weights)
             rc = int(self._lib.echo_cpl_observe_learn(self._ptr, t, arr, lw, self._cap))
         assert rc == 0
+
+    def observation_faults(self) -> list[str | None]:
+        d = self._cap
+        out = (ctypes.c_int * d)()
+        rc = int(self._lib.echo_cpl_observation_faults(self._ptr, out, d))
+        assert rc == 0
+        mapping: dict[int, str | None] = {0: None, 1: "flatline", 2: "drift"}
+        return [mapping[int(out[j])] for j in range(d)]
+
+    def linearize(
+        self,
+        holds: Mapping[int, float] | None = None,
+        *,
+        include_disturbance: bool = True,
+    ) -> tuple[
+        list[int],
+        list[int],
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        d = self._cap
+        active = (ctypes.c_int * d)()
+        scalar = (ctypes.c_double * d)()
+        if holds:
+            for slot, val in holds.items():
+                active[slot] = 1
+                scalar[slot] = float(val)
+        n_states = ctypes.c_int()
+        n_controls = ctypes.c_int()
+        state_slots = (ctypes.c_int * d)()
+        ctrl_slots = (ctypes.c_int * d)()
+        a_buf = (ctypes.c_double * (d * d))()
+        b_buf = (ctypes.c_double * (d * d))()
+        c_buf = (ctypes.c_double * d)()
+        x0_buf = (ctypes.c_double * d)()
+        u0_buf = (ctypes.c_double * d)()
+        rc = int(
+            self._lib.echo_cpl_linearize(
+                self._ptr,
+                active,
+                scalar,
+                1 if include_disturbance else 0,
+                ctypes.byref(n_states),
+                ctypes.byref(n_controls),
+                state_slots,
+                ctrl_slots,
+                a_buf,
+                b_buf,
+                c_buf,
+                x0_buf,
+                u0_buf,
+                d,
+            )
+        )
+        assert rc == 0
+        ns = int(n_states.value)
+        nc = int(n_controls.value)
+        s_slots = [int(state_slots[i]) for i in range(ns)]
+        c_slots = [int(ctrl_slots[i]) for i in range(nc)]
+        a_mat = np.ctypeslib.as_array(a_buf)[: ns * ns].copy().reshape((ns, ns))
+        b_mat = np.ctypeslib.as_array(b_buf)[: ns * nc].copy().reshape((ns, nc))
+        c_vec = np.ctypeslib.as_array(c_buf)[:ns].copy()
+        x0_vec = np.ctypeslib.as_array(x0_buf)[:ns].copy()
+        u0_vec = np.ctypeslib.as_array(u0_buf)[:nc].copy()
+        return s_slots, c_slots, a_mat, b_mat, c_vec, x0_vec, u0_vec
 
     def disturbances(self) -> list[tuple[bool, float, float, bool, float]]:
         d = self._cap
@@ -269,9 +374,7 @@ class _CppCoupled:
         unc = (ctypes.c_double * d)()
         zs = (ctypes.c_double * d)()
         arm_id = 0 if arm == "base" else 1
-        rc = int(
-            self._lib.echo_cpl_error(self._ptr, dt, arm_id, valid, has_res, res, unc, zs, d)
-        )
+        rc = int(self._lib.echo_cpl_error(self._ptr, dt, arm_id, valid, has_res, res, unc, zs, d))
         assert rc == 0
         return [
             (bool(valid[j]), bool(has_res[j]), float(res[j]), float(unc[j]), float(zs[j]))
@@ -406,9 +509,7 @@ class _CppCoupled:
     def effective_horizon(self, min_skill: float = 0.1, arm: str = "coupled") -> list[float]:
         out = (ctypes.c_double * self._cap)()
         arm_id = 0 if arm == "base" else 1
-        rc = int(
-            self._lib.echo_cpl_effective_horizon(self._ptr, min_skill, arm_id, out, self._cap)
-        )
+        rc = int(self._lib.echo_cpl_effective_horizon(self._ptr, min_skill, arm_id, out, self._cap))
         assert rc == 0
         return [float(out[i]) for i in range(self._cap)]
 
@@ -515,9 +616,7 @@ class _CppRollout:
                     flat.extend(float(x) for x in val)
                 else:
                     scalar[slot] = float(val)
-            traj = (
-                (ctypes.c_double * max(1, len(flat)))(*flat) if flat else (ctypes.c_double * 1)()
-            )
+            traj = (ctypes.c_double * max(1, len(flat)))(*flat) if flat else (ctypes.c_double * 1)()
             rptr = self._lib.echo_cpl_rollout_clone(
                 self._ptr, active, scalar, offsets, lens, traj, d, ctypes.byref(status)
             )
@@ -774,9 +873,7 @@ def test_cpp_predict_from_and_time_to_parity(c_api: ctypes.CDLL) -> None:
             cpp.observe(t, [round(theta, 3), round(omega, 2), float(kappa), nan, nan, nan])
 
         traj = [40.0 - 0.1 * k for k in range(120)]
-        cases: list[
-            tuple[dict[str, float | list[float]], dict[int, float | list[float]], bool]
-        ] = [
+        cases: list[tuple[dict[str, float | list[float]], dict[int, float | list[float]], bool]] = [
             ({}, {}, False),
             ({}, {}, True),
             ({"kappa": 1.0}, {2: 1.0}, False),
@@ -831,12 +928,17 @@ def test_cpp_retire_and_slot_reuse_parity(c_api: ctypes.CDLL) -> None:
         cpp.retire(1)
         assert py.registry == {"x": 0, "u": 2}
 
-        # Error right after retire has residual=None in both Python and C++
+        # Retirement invalidates shared learning contexts; surviving channels retain
+        # their issued forecast curves and residuals in both Python and C++.
         e_py = py.error(20.0, "coupled")["x"]
-        v_c, hr_c, _, unc_c, _ = cpp.error(20.0, "coupled")[0]
-        assert e_py is not None and e_py.residual is None
-        assert v_c and not hr_c
+        v_c, hr_c, res_c, unc_c, z_c = cpp.error(20.0, "coupled")[0]
+        v_ret, hr_ret, _, _, _ = cpp.error(20.0, "coupled")[1]
+        assert e_py is not None and e_py.residual is not None and e_py.z_score is not None
+        assert v_c and hr_c
+        assert not v_ret and not hr_ret
+        assert res_c == pytest.approx(e_py.residual, rel=1e-6, abs=1e-9)
         assert unc_c == pytest.approx(e_py.uncertainty, rel=1e-6, abs=1e-9)
+        assert z_c == pytest.approx(e_py.z_score, rel=1e-6, abs=1e-9)
 
         # Reuse slot 1 for a brand new real channel
         py.register("z", "real")
@@ -1588,9 +1690,7 @@ def test_cpp_disturbance_steady_collinear_controls_parity(c_api: ctypes.CDLL) ->
         states = np.array([62.0 + 0.5 * i for i in range(n_states)], dtype=np.float64)
         nan = float("nan")
 
-        def _step(
-            t: int, drift0: float = 0.0, c_spare: float = 0.0
-        ) -> None:
+        def _step(t: int, drift0: float = 0.0, c_spare: float = 0.0) -> None:
             nonlocal states
             ambient = 45.0 + 8.0 * math.sin(2.0 * math.pi * t / 180.0)
             noise = rng.normal(0.0, 0.004, size=n_states)
@@ -1762,12 +1862,14 @@ def test_zero_initialized_exogenous_dynamic_range_cpp_parity(c_api: ctypes.CDLL)
 
 
 def test_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.CDLL) -> None:
-    """Parity: Python (NumPy & Numba) and C++20 match on fast-swinging actuated
+    """Python (NumPy and optional Numba) and C++20 match on fast-swinging actuated
     state ramps, post-idle active-control trust, scale-invariant absurd_cap, and
     zero-baseline sunrise ramps."""
+    import echo._fast as acceleration
+
     cap = 8
     py_np = CoupledForecaster(capacity=cap, backend="numpy")
-    py_nb = CoupledForecaster(capacity=cap, backend="numba")
+    py_nb = CoupledForecaster(capacity=cap, backend="numba") if acceleration.available() else None
     cpp = _CppCoupled(c_api, capacity=cap)
     try:
         schema = [
@@ -1780,7 +1882,8 @@ def test_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.C
         ]
         for slot, name, kind, role in schema:
             py_np.register(name, kind, role=role)
-            py_nb.register(name, kind, role=role)
+            if py_nb is not None:
+                py_nb.register(name, kind, role=role)
             cpp.register(slot, kind, role=role)
 
         rng = np.random.default_rng(777)
@@ -1800,9 +1903,7 @@ def test_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.C
                 small_v = 80.0 + float(t % 10)  # sustained ~800x glitch -> must be rejected
             else:
                 small_v = (
-                    0.45
-                    + 0.30 * math.sin(2.0 * math.pi * t / 30.0)
-                    + float(rng.normal(0.0, 0.01))
+                    0.45 + 0.30 * math.sin(2.0 * math.pi * t / 30.0) + float(rng.normal(0.0, 0.01))
                 )
             if t < 350:
                 zero_v = 0.0
@@ -1829,42 +1930,47 @@ def test_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.C
                 math.nan,
             ]
             py_np.observe(t, obs)
-            py_nb.observe(t, obs)
+            if py_nb is not None:
+                py_nb.observe(t, obs)
             cpp.observe(t, vec)
 
         # 1. Scale-invariant absurd_cap rejected 100% of small_sig glitch, zero_ramp reached 800
         assert float(py_np.base.state.high[2]) < 1.0
         assert float(py_np.fusion.xhat[3]) == pytest.approx(800.0, abs=1e-6)
 
-        # 2. Live predict parity across NumPy, Numba, and C++20
+        # 2. Live predict parity with NumPy and, when available, Numba
         for dt in (0.0, 10.0, 40.0, 120.0):
             p_np = py_np.predict(dt)
-            p_nb = py_nb.predict(dt)
+            p_nb = py_nb.predict(dt) if py_nb is not None else None
             p_cpp = cpp.predict(dt)
             for slot, name, kind, _ in schema:
                 if kind == "binary":
                     continue
                 v_np = p_np[name]
-                v_nb = p_nb[name]
-                assert v_np is not None and v_nb is not None
-                assert v_np == pytest.approx(v_nb, rel=1e-9, abs=1e-9)
+                assert v_np is not None
+                if p_nb is not None:
+                    v_nb = p_nb[name]
+                    assert v_nb is not None
+                    assert v_np == pytest.approx(v_nb, rel=1e-9, abs=1e-9)
                 assert p_cpp[slot] == pytest.approx(v_np, rel=1e-6, abs=1e-6)
 
         # 3. Counterfactual rollout parity after 400-tick idle stretch (active-control trust!)
         r_on_np = py_np.rollout({"u_drive": 1.0, "u_psi": 1.0})
         r_off_np = py_np.rollout({"u_drive": 0.0, "u_psi": 0.0})
-        r_on_nb = py_nb.rollout({"u_drive": 1.0, "u_psi": 1.0})
+        r_on_nb = py_nb.rollout({"u_drive": 1.0, "u_psi": 1.0}) if py_nb is not None else None
         r_on_cpp = cpp.rollout({4: 1.0, 5: 1.0})
         r_off_cpp = cpp.rollout({4: 0.0, 5: 0.0})
         try:
             for k in (5.0, 10.0, 20.0):
                 f_on_np = r_on_np.at(k)["fast"]
                 f_off_np = r_off_np.at(k)["fast"]
-                f_on_nb = r_on_nb.at(k)["fast"]
                 f_on_cpp = r_on_cpp.at(k)[1]
                 f_off_cpp = r_off_cpp.at(k)[1]
-                assert f_on_np is not None and f_off_np is not None and f_on_nb is not None
-                assert f_on_np == pytest.approx(f_on_nb, rel=1e-9, abs=1e-9)
+                assert f_on_np is not None and f_off_np is not None
+                if r_on_nb is not None:
+                    f_on_nb = r_on_nb.at(k)["fast"]
+                    assert f_on_nb is not None
+                    assert f_on_np == pytest.approx(f_on_nb, rel=1e-9, abs=1e-9)
                 assert f_on_cpp == pytest.approx(f_on_np, rel=1e-6, abs=1e-6)
                 assert f_off_cpp == pytest.approx(f_off_np, rel=1e-6, abs=1e-6)
             assert float(r_on_cpp.at(20.0)[1]) - float(r_off_cpp.at(20.0)[1]) > 20.0
@@ -1880,14 +1986,16 @@ def test_fast_actuated_and_scale_invariant_absurd_cap_cpp_parity(c_api: ctypes.C
 
 
 def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
-    """Actuated-channel fixes parity across Python (NumPy & Numba) and C++20:
+    """Actuated-channel fixes parity across Python (NumPy and optional Numba) and C++20:
     1) quiet-stretch uncoupled random walk stays shrunk;
     2) duty-cycled [0.0, 0.85] channel rejects 75..100 glitches;
     3) moderate 1-tick spike during active control ramp is clipped;
     4) novel control activation after 300 idle ticks keeps dist_prob < 0.5."""
+    import echo._fast as acceleration
+
     cap = 8
     py_np = CoupledForecaster(capacity=cap, backend="numpy")
-    py_nb = CoupledForecaster(capacity=cap, backend="numba")
+    py_nb = CoupledForecaster(capacity=cap, backend="numba") if acceleration.available() else None
     cpp = _CppCoupled(c_api, capacity=cap)
     try:
         schema = [
@@ -1899,7 +2007,8 @@ def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
         ]
         for slot, name, kind, role in schema:
             py_np.register(name, kind, role=role)
-            py_nb.register(name, kind, role=role)
+            if py_nb is not None:
+                py_nb.register(name, kind, role=role)
             cpp.register(slot, kind, role=role)
 
         rng = np.random.default_rng(104)
@@ -1933,7 +2042,8 @@ def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
                 math.nan,
             ]
             py_np.observe(t, obs)
-            py_nb.observe(t, obs)
+            if py_nb is not None:
+                py_nb.observe(t, obs)
             cpp.observe(t, vec)
 
         # 1) Quiet-stretch random walk stayed shrunk identically in Python and C++20
@@ -1956,7 +2066,8 @@ def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
 
         # 2) Duty-cycled [0.0, 0.85] channel stayed <= 0.85 (75..100 glitches 100% rejected)
         assert float(py_np.base.state.high[1]) <= 0.85 + 1e-12
-        assert float(py_nb.base.state.high[1]) <= 0.85 + 1e-12
+        if py_nb is not None:
+            assert float(py_nb.base.state.high[1]) <= 0.85 + 1e-12
         p_duty = float(py_np.predict(0.0)["duty_sp"] or 0.0)
         assert cpp.predict(0.0)[1] == pytest.approx(p_duty, abs=1e-9)
 
@@ -1973,14 +2084,17 @@ def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
             }
             vec = [obs["fast"], 0.0, obs["rw_quiet"], 0.0, 1.0, math.nan, math.nan, math.nan]
             py_np.observe(t, obs)
-            py_nb.observe(t, obs)
+            if py_nb is not None:
+                py_nb.observe(t, obs)
             cpp.observe(t, vec)
             d_py = py_np.disturbances()["fast"]
-            d_nb = py_nb.disturbances()["fast"]
             d_cpp = cpp.disturbances()[0]
-            assert d_py is not None and d_nb is not None
+            assert d_py is not None
             assert d_py.probability < 0.5
-            assert d_nb.probability == pytest.approx(d_py.probability, abs=1e-12)
+            if py_nb is not None:
+                d_nb = py_nb.disturbances()["fast"]
+                assert d_nb is not None
+                assert d_nb.probability == pytest.approx(d_py.probability, abs=1e-12)
             assert d_cpp[1] == pytest.approx(d_py.probability, rel=1e-6, abs=1e-9)
 
         # 4) Settle idle, then start ramp & inject moderate 1-tick spike (116.0): clipped in parity
@@ -1996,7 +2110,8 @@ def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
             }
             vec = [obs["fast"], 0.0, obs["rw_quiet"], 0.0, 0.0, math.nan, math.nan, math.nan]
             py_np.observe(t, obs)
-            py_nb.observe(t, obs)
+            if py_nb is not None:
+                py_nb.observe(t, obs)
             cpp.observe(t, vec)
         # 1 genuine ramp tick then 1-tick spike to 116.0
         fast += 0.35 * (116.0 - fast)
@@ -2009,28 +2124,31 @@ def test_actuated_channel_fixes_cpp_parity(c_api: ctypes.CDLL) -> None:
         }
         vec0 = [obs0["fast"], 0.0, obs0["rw_quiet"], 1.0, 0.0, math.nan, math.nan, math.nan]
         py_np.observe(935, obs0)
-        py_nb.observe(935, obs0)
+        if py_nb is not None:
+            py_nb.observe(935, obs0)
         cpp.observe(935, vec0)
 
         clip_before = int(py_np.extra.clipped[0])
         obs_sp = {"fast": 116.0, "duty_sp": 0.0, "rw_quiet": round(rw, 4), "u1": 1.0, "u2": 0.0}
         vec_sp = [116.0, 0.0, obs_sp["rw_quiet"], 1.0, 0.0, math.nan, math.nan, math.nan]
         py_np.observe(936, obs_sp)
-        py_nb.observe(936, obs_sp)
+        if py_nb is not None:
+            py_nb.observe(936, obs_sp)
         cpp.observe(936, vec_sp)
 
         assert int(py_np.extra.clipped[0]) == clip_before + 1
-        assert int(py_nb.extra.clipped[0]) == clip_before + 1
         v_sp_py = py_np.predict(0.0)["fast"]
-        v_sp_nb = py_nb.predict(0.0)["fast"]
         v_sp_cpp = cpp.predict(0.0)[0]
-        assert v_sp_py is not None and v_sp_nb is not None
+        assert v_sp_py is not None
         assert v_sp_py < 110.0
-        assert v_sp_nb == pytest.approx(v_sp_py, abs=1e-12)
+        if py_nb is not None:
+            assert int(py_nb.extra.clipped[0]) == clip_before + 1
+            v_sp_nb = py_nb.predict(0.0)["fast"]
+            assert v_sp_nb is not None
+            assert v_sp_nb == pytest.approx(v_sp_py, abs=1e-12)
         assert v_sp_cpp == pytest.approx(v_sp_py, rel=1e-6, abs=1e-6)
     finally:
         cpp.close()
-
 
 
 def test_cpp_cusum_dither_gap_and_epistemic_parity(c_api: ctypes.CDLL) -> None:
@@ -2357,3 +2475,508 @@ def test_cpp_parked_control_fault_parity(c_api: ctypes.CDLL) -> None:
         assert first is not None and first <= 5, first
     finally:
         cpp.close()
+
+
+def test_cpp_wave2_frog_boiling_and_stuck_flatline_parity(c_api: ctypes.CDLL) -> None:
+    """Bit-exact Python vs C++20 parity on Wave 2 slow-drift frog-boiling immunity
+    (dist_bias freeze) and native stuck-flatline disturbance detection + RLS gating."""
+    import echo._fast as acceleration
+
+    backends = ["numpy"] + (["numba"] if acceleration.available() else [])
+    kinds = ("real", "real", "real", "binary")
+    roles = ("state", "state", "exogenous", "control")
+    names = ("x", "y", "e", "u")
+
+    # 1. Slow-drift frog-boiling: gentle persistent drift must NOT get absorbed into dist_bias
+    models_d = [CoupledForecaster(4, backend=b) for b in backends]
+    for mod in models_d:
+        for name, kind, role in zip(names, kinds, roles, strict=True):
+            mod.register(name, kind, role=role)
+    py_d = models_d[0]
+    cpp_d = _CppCoupled(c_api, capacity=4)
+    try:
+        for slot, (kind, role) in enumerate(zip(kinds, roles, strict=True)):
+            cpp_d.register(slot, kind, role=role)
+        rng = np.random.default_rng(101)
+        x = y = 20.0
+        for t in range(1200):
+            u = float((t // 30) % 2)
+            e = 15.0 + 4.0 * math.sin(2.0 * math.pi * t / 240.0)
+            y += 0.04 * (e - y) + 0.06 * u + float(rng.normal(0.0, 0.005))
+            x += 0.04 * (y - x) + 0.01 * (e - x) + float(rng.normal(0.0, 0.004))
+            obs = {"x": x, "y": y, "e": e, "u": u}
+            for mod in models_d:
+                mod.observe(t, obs)
+            cpp_d.observe(t, [x, y, e, u])
+
+        # Inject gentle persistent slow drift (+0.08/tick, ~1.5-2x innovation_scale)
+        # that would frog-boil into dist_bias without Wave 2 bias freeze
+        detected_drift = False
+        for t in range(1200, 1500):
+            u = float((t // 30) % 2)
+            e = 15.0 + 4.0 * math.sin(2.0 * math.pi * t / 240.0)
+            y += 0.04 * (e - y) + 0.06 * u + float(rng.normal(0.0, 0.005))
+            x += 0.04 * (y - x) + 0.01 * (e - x) + 0.08 + float(rng.normal(0.0, 0.004))
+            obs = {"x": x, "y": y, "e": e, "u": u}
+            for mod in models_d:
+                mod.observe(t, obs)
+            cpp_d.observe(t, [x, y, e, u])
+            d_py = py_d.disturbances()
+            d_cpp = cpp_d.disturbances()
+            for other in models_d[1:]:
+                assert other.disturbances() == d_py
+            for idx, name in ((0, "x"), (1, "y")):
+                est = d_py[name]
+                assert est is not None and d_cpp[idx][0]
+                assert d_cpp[idx][1] == est.probability
+                assert d_cpp[idx][2] == est.drift
+                assert d_cpp[idx][3] == est.active
+                assert d_cpp[idx][4] == est.innovation_scale
+            est_x = d_py["x"]
+            if est_x is not None and est_x.active:
+                detected_drift = True
+        assert detected_drift
+        p_py = py_d.predict(30.0, "coupled")
+        p_cpp = cpp_d.predict(30.0, "coupled")
+        for idx, name in ((0, "x"), (1, "y")):
+            val = p_py[name]
+            assert val is not None and p_cpp[idx] == val
+    finally:
+        cpp_d.close()
+
+    # 2. Native stuck_flatline (observation_guard=False) with strongly coupled peer
+    models_f = [CoupledForecaster(4, backend=b) for b in backends]
+    for mod in models_f:
+        for name, kind, role in zip(names, kinds, roles, strict=True):
+            mod.register(name, kind, role=role)
+    py_f = models_f[0]
+    cpp_f = _CppCoupled(c_api, capacity=4)
+    try:
+        for slot, (kind, role) in enumerate(zip(kinds, roles, strict=True)):
+            cpp_f.register(slot, kind, role=role)
+        rng = np.random.default_rng(202)
+        x = y = 20.0
+        for t in range(1000):
+            u = float((t // 30) % 2)
+            e = 15.0 + 5.0 * math.sin(2.0 * math.pi * t / 240.0)
+            y += 0.05 * (e - y) + 0.08 * u + float(rng.normal(0.0, 0.004))
+            x += 0.12 * (y - x) + 0.02 * (e - x) + float(rng.normal(0.0, 0.004))
+            obs = {"x": x, "y": y, "e": e, "u": u}
+            for mod in models_f:
+                mod.observe(t, obs)
+            cpp_f.observe(t, [x, y, e, u])
+
+        frozen_x = x
+        detected_flat = False
+        for t in range(1000, 1250):
+            e = 30.0 + 5.0 * math.sin(2.0 * math.pi * t / 240.0)
+            y += 0.05 * (e - y) + 0.08 + float(rng.normal(0.0, 0.004))
+            obs = {"x": frozen_x, "y": y, "e": e, "u": 1.0}
+            for mod in models_f:
+                mod.observe(t, obs)
+            cpp_f.observe(t, [frozen_x, y, e, 1.0])
+            d_py = py_f.disturbances()
+            d_cpp = cpp_f.disturbances()
+            for other in models_f[1:]:
+                assert other.disturbances() == d_py
+            for idx, name in ((0, "x"), (1, "y")):
+                est = d_py[name]
+                assert est is not None and d_cpp[idx][0]
+                assert d_cpp[idx][1] == est.probability
+                assert d_cpp[idx][2] == est.drift
+                assert d_cpp[idx][3] == est.active
+                assert d_cpp[idx][4] == est.innovation_scale
+            est_x = d_py["x"]
+            if est_x is not None and est_x.active:
+                detected_flat = True
+        assert detected_flat
+        r_py = py_f.rollout({"e": 30.0, "u": 1.0})
+        r_cpp = cpp_f.rollout({2: 30.0, 3: 1.0})
+        try:
+            for h in (1, 10, 30):
+                got = r_cpp.at(float(h))
+                for idx, name in ((0, "x"), (1, "y")):
+                    val = r_py.at(h)[name]
+                    assert val is not None and got[idx] == val
+        finally:
+            r_cpp.close()
+    finally:
+        cpp_f.close()
+
+
+def test_cpp_asinh_knee_linearize_and_glitch_immunity_parity(c_api: ctypes.CDLL) -> None:
+    """Bit-exact Python vs C++20 parity on adaptive asinh_knee rollout, analytical
+    linearize() Jacobians, and sustained 100x exogenous glitch immunity."""
+    py = CoupledForecaster(4, backend="numpy")
+    py.register("x", "real", role="state")
+    py.register("e", "real", role="exogenous")
+    py.register("u", "real", role="control")
+    py.register("b", "binary", role="control")
+
+    cpp = _CppCoupled(c_api, capacity=4)
+    try:
+        cpp.register(0, "real", role="state")
+        cpp.register(1, "real", role="exogenous")
+        cpp.register(2, "real", role="control")
+        cpp.register(3, "binary", role="control")
+
+        rng = np.random.default_rng(303)
+        x = 20.0
+        for t in range(500):
+            e = 10.0 + 2.0 * math.sin(t / 30.0)
+            u = float((t // 25) % 2)
+            b = float((t // 40) % 2)
+            x += 0.04 * (e - x) + 0.15 * u + 0.05 * b + float(rng.normal(0.0, 0.005))
+            py.observe(t, {"x": x, "e": e, "u": u, "b": b})
+            cpp.observe(t, [x, e, u, b])
+
+        # Verify linearize() exact parity at nominal and huge excursion (asinh_knee active)
+        for hold_py, hold_cpp, inc_d in (
+            (None, None, True),
+            ({"u": 50.0, "e": 100.0}, {2: 50.0, 1: 100.0}, False),
+            ({"u": 50.0, "b": 1.0}, {2: 50.0, 3: 1.0}, True),
+        ):
+            lin_py = py.linearize(hold=hold_py, include_disturbance=inc_d)
+            s_slots, c_slots, a_c, b_c, c_c, x0_c, u0_c = cpp.linearize(
+                holds=hold_cpp, include_disturbance=inc_d
+            )
+            assert s_slots == [py.registry[n] for n in lin_py.state_names]
+            assert c_slots == [py.registry[n] for n in lin_py.control_names]
+            np.testing.assert_array_equal(a_c, lin_py.A)
+            np.testing.assert_array_equal(b_c, lin_py.B)
+            np.testing.assert_array_equal(c_c, lin_py.c)
+            np.testing.assert_array_equal(x0_c, lin_py.x0)
+            np.testing.assert_array_equal(u0_c, lin_py.u0)
+
+        # Rollout at huge excursion (asinh_knee active) matches bit-for-bit
+        r_py = py.rollout({"u": 50.0, "e": 100.0})
+        r_cpp = cpp.rollout({2: 50.0, 1: 100.0})
+        try:
+            for h in (0, 1, 5, 20, 60):
+                got = r_cpp.at(float(h))
+                val = r_py.at(h)["x"]
+                assert val is not None and got[0] == val
+        finally:
+            r_cpp.close()
+
+        # Sustained 100x exogenous glitch for 15 ticks: stays bounded and bit-exact
+        for t in range(500, 515):
+            x += 0.04 * (10.0 - x) + 0.15 + float(rng.normal(0.0, 0.005))
+            py.observe(t, {"x": x, "e": 1000.0, "u": 1.0, "b": 1.0})
+            cpp.observe(t, [x, 1000.0, 1.0, 1.0])
+            d_py = py.disturbances()["x"]
+            d_cpp = cpp.disturbances()[0]
+            assert d_py is not None and d_cpp[0]
+            assert d_cpp[1] == d_py.probability
+            assert d_cpp[2] == d_py.drift
+            assert d_cpp[4] == d_py.innovation_scale
+
+        for dt in (0.0, 10.0, 30.0):
+            p_py = py.predict(dt, "coupled")["x"]
+            p_cpp = cpp.predict(dt, "coupled")[0]
+            assert p_py is not None and math.isfinite(p_py) and p_cpp == p_py
+    finally:
+        cpp.close()
+
+
+def test_cpp_observation_guard_flatline_and_drift_parity(c_api: ctypes.CDLL) -> None:
+    """Bit-exact Python vs C++20 parity for optional ObservationGuard on quantized
+    flatline + sub-quantum drift, plus v5 checkpoint round-trip of guard state."""
+    py = CoupledForecaster(4, backend="numpy", observation_guard=True)
+    for name in ("x", "y", "z"):
+        py.register(name, "real", role="state")
+    cpp = _CppCoupled(c_api, capacity=4, observation_guard=True)
+    try:
+        for slot in range(3):
+            cpp.register(slot, "real", role="state")
+        nan = float("nan")
+
+        def sample(t: int) -> tuple[float, float, float]:
+            phase = (t // 4) % 40
+            x = 10.0 + 0.5 * min(phase, 40 - phase)
+            return x, 3.0 * x, -2.0 + 0.75 * x
+
+        for t in range(320):
+            x, y, z = sample(t)
+            py.observe(t, {"x": x, "y": y, "z": z})
+            cpp.observe(t, [x, y, z, nan])
+            assert cpp.observation_faults()[:3] == [
+                py.observation_faults().get(n) for n in ("x", "y", "z")
+            ]
+
+        # Phase A: Flatline on x while y and z keep moving
+        x_stuck, _, _ = sample(319)
+        seen_flatline = False
+        for t in range(320, 440):
+            _, y, z = sample(t)
+            py.observe(t, {"x": x_stuck, "y": y, "z": z})
+            cpp.observe(t, [x_stuck, y, z, nan])
+            py_faults = [py.observation_faults().get(n) for n in ("x", "y", "z")]
+            cpp_faults = cpp.observation_faults()[:3]
+            assert cpp_faults == py_faults
+            if py_faults[0] == "flatline":
+                seen_flatline = True
+        assert seen_flatline
+
+        # Verify v5 checkpoint round-trip preserves ObservationGuard state bit-for-bit
+        blob = cpp.serialize()
+        cpp_restored = _CppCoupled(c_api, capacity=4, observation_guard=True)
+        try:
+            cpp_restored.deserialize(blob)
+            assert cpp_restored.observation_faults()[:3] == cpp.observation_faults()[:3]
+            assert cpp_restored.predict(20.0)[:3] == cpp.predict(20.0)[:3]
+        finally:
+            cpp_restored.close()
+
+        # Phase B: Recover x, then inject sub-quantum fractional drift ramp (+0.05/tick)
+        for t in range(440, 520):
+            x, y, z = sample(t)
+            py.observe(t, {"x": x, "y": y, "z": z})
+            cpp.observe(t, [x, y, z, nan])
+            assert cpp.observation_faults()[:3] == [
+                py.observation_faults().get(n) for n in ("x", "y", "z")
+            ]
+        assert py.observation_faults() == {}
+
+        seen_drift = False
+        for t in range(520, 620):
+            x, y, z = sample(t)
+            x_drifted = x + (t - 519) * 0.05
+            py.observe(t, {"x": x_drifted, "y": y, "z": z})
+            cpp.observe(t, [x_drifted, y, z, nan])
+            py_faults = [py.observation_faults().get(n) for n in ("x", "y", "z")]
+            cpp_faults = cpp.observation_faults()[:3]
+            assert cpp_faults == py_faults
+            if py_faults[0] == "drift":
+                seen_drift = True
+        assert seen_drift
+
+        for dt in (0.0, 10.0, 40.0):
+            p_py = py.predict(dt, "coupled")
+            p_cpp = cpp.predict(dt, "coupled")
+            for idx, name in ((0, "x"), (1, "y"), (2, "z")):
+                val = p_py[name]
+                assert val is not None and p_cpp[idx] == val
+    finally:
+        cpp.close()
+
+
+def test_cpp_extreme_float64_overflow_parity(c_api: ctypes.CDLL) -> None:
+    """Overflow-safe Python vs C++20 parity at extreme float64 magnitudes (±1e300)."""
+    py = CoupledForecaster(4, backend="numpy")
+    py.register("x", "real", role="state")
+    py.register("y", "real", role="state")
+    py.register("e", "real", role="exogenous")
+    py.register("u", "binary", role="control")
+
+    cpp = _CppCoupled(c_api, capacity=4)
+    try:
+        cpp.register(0, "real", role="state")
+        cpp.register(1, "real", role="state")
+        cpp.register(2, "real", role="exogenous")
+        cpp.register(3, "binary", role="control")
+
+        for t in range(160):
+            s = math.sin(t / 15.0)
+            c = math.cos(t / 17.0)
+            u = float((t // 20) % 2)
+            x = 1e300 * (1.0 + 0.01 * s)
+            y = -1e300 * (1.0 + 0.01 * c)
+            e = 1e300 * (0.5 + 0.02 * s)
+            py.observe(t, {"x": x, "y": y, "e": e, "u": u})
+            cpp.observe(t, [x, y, e, u])
+
+        for dt in (0.0, 10.0, 30.0, 480.0, 1000.0):
+            for arm in ("coupled", "base"):
+                p_py = py.predict(dt, arm)
+                p_cpp = cpp.predict(dt, arm)
+                for idx, name in ((0, "x"), (1, "y"), (2, "e")):
+                    val = p_py[name]
+                    assert val is not None and math.isfinite(val)
+                    assert math.isfinite(p_cpp[idx])
+                    assert p_cpp[idx] == pytest.approx(val, rel=1e-12, abs=0.0)
+
+        e_py = py.error(20.0, "coupled")
+        e_cpp = cpp.error(20.0, "coupled")
+        for idx, name in ((0, "x"), (1, "y")):
+            ep = e_py[name]
+            vc, hrc, resc, uncc, zc = e_cpp[idx]
+            assert ep is not None and ep.residual is not None and ep.z_score is not None
+            assert vc and hrc
+            assert math.isfinite(resc) and math.isfinite(uncc) and math.isfinite(zc)
+            assert resc == pytest.approx(ep.residual, rel=1e-12, abs=1e285)
+            assert uncc == pytest.approx(ep.uncertainty, rel=1e-12, abs=0.0)
+            assert zc == pytest.approx(ep.z_score, rel=1e-12, abs=1e-12)
+
+        sk_py = py.skill(20.0, arm="coupled")
+        sk_cpp = cpp.skill(20.0, arm="coupled")
+        for idx, name in ((0, "x"), (1, "y")):
+            val = sk_py[name]
+            assert val is not None and math.isfinite(val)
+            assert sk_cpp[idx] == pytest.approx(val, rel=1e-12, abs=1e-12)
+
+        r_py = py.rollout({"u": 1.0})
+        r_cpp = cpp.rollout({3: 1.0})
+        try:
+            for h in (0, 5, 20):
+                got = r_cpp.at(float(h))
+                for idx, name in ((0, "x"), (1, "y")):
+                    val = r_py.at(h)[name]
+                    assert val is not None and math.isfinite(val)
+                    assert got[idx] == pytest.approx(val, rel=1e-12, abs=0.0)
+        finally:
+            r_cpp.close()
+
+        lin_py = py.linearize(include_disturbance=True)
+        _, _, a_c, b_c, c_c, x0_c, u0_c = cpp.linearize(include_disturbance=True)
+        assert np.all(np.isfinite(a_c)) and np.all(np.isfinite(c_c))
+        np.testing.assert_allclose(a_c, lin_py.A, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(b_c, lin_py.B, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(c_c, lin_py.c, rtol=1e-12, atol=0.0)
+        np.testing.assert_array_equal(x0_c, lin_py.x0)
+        np.testing.assert_array_equal(u0_c, lin_py.u0)
+    finally:
+        cpp.close()
+
+
+def test_cpp_parity_directional_forgetting_and_set_inputs(c_api: ctypes.CDLL) -> None:
+    """Bit-exact Python vs C++20 parity for directional forgetting across long idle
+    stretches and per-target set_inputs sparsity."""
+    py = CoupledForecaster(capacity=6, backend="numpy")
+    cpp = _CppCoupled(c_api, capacity=6)
+    try:
+        names = ("y0", "y1", "e", "u_shared", "u0", "u1")
+        specs = (
+            ("real", "state"),
+            ("real", "state"),
+            ("real", "exogenous"),
+            ("binary", "control"),
+            ("binary", "control"),
+            ("binary", "control"),
+        )
+        for idx, (name, (kind, role)) in enumerate(zip(names, specs, strict=True)):
+            py.register(name=name, kind=kind, role=role)
+            cpp.register(slot=idx, kind=kind, role=role)
+
+        py.set_inputs("y0", ["u0", "y1"])
+        py.set_inputs("y1", ["u1", "e"])
+        cpp.set_inputs(0, [4, 1])
+        cpp.set_inputs(1, [5, 2])
+
+        y0 = 20.0
+        y1 = 22.0
+        # Phase 1: train with collinear u_shared == u0
+        for t in range(240):
+            e = 10.0 + 3.0 * math.sin(2.0 * math.pi * t / 180.0)
+            u0 = 1.0 if (t % 30) < 12 else 0.0
+            u1 = 1.0 if ((t + 10) % 28) < 10 else 0.0
+            y0 += 0.25 * u0 + 0.02 * (y1 - y0) - 0.05 * (y0 - 20.0)
+            y1 += 0.20 * u1 + 0.01 * (e - y1) - 0.05 * (y1 - 22.0)
+            row = [round(y0 / 0.2) * 0.2, round(y1 / 0.2) * 0.2, e, u0, u0, u1]
+            py.observe(t, dict(zip(names, row, strict=True)))
+            cpp.observe(t, row)
+
+        # Phase 2: 520 idle ticks on u0 while y0 sits quantized/flat and u1 stays active
+        y0_flat = round(y0 / 0.2) * 0.2
+        for t in range(240, 760):
+            e = 10.0 + 3.0 * math.sin(2.0 * math.pi * t / 180.0)
+            u1 = 1.0 if (t % 24) < 10 else 0.0
+            y1 += 0.20 * u1 + 0.01 * (e - y1) - 0.05 * (y1 - 22.0)
+            row = [y0_flat, round(y1 / 0.2) * 0.2, e, 0.0, 0.0, u1]
+            py.observe(t, dict(zip(names, row, strict=True)))
+            cpp.observe(t, row)
+
+        # Rollout parity + exact 0.0 sensitivity to blocked u_shared/u1 on y0
+        cases = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+        for u_sh, u0_v, u1_v in cases:
+            r_py = py.rollout(
+                {"y1": y1, "e": 10.0, "u_shared": u_sh, "u0": u0_v, "u1": u1_v},
+                include_disturbance=False,
+            )
+            r_cpp = cpp.rollout(
+                {1: y1, 2: 10.0, 3: u_sh, 4: u0_v, 5: u1_v},
+                include_disturbance=False,
+            )
+            try:
+                v_py = r_py.at(30)["y0"]
+                v_cpp = r_cpp.at(30.0)[0]
+                assert v_py is not None
+                assert v_cpp == pytest.approx(v_py, rel=0.0, abs=1e-12)
+            finally:
+                r_cpp.close()
+
+        # Linearization parity + exact 0.0 blocked control columns
+        lin_py = py.linearize(include_disturbance=False)
+        _, _, a_c, b_c, c_c, x0_c, u0_c = cpp.linearize(include_disturbance=False)
+        np.testing.assert_allclose(a_c, lin_py.A, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(b_c, lin_py.B, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(c_c, lin_py.c, rtol=0.0, atol=1e-12)
+        np.testing.assert_array_equal(x0_c, lin_py.x0)
+        np.testing.assert_array_equal(u0_c, lin_py.u0)
+        assert float(b_c[0, 0]) == 0.0  # u_shared blocked on y0
+        assert float(b_c[0, 2]) == 0.0  # u1 blocked on y0
+        assert float(b_c[0, 1]) > 0.05  # u0 retained after 520 idle ticks!
+    finally:
+        cpp.close()
+
+
+def test_cpp_parity_guard_while_frozen_and_bang_bang_disturbance(c_api: ctypes.CDLL) -> None:
+    """Python and C++20 match on guard_while_frozen=True and bang-bang switching disturbance."""
+    # 1. guard_while_frozen=True parity
+    py = CoupledForecaster(
+        capacity=4, backend="numpy", observation_guard=True, guard_while_frozen=True
+    )
+    cpp = _CppCoupled(c_api, capacity=4, observation_guard=True, guard_while_frozen=True)
+    try:
+        names = ("x", "y", "z")
+        for idx, name in enumerate(names):
+            py.register(name=name, kind="real", role="state")
+            cpp.register(slot=idx, kind="real", role="state")
+        for t in range(320):
+            phase = (t // 4) % 40
+            x = 10.0 + 0.5 * min(phase, 40 - phase)
+            row = [x, 3.0 * x, -2.0 + 0.75 * x, math.nan]
+            py.observe(t, {"x": row[0], "y": row[1], "z": row[2]})
+            cpp.observe(t, row)
+        for t in range(320, 352):
+            phase = (t // 4) % 40
+            base_x = 10.0 + 0.5 * min(phase, 40 - phase)
+            x = base_x - 0.05 * (t - 319)
+            row = [x, 3.0 * base_x, -2.0 + 0.75 * base_x, math.nan]
+            if t < 340:
+                py.observe(t, {"x": row[0], "y": row[1], "z": row[2]})
+                cpp.observe(t, row)
+            else:
+                py.observe(t, {"x": row[0], "y": row[1], "z": row[2]}, learn=False)
+                cpp.observe(t, row, learn_weights=[0.0, 0.0, 0.0, 0.0])
+            py_f = [py.observation_faults().get(n) for n in names]
+            cpp_f = cpp.observation_faults()[:3]
+            assert cpp_f == py_f, (t, cpp_f, py_f)
+        assert py.observation_faults() == {"x": "drift"}
+    finally:
+        cpp.close()
+
+    # 2. Bang-bang switching reversal + quiet-flat dist_scale parity
+    py2 = CoupledForecaster(capacity=4, backend="numpy")
+    cpp2 = _CppCoupled(c_api, capacity=4)
+    try:
+        for idx, (name, kind, role) in enumerate(
+            (("flow", "real", "state"), ("pump", "binary", "control"))
+        ):
+            py2.register(name=name, kind=kind, role=role)
+            cpp2.register(slot=idx, kind=kind, role=role)
+        for t in range(520):
+            pump = 1.0 if (t % 24) < 10 else 0.0
+            flow = (150.0 + (16.0 if t % 2 == 0 else -16.0)) if pump > 0.5 else 100.0
+            py2.observe(t, {"flow": flow, "pump": pump})
+            cpp2.observe(t, [flow, pump, math.nan, math.nan])
+            if t >= 300 and t % 5 == 0:
+                d_py = py2.disturbances()["flow"]
+                valid_c, prob_c, drift_c, active_c, scale_c = cpp2.disturbances()[0]
+                assert d_py is not None and valid_c
+                assert active_c == d_py.active
+                assert prob_c == pytest.approx(d_py.probability, rel=0.0, abs=1e-12)
+                assert drift_c == pytest.approx(d_py.drift, rel=0.0, abs=1e-12)
+                assert scale_c == pytest.approx(d_py.innovation_scale, rel=0.0, abs=1e-12)
+    finally:
+        cpp2.close()

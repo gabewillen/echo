@@ -27,8 +27,9 @@
 namespace echo::checkpoint {
 
 inline constexpr std::array<std::uint8_t, 4> kMagic = {'E', 'C', 'H', 'O'};
-// v4: FusionHot gained dist_cusum_pos / dist_cusum_neg / dist_bias (signed CUSUM state).
-inline constexpr std::uint32_t kFormatVersion = 4u;
+// v5: EnsembleRings gained issued_scale; CoupledRings gained forecast_anchor / forecast_knots;
+// flags bit 2 (4u) indicates trailing ObservationGuardState<Cfg>.
+inline constexpr std::uint32_t kFormatVersion = 5u;
 inline constexpr std::size_t kChunkBytes = 256u;
 // Largest diurnal period detect_period() can return (and the reset value).
 inline constexpr std::uint16_t kMaxPeriod = 1440u;
@@ -69,7 +70,10 @@ static_assert(std::is_trivially_copyable_v<Header>);
 
 namespace detail {
 
-[[nodiscard]] constexpr std::uint32_t current_flags(bool static_schema) noexcept {
+[[nodiscard]] constexpr std::uint32_t current_flags(
+    bool static_schema,
+    bool has_guard = false
+) noexcept {
     std::uint32_t f = 0u;
     if constexpr (std::endian::native == std::endian::little) {
         f |= 1u;
@@ -77,32 +81,37 @@ namespace detail {
     if (static_schema) {
         f |= 2u;
     }
+    if (has_guard) {
+        f |= 4u;
+    }
     return f;
 }
 
 template <auto Cfg>
-[[nodiscard]] constexpr std::uint64_t fixed_payload_bytes() noexcept {
+[[nodiscard]] constexpr std::uint64_t fixed_payload_bytes(bool has_guard = false) noexcept {
     return static_cast<std::uint64_t>(sizeof(HotState<Cfg>)) +
            static_cast<std::uint64_t>(sizeof(HorizonRings<Cfg>)) +
+           (has_guard ? static_cast<std::uint64_t>(sizeof(observations::ObservationGuardState<Cfg>))
+                      : 0ull) +
            static_cast<std::uint64_t>(sizeof(std::int64_t)) +
            static_cast<std::uint64_t>(sizeof(std::uint64_t));
 }
 
 template <auto Cfg>
-[[nodiscard]] constexpr Status check_header(const Header& hdr) noexcept {
+[[nodiscard]] constexpr Status check_header(const Header& hdr, bool has_guard = false) noexcept {
     if (hdr.magic != kMagic) {
         return Status::InvalidHeader;
     }
     if (hdr.format_version != kFormatVersion) {
         return Status::UnsupportedVersion;
     }
-    if ((hdr.flags & 1u) != (current_flags(Cfg.static_schema) & 1u)) {
+    if ((hdr.flags & 1u) != (current_flags(Cfg.static_schema, has_guard) & 1u)) {
         return Status::EndianMismatch;
     }
-    if (hdr.config_hash != Cfg.hash() || hdr.flags != current_flags(Cfg.static_schema)) {
+    if (hdr.config_hash != Cfg.hash() || hdr.flags != current_flags(Cfg.static_schema, has_guard)) {
         return Status::ConfigMismatch;
     }
-    if (hdr.payload_bytes < fixed_payload_bytes<Cfg>()) {
+    if (hdr.payload_bytes < fixed_payload_bytes<Cfg>(has_guard)) {
         return Status::CorruptCheckpoint;
     }
     return Status::Ok;
@@ -257,12 +266,14 @@ struct HotLayout {
     }};
 #undef ECHO_CKPT_RULE
 
-    // Signed CUSUM statistics are finite and within [0, kDistCusumCap]; their reference is finite.
+    // Signed CUSUM statistics are finite and within [0, kDistCusumCap]; their reference is finite;
+    // shadow_noise is finite and non-negative.
     static constexpr double kRealMax = std::numeric_limits<double>::max();
-    static constexpr std::array<RealRule, 3> kRealRules = {{
+    static constexpr std::array<RealRule, 4> kRealRules = {{
         {kFus + offsetof(F, dist_cusum_pos), sizeof(F::dist_cusum_pos) / sizeof(double), 0.0, fusion::kDistCusumCap},
         {kFus + offsetof(F, dist_cusum_neg), sizeof(F::dist_cusum_neg) / sizeof(double), 0.0, fusion::kDistCusumCap},
         {kFus + offsetof(F, dist_bias), sizeof(F::dist_bias) / sizeof(double), -kRealMax, kRealMax},
+        {kFus + offsetof(F, shadow_noise), sizeof(F::shadow_noise) / sizeof(double), 0.0, kRealMax},
     }};
 
     static constexpr std::array<Capture, 6> kCaptures = {{
@@ -403,11 +414,16 @@ private:
 };
 
 template <auto Cfg, ByteReader ReaderT>
-[[nodiscard]] inline Status read_header(ReaderT& reader, Crc32& crc, Header& hdr) noexcept {
+[[nodiscard]] inline Status read_header(
+    ReaderT& reader,
+    Crc32& crc,
+    Header& hdr,
+    bool has_guard = false
+) noexcept {
     if (!read_chunked(reader, crc, reinterpret_cast<std::byte*>(&hdr), sizeof(hdr))) {
         return Status::IoError;
     }
-    return check_header<Cfg>(hdr);
+    return check_header<Cfg>(hdr, has_guard);
 }
 
 template <ByteReader ReaderT>
@@ -426,7 +442,8 @@ template <auto Cfg>
     const Header& hdr,
     std::int64_t wc,
     std::uint64_t live_rows,
-    std::size_t span
+    std::size_t span,
+    bool has_guard = false
 ) noexcept {
     constexpr std::size_t D = Cfg.capacity;
     if (wc < 0) return false;
@@ -437,7 +454,8 @@ template <auto Cfg>
             : static_cast<std::uint64_t>(span);
     if (live_rows != expect_rows) return false;
     const std::uint64_t expected_payload =
-        fixed_payload_bytes<Cfg>() + live_rows * static_cast<std::uint64_t>(D * sizeof(double));
+        fixed_payload_bytes<Cfg>(has_guard) +
+        live_rows * static_cast<std::uint64_t>(D * sizeof(double));
     return expected_payload == hdr.payload_bytes;
 }
 
@@ -456,12 +474,13 @@ template <auto Cfg, ByteReader ReaderT>
 [[nodiscard]] inline Status verify_stream(
     ReaderT& reader,
     std::size_t span,
+    bool has_guard,
     std::uint32_t& out_crc
 ) noexcept {
     constexpr std::size_t D = Cfg.capacity;
     Header hdr{};
     Crc32 crc{};
-    const Status hs = read_header<Cfg>(reader, crc, hdr);
+    const Status hs = read_header<Cfg>(reader, crc, hdr, has_guard);
     if (hs != Status::Ok) return hs;
 
     HotValidator<Cfg> validator{};
@@ -471,12 +490,16 @@ template <auto Cfg, ByteReader ReaderT>
     if (!read_chunked(reader, crc, nullptr, sizeof(HorizonRings<Cfg>))) {
         return Status::IoError;
     }
+    if (has_guard &&
+        !read_chunked(reader, crc, nullptr, sizeof(observations::ObservationGuardState<Cfg>))) {
+        return Status::IoError;
+    }
     std::int64_t wc = 0;
     std::uint64_t live_rows = 0;
     if (!read_counts(reader, crc, wc, live_rows)) {
         return Status::IoError;
     }
-    if (!counts_consistent<Cfg>(hdr, wc, live_rows, span)) {
+    if (!counts_consistent<Cfg>(hdr, wc, live_rows, span, has_guard)) {
         return Status::CorruptCheckpoint;
     }
     for (std::uint64_t i = 0; i < live_rows; ++i) {
@@ -513,14 +536,15 @@ template <auto Cfg, HistoryStore<Cfg.capacity> HistoryStoreT, FftBackend FftT, B
     const std::size_t live_rows =
         (wc > first_tick) ? static_cast<std::size_t>(wc - first_tick) : 0u;
 
+    const bool has_guard = (forecaster.observation_guard() != nullptr);
     const std::uint64_t payload_bytes =
-        detail::fixed_payload_bytes<Cfg>() +
+        detail::fixed_payload_bytes<Cfg>(has_guard) +
         static_cast<std::uint64_t>(live_rows) * static_cast<std::uint64_t>(D * sizeof(double));
 
     Header hdr{};
     hdr.magic = kMagic;
     hdr.format_version = kFormatVersion;
-    hdr.flags = detail::current_flags(Cfg.static_schema);
+    hdr.flags = detail::current_flags(Cfg.static_schema, has_guard);
     hdr.reserved = 0u;
     hdr.config_hash = Cfg.hash();
     hdr.payload_bytes = payload_bytes;
@@ -544,6 +568,15 @@ template <auto Cfg, HistoryStore<Cfg.capacity> HistoryStoreT, FftBackend FftT, B
     }
     if (!detail::write_chunked(
             writer, crc, reinterpret_cast<const std::byte*>(&forecaster.rings()), sizeof(HorizonRings<Cfg>)
+        )) {
+        return Status::IoError;
+    }
+    if (has_guard &&
+        !detail::write_chunked(
+            writer,
+            crc,
+            reinterpret_cast<const std::byte*>(forecaster.observation_guard()),
+            sizeof(observations::ObservationGuardState<Cfg>)
         )) {
         return Status::IoError;
     }
@@ -595,10 +628,14 @@ template <auto Cfg, HistoryStore<Cfg.capacity> HistoryStoreT, FftBackend FftT, R
 ) noexcept {
     constexpr std::size_t D = Cfg.capacity;
 
+    const bool has_guard = (forecaster.observation_guard() != nullptr);
+
     // ---- Pass 1: verify (no writes) ----
     std::uint32_t verified_crc = 0u;
     {
-        const Status st = detail::verify_stream<Cfg>(reader, forecaster.history().span(), verified_crc);
+        const Status st = detail::verify_stream<Cfg>(
+            reader, forecaster.history().span(), has_guard, verified_crc
+        );
         if (st != Status::Ok) return st;
     }
     if (!reader.rewind()) {
@@ -616,7 +653,7 @@ template <auto Cfg, HistoryStore<Cfg.capacity> HistoryStoreT, FftBackend FftT, R
     Header hdr{};
     Crc32 crc{};
     {
-        const Status hs = detail::read_header<Cfg>(reader, crc, hdr);
+        const Status hs = detail::read_header<Cfg>(reader, crc, hdr, has_guard);
         if (hs != Status::Ok) return hs; // nothing written yet
     }
     detail::HotValidator<Cfg> validator{};
@@ -630,13 +667,23 @@ template <auto Cfg, HistoryStore<Cfg.capacity> HistoryStoreT, FftBackend FftT, R
         )) {
         return fail(Status::IoError);
     }
+    if (has_guard &&
+        !detail::read_chunked(
+            reader,
+            crc,
+            reinterpret_cast<std::byte*>(forecaster.observation_guard()),
+            sizeof(observations::ObservationGuardState<Cfg>)
+        )) {
+        return fail(Status::IoError);
+    }
     std::int64_t wc = 0;
     std::uint64_t live_rows_u64 = 0;
     if (!detail::read_counts(reader, crc, wc, live_rows_u64)) {
         return fail(Status::IoError);
     }
     auto& hist = forecaster.history();
-    if (!detail::counts_consistent<Cfg>(hdr, wc, live_rows_u64, hist.span()) || !validator.finish(wc)) {
+    if (!detail::counts_consistent<Cfg>(hdr, wc, live_rows_u64, hist.span(), has_guard) ||
+        !validator.finish(wc)) {
         return fail(Status::CorruptCheckpoint);
     }
 

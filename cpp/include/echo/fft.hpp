@@ -248,9 +248,12 @@ template <std::size_t MaxN = 4800, std::size_t MaxP = 1440, FftBackend FftT = Bu
 
     std::size_t n_fin = 0;
     std::size_t first_fin = n;
+    double max_abs = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         if (numeric::is_finite(x[i])) {
             if (first_fin == n) first_fin = i;
+            const double av = std::fabs(x[i]);
+            if (av > max_abs) max_abs = av;
             ++n_fin;
         }
     }
@@ -259,28 +262,42 @@ template <std::size_t MaxN = 4800, std::size_t MaxP = 1440, FftBackend FftT = Bu
         return {1440u, 0.0};
     }
 
-    // Linear interpolation matching np.interp(idx, idx[fin], x[fin])
+    // Keep four powers of the signal plus window lengths inside float64 exponent range.
+    constexpr int kPeriodExponent = numeric::kF64MaxExp / 8;
+    int exponent = 0;
+    if (max_abs > 0.0) (void)std::frexp(max_abs, &exponent);
+    const bool rescale = exponent > kPeriodExponent;
+    const int scale_shift = kPeriodExponent - exponent;
+    const double scaled_first = rescale ? std::ldexp(x[first_fin], scale_shift) : 0.0;
+    auto sample_at = [&](std::size_t idx) noexcept -> double {
+        return rescale ? (std::ldexp(x[idx], scale_shift) - scaled_first) : x[idx];
+    };
+
+    // Linear interpolation matching np.interp(idx, idx[fin], samples)
     double* y = scratch.y.data();
+    const double y_first = sample_at(first_fin);
     for (std::size_t i = 0; i <= first_fin; ++i) {
-        y[i] = x[first_fin];
+        y[i] = y_first;
     }
     std::size_t prev_fin = first_fin;
+    double y_prev = y_first;
     for (std::size_t i = first_fin + 1u; i < n; ++i) {
         if (numeric::is_finite(x[i])) {
-            y[i] = x[i];
+            const double yi = sample_at(i);
+            y[i] = yi;
             if (i > prev_fin + 1u) {
-                const double y0 = x[prev_fin];
-                const double dy = x[i] - y0;
+                const double dy = yi - y_prev;
                 const double span_i = static_cast<double>(i - prev_fin);
                 for (std::size_t k = prev_fin + 1u; k < i; ++k) {
-                    y[k] = y0 + dy * (static_cast<double>(k - prev_fin) / span_i);
+                    y[k] = y_prev + dy * (static_cast<double>(k - prev_fin) / span_i);
                 }
             }
             prev_fin = i;
+            y_prev = yi;
         }
     }
     for (std::size_t i = prev_fin + 1u; i < n; ++i) {
-        y[i] = x[prev_fin];
+        y[i] = y_prev;
     }
 
     // Linear detrending
